@@ -4099,6 +4099,37 @@ Status ObjectClientImpl::MSet(const std::vector<std::shared_ptr<Buffer>> &buffer
     return rc.IsError() ? rc : routedRc;
 }
 
+Status ObjectClientImpl::SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
+                                              const HostPort &owner,
+                                              const std::unordered_set<std::string> &dependencies)
+{
+    CHECK_FAIL_RETURN_STATUS(!owner.Empty() && !value.empty(), K_INVALID, "Immutable writes require owner and bytes");
+    CHECK_FAIL_RETURN_STATUS(mode == WriteMode::NONE_L2_CACHE || mode == WriteMode::WRITE_THROUGH_L2_CACHE,
+                             K_INVALID, "Invalid immutable write mode");
+    std::shared_lock<std::shared_timed_mutex> shutdownLck(shutdownMux_);
+    RETURN_IF_NOT_OK(IsClientReady());
+    RETURN_IF_NOT_OK(CheckValidObjectKey(key));
+    CHECK_FAIL_RETURN_STATUS(dependencies.count(key) == 0 && Validator::IsBatchSizeUnderLimit(dependencies.size()),
+                             K_INVALID, "Invalid immutable object dependencies");
+    for (const auto &dependency : dependencies) {
+        RETURN_IF_NOT_OK(CheckValidObjectKey(dependency));
+    }
+    RETURN_IF_NOT_OK(CheckLocalUbNodeAdmission());
+    AccessTransportTracker::Reset();
+    PerfPoint perfPoint(PerfKey::CLIENT_PUT_OBJECT);
+    ApiDeadlineGuard deadlineGuard(requestTimeoutMs_);
+    GetRequestContext()->reqTimeoutDuration.InitUs(ApiDeadline::Instance().ApiRemainingUs());
+    FullParam param;
+    param.writeMode = mode;
+    param.consistencyType = ConsistencyType::CAUSAL;
+    SetRouteContext route;
+    RETURN_IF_NOT_OK(BuildSetRouteContext(owner, route));
+    client::TransportSetResult result;
+    SetFailureStage stage = SetFailureStage::CREATE;
+    return ProcessTransportPut(key, reinterpret_cast<const uint8_t *>(value.data()), value.size(), param, dependencies, 0,
+                               static_cast<int>(ExistenceOpt::NX), route, stage, result, requestTimeoutMs_);
+}
+
 Status ObjectClientImpl::Set(const std::string &key, const StringView &val, const SetParam &setParam)
 {
     return Set(key, val, setParam, 0);
@@ -4436,6 +4467,12 @@ Status ObjectClientImpl::MultiPublish(const std::vector<std::shared_ptr<Buffer>>
 
 Status ObjectClientImpl::QuerySize(const std::vector<std::string> &objectKeys, std::vector<uint64_t> &outSizes)
 {
+    return QuerySize(objectKeys, outSizes, false);
+}
+
+Status ObjectClientImpl::QuerySize(const std::vector<std::string> &objectKeys, std::vector<uint64_t> &outSizes,
+                                   bool requireComplete)
+{
     RETURN_IF_NOT_OK(IsClientReady());
     ApiDeadlineGuard deadlineGuard(requestTimeoutMs_);
     RETURN_IF_NOT_OK(CheckValidObjectKeyVector(objectKeys));
@@ -4459,11 +4496,16 @@ Status ObjectClientImpl::QuerySize(const std::vector<std::string> &objectKeys, s
         outSizes.emplace_back(size);
     }
 
+    auto recvRc = Status(static_cast<StatusCode>(rsp.last_rc().error_code()), rsp.last_rc().error_msg());
+    if (requireComplete) {
+        RETURN_IF_NOT_OK(recvRc);
+        CHECK_FAIL_RETURN_STATUS(outSizes.size() == objectKeys.size(), K_RUNTIME_ERROR, "Incomplete QuerySize reply");
+        return Status::OK();
+    }
     if (!isAllZero) {
         return Status::OK();
     }
 
-    auto recvRc = Status(static_cast<StatusCode>(rsp.last_rc().error_code()), rsp.last_rc().error_msg());
     return recvRc.IsOk() ? Status(StatusCode::K_NOT_FOUND, "All objects are not found!") : recvRc;
 }
 

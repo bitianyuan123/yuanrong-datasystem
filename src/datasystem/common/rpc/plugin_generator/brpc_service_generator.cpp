@@ -663,6 +663,7 @@ void RpcGenerator::ImplementBrpcCallMethodUnarySocket(io::Printer &printer,
     std::map<std::string, std::string> vars;
     vars["indent"] = indent;
     vars["methodName"] = method.name();
+    vars["methodFullName"] = method.full_name();
     vars["inputTypeName"] = method.input_type()->name();
     vars["outputTypeName"] = method.output_type()->name();
 
@@ -847,6 +848,7 @@ void RpcGenerator::ImplementBrpcCallMethodClientStream(io::Printer &printer,
     std::map<std::string, std::string> vars;
     vars["indent"] = indent;
     vars["methodName"] = method.name();
+    vars["methodFullName"] = method.full_name();
     vars["inputTypeName"] = method.input_type()->name();
     vars["outputTypeName"] = method.output_type()->name();
     vars["optRecvPayload1"] = HasPayloadRecvOption(method) ? ", outPayload" : "";
@@ -901,6 +903,7 @@ void RpcGenerator::ImplementBrpcCallMethodServerStream(io::Printer &printer,
     std::map<std::string, std::string> vars;
     vars["indent"] = indent;
     vars["methodName"] = method.name();
+    vars["methodFullName"] = method.full_name();
     vars["inputTypeName"] = method.input_type()->name();
     vars["outputTypeName"] = method.output_type()->name();
     vars["optSendPayload1"] = HasPayloadSendOption(method) ? ", std::move(pl)" : "";
@@ -977,6 +980,7 @@ void RpcGenerator::ImplementBrpcCallMethodBidiStream(io::Printer &printer,
     std::map<std::string, std::string> vars;
     vars["indent"] = indent;
     vars["methodName"] = method.name();
+    vars["methodFullName"] = method.full_name();
     vars["inputTypeName"] = method.input_type()->name();
     vars["outputTypeName"] = method.output_type()->name();
 

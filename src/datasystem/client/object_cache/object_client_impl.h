@@ -340,6 +340,9 @@ public:
      *         K_INVALID: the key or val is empty.
      */
     Status Set(const std::string &key, const StringView &val, const SetParam &setParam);
+    Status SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
+                                const HostPort &owner, const std::unordered_set<std::string> &dependencies);
+
 
     /** @brief Reserve and publish one binary suffix on the routed primary Worker. */
     Status Append(const std::string &key, const StringView &suffix, const AppendParam &param);
@@ -646,6 +649,7 @@ public:
      *         K_RUNTIME_ERROR: Can not get objectKey size from worker.
      */
     Status QuerySize(const std::vector<std::string> &objectKeys, std::vector<uint64_t> &outSizes);
+    Status QuerySize(const std::vector<std::string> &objectKeys, std::vector<uint64_t> &outSizes, bool requireComplete);
 
     /**
      * @brief Check whether the keys exist in the data system.

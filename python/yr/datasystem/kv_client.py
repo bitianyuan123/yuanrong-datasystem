@@ -260,6 +260,8 @@ class KVClient:
         client_args.append(enable_local_cache)
         client_args.append(data_placement_policy.value)
         self._client = ds.KVClient(*client_args)
+        self._endpoint = (host, port) if service_discovery is None and host else None
+        self._tenant = tenant_id
 
     def init(self):
         """ Init a client to connect to a worker.
@@ -322,6 +324,49 @@ class KVClient:
         status = self._client.Set(key, val, write_mode.value, ttl_second)
         if status.is_error():
             raise RuntimeError(status.to_string())
+
+    def set_immutable(self, key, val, *, durable=False, dependencies=()):
+        """Insert a contiguous byte buffer if the key is absent, preserving an existing value."""
+        validator.check_args_types([["key", key, str], ["durable", durable, bool]])
+        view = memoryview(val).cast("B")
+        mode = WriteMode.WRITE_THROUGH_L2_CACHE if durable else WriteMode.NONE_L2_CACHE
+        if self._endpoint is None:
+            raise ValueError("immutable writes require an explicit worker host and port")
+        if isinstance(dependencies, (str, bytes)):
+            raise TypeError("dependencies must be a collection of keys")
+        status = self._client.SetImmutable(key, view, mode.value, *self._endpoint, set(dependencies))
+        if status.is_error():
+            raise RuntimeError(status.to_string())
+
+    def _change_refs(self, keys, increase):
+        status, failed = self._client.ChangeReferences(keys, increase)
+        if status.is_error() and not failed:
+            raise RuntimeError(status.to_string())
+        return failed
+
+    def increase_refs(self, keys):
+        """Acquire logical references under this registered client. Return failed keys."""
+        return self._change_refs(keys, True)
+
+    def decrease_refs(self, keys):
+        """Release this client's logical references. Return failed keys."""
+        return self._change_refs(keys, False)
+
+    def query_object_sizes(self, keys):
+        """Return master-recorded sizes under this tenant, including objects backed only by L2."""
+        validator.check_args_types([["keys", keys, list]])
+        status, sizes = self._client.QueryObjectSizes(keys)
+        if status.is_error():
+            raise RuntimeError(status.to_string())
+        return sizes
+
+    def get_object_locations(self, keys):
+        """Return ordered (size, worker IDs) from the metadata directory."""
+        validator.check_args_types([["keys", keys, list]])
+        status, locations = self._client.GetObjectLocations(self._tenant, keys)
+        if status.is_error():
+            raise RuntimeError(status.to_string())
+        return locations
 
     def set_value(self, val, write_mode=WriteMode.NONE_L2_CACHE, ttl_second=0):
         """Invoke worker client to set the value of a key.

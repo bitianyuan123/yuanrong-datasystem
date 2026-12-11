@@ -27,6 +27,7 @@ import struct
 
 from yr.datasystem.object_client import WriteMode, ObjectClient
 from yr.datasystem.kv_client import KVClient, ExistenceOpt
+from yr.datasystem.hisparse import CommitConflict, HiSparseStore
 from yr.datasystem.util import Context
 
 is_torch_exist = True
@@ -114,6 +115,29 @@ class TestKVClientMethods(unittest.TestCase):
         work_addr = work_address.get("value")
         cls.host, cls.port = work_addr.split(":")
         cls.port = int(cls.port)
+
+    def test_hisparse_immutable_owner_and_nested_refs(self):
+        reader = KVClient(self.host, self.port)
+        writer = KVClient(self.host, self.port, enable_local_cache=False)
+        reader.init()
+        writer.init()
+        store = HiSparseStore(reader, 8192, owner_client=writer, namespace=self.random_str())
+        payload = b"abcd" * 2048
+        try:
+            ref = store.put("layer", payload)
+            self.assertEqual(store.put("layer", payload), ref)
+            with self.assertRaises(CommitConflict):
+                store.put("layer", b"other")
+            store.publish_manifest("prefix", {"kv": ref}, op_id="publish")
+            size, locations = store.locations([ref])[0]
+            self.assertEqual(size, len(payload))
+            self.assertTrue(locations)
+            for _ in range(2):
+                with store.retain("prefix") as page, store.acquire_read(page["kv"]) as read:
+                    self.assertEqual(read.view, payload)
+            self.assertEqual(store.window_used, 0)
+        finally:
+            store.purge_offline(["publish", "layer"])
 
     @unittest.skipUnless(is_torch_exist, "Run when dependency is exist")
     def test_mcreate_mset_zero_copy(self):

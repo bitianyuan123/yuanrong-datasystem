@@ -289,6 +289,48 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
                     .Record();
                 return rc;
              })
+        .def("SetImmutable",
+             [](ObjectClientImpl &client, const std::string &key, const py::buffer &value, WriteMode mode,
+                const std::string &host, int port, const std::unordered_set<std::string> &dependencies) {
+                 py::buffer_info info(value.request());
+                 if (info.ndim != 1 || info.itemsize != 1 || info.strides.front() != 1) {
+                     throw py::value_error("SetImmutable requires contiguous bytes");
+                 }
+                 StringView bytes(reinterpret_cast<const char *>(info.ptr), info.size);
+                 py::gil_scoped_release release;
+                 TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
+                 auto access = AccessRecorder::Object(AccessRecorderKey::DS_KV_CLIENT_SET);
+                 auto rc = client.SetImmutableOnWorker(key, bytes, mode, HostPort(host, port), dependencies);
+                 access.ObjectKeyRef(key).WriteModeProvider([mode] { return static_cast<int>(mode); })
+                     .Existence(static_cast<int>(ExistenceOpt::NX)).Result(rc).DataSize(info.size).Record();
+                 return rc;
+             })
+        .def("ChangeReferences",
+             [](ObjectClientImpl &client, const std::vector<std::string> &keys, bool increase) {
+                 py::gil_scoped_release release;
+                 TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
+                 std::vector<std::string> failed;
+                 auto rc = increase ? client.GIncreaseRef(keys, failed) : client.GDecreaseRef(keys, failed);
+                 return std::make_pair(rc, std::move(failed));
+             })
+        .def("QueryObjectSizes",
+             [](ObjectClientImpl &client, const std::vector<std::string> &keys) {
+                 py::gil_scoped_release release;
+                 std::vector<uint64_t> sizes;
+                 auto rc = client.QuerySize(keys, sizes, true);
+                 return std::make_pair(rc, std::move(sizes));
+             })
+        .def("GetObjectLocations",
+             [](ObjectClientImpl &client, const std::string &tenant, const std::vector<std::string> &keys) {
+                 py::gil_scoped_release release;
+                 std::vector<ObjMetaInfo> meta;
+                 auto rc = client.GetObjMetaInfo(tenant, keys, meta);
+                 std::vector<std::pair<uint64_t, std::vector<std::string>>> result;
+                 for (auto &item : meta) {
+                     result.emplace_back(item.objSize, std::move(item.locations));
+                 }
+                 return std::make_pair(rc, std::move(result));
+             })
         .def("SetValue",
              [](ObjectClientImpl &client, const py::buffer &val, WriteMode writeMode, uint32_t ttlSecond) {
                 TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
@@ -436,7 +478,11 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
                     Status accessRc = (lastRc.GetCode() == K_NOT_FOUND) ? Status::OK() : lastRc;
                     access.ObjectKeysRef(keys).TimeoutMs(0).Result(accessRc).DataSize(totalSize).Record();
                 });
-                Status rc = client.Get(keys, 0, buffers);
+                Status rc;
+                {
+                    py::gil_scoped_release release;
+                    rc = client.Get(keys, 0, buffers);
+                }
                 lastRc = rc;
                 if (rc.IsError()) {
                     return std::make_pair(rc, std::move(pyList));
@@ -467,7 +513,11 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
                     Status accessRc = (lastRc.GetCode() == K_NOT_FOUND) ? Status::OK() : lastRc;
                     access.ObjectKeysRef(keys).TimeoutMs(0).Result(accessRc).DataSize(totalSize).Record();
                 });
-                Status rc = client.Get(keys, 0, buffers);
+                Status rc;
+                {
+                    py::gil_scoped_release release;
+                    rc = client.Get(keys, 0, buffers);
+                }
                 lastRc = rc;
                 if (rc.IsError()) {
                     return std::make_pair(rc, std::move(vals));
@@ -498,6 +548,7 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
              })
         .def("Del",
              [](ObjectClientImpl &client, const std::vector<std::string> &keys) {
+                py::gil_scoped_release release;
                 TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
                 std::vector<std::string> failedKeys;
                 auto access = AccessRecorder::Object(AccessRecorderKey::DS_KV_CLIENT_DELETE);
@@ -514,6 +565,7 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
              })
         .def("exist",
              [](ObjectClientImpl &client, const std::vector<std::string> &keys) {
+                py::gil_scoped_release release;
                 TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
                 std::vector<bool> exists;
                 auto access = AccessRecorder::Object(AccessRecorderKey::DS_KV_CLIENT_EXIST);

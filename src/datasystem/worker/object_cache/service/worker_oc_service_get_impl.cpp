@@ -3234,7 +3234,9 @@ Status WorkerOcServiceGetImpl::QuerySize(const QuerySizeReqPb &req, QuerySizeRsp
     std::unordered_map<std::string, uint64_t> result;
     const auto unresolvedKeys = WorkerOcServiceAppendImpl::CollectLocalSizes(*objectTable_, objectKeys, result);
     QueryMetadataFromMasterResult queryMetaResult;
-    auto lastRc = unresolvedKeys.empty() ? Status::OK() : QueryMetadataFromMaster(unresolvedKeys, 0, queryMetaResult);
+    auto lastRc = unresolvedKeys.empty()
+                      ? Status::OK()
+                      : QueryMetadataFromMaster(unresolvedKeys, 0, queryMetaResult, /*skipAddLocation=*/true);
     const auto appendSizesRc =
         WorkerOcServiceAppendImpl::QuerySizes(*objectTable_, localAddress_, queryMetaResult.queryMetas, result);
     if (appendSizesRc.IsError()) {
