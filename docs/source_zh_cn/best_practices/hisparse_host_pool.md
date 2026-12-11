@@ -24,7 +24,9 @@ with store.retain(prefix_key) as page:
         selected = bytes(lease.view[2:4])
 ```
 
-`set_immutable` 向指定 worker 发一次 NX 发布，转发相同凭据、写模式和依赖键。该 worker 不可用时此次调用失败；调用方可以使用原 op_id 重试。集群随后仍可迁移数据。`store.locations(refs)` 逐项返回大小及目录中的 worker ID（当前为 worker 对外通告的 host:port），启用租户认证时查询位置需要有元数据读取权限的 AK/SK。位置查询可以在首次读入前检查冷数据来自指定节点。传输介质通过 native transport 指标核验。
+`set_immutable` 向指定 worker 发一次 NX 发布，转发相同凭据、写模式和依赖键。该 worker 不可用时此次调用失败；调用方可以使用原 op_id 重试。集群随后仍可迁移数据。`store.locations(refs)` 逐项返回对象大小和数据副本的目录标识。B089 的 master 记录通告地址，worker 在返回 `GetObjMetaInfo` 时将其转换成集群分配的 worker ID；较新版直接返回通告端点。历史客户端依赖 worker ID 查询路由，此移植保留其公共接口。
+
+双机验收时，在每台显式固定连接的 worker 上分别写入新的本地探针，读取目录并核对对象长度。要求每个探针只有一个非空标识，两个 worker 的标识相异。随后验证全新对象在首次跨节点读取前只登记了目标 owner 的标识。重建集群后重新识别两个节点。启用租户认证时查询位置需要有元数据读取权限的 AK/SK。传输介质通过 native transport 指标核验。
 
 ## 确认与恢复
 

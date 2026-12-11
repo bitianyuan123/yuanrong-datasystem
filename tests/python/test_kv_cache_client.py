@@ -116,7 +116,6 @@ class TestKVClientMethods(unittest.TestCase):
         cls.host, cls.port = work_addr.split(":")
         cls.port = int(cls.port)
 
-    @unittest.skipUnless(is_torch_exist, "Run when dependency is exist")
     def test_hisparse_immutable_owner_and_nested_refs(self):
         reader = KVClient(self.host, self.port)
         movable_writer = KVClient(self.host, self.port, enable_cross_node_connection=True)
@@ -126,6 +125,15 @@ class TestKVClientMethods(unittest.TestCase):
         reader.init()
         writer.init()
         store = HiSparseStore(reader, 8192, owner_client=writer, namespace=self.random_str())
+        probe_key = writer.generate_key()
+        writer.set(probe_key, b"owner")
+        try:
+            (probe_size, owner_ids), = writer.get_object_locations([probe_key])
+            self.assertEqual(probe_size, len(b"owner"))
+            self.assertEqual(len(owner_ids), 1)
+            self.assertTrue(owner_ids[0])
+        finally:
+            writer.delete([probe_key])
         payload = b"abcd" * 2048
         try:
             ref = store.put("layer", payload)
@@ -136,7 +144,7 @@ class TestKVClientMethods(unittest.TestCase):
             size, locations = store.locations([ref])[0]
             self.assertEqual(reader.query_object_sizes([ref.key, self.random_str()]), [len(payload), 0])
             self.assertEqual(size, len(payload))
-            self.assertTrue(locations)
+            self.assertEqual(locations, owner_ids)
             for _ in range(2):
                 with store.retain("prefix") as page, store.acquire_read(page["kv"]) as read:
                     self.assertEqual(read.view, payload)
