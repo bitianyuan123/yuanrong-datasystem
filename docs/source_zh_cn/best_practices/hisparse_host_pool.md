@@ -84,6 +84,7 @@ SDK 窗口只计正在使用的载荷。本机 worker 释放 SHM 引用后可以
 ## 生命周期
 
 - 共享页采用 TTL=0。清单的 nested keys 保留分片间的关系；`retain` 在本机注册会话取得额外的全局引用，同时验证必需分片存在。跨模块传递只读 `LogicalRef`，最后一个逻辑使用者调用 `release()`；失败后用同一个 handle 重试。物理 pin 独立于逻辑引用。
+- `retain(page_key)` 确认页或分片缺失，或部分依赖未取得且成功归还本次已取得的引用时，抛出 `PrefixUnavailableError(page_key)`（继承 `KeyError`）。框架可以截断此次前缀并重算。全部键加引用失败也可能由 RPC 故障引起，调用方需处理原错误。目录回复不完整会抛出 `RuntimeError`。归还失败时 `IncompleteRelease.logical_ref` 持有待重试的引用。
 - 私有 decode 页面使用 `private = store.private_request()`，通过 `private.store.begin_write` 或 `private.put` 写入，私有 scope 内读取。新旧版本应使用不同 op_id；所有消费者排空后可 `private.discard(old_ref)`，请求结束后 `private.close()`。同一会话有写入或读租在途时拒绝清理。P/D 转交使用下一节的单次票据；保留原始 secret 以恢复生产端清理。
 - 公共池采用可管理的 namespace 轮换。上线新 epoch 指向新 namespace；调度方保存这一 epoch 的完整写入/发布 op_id 清单，包含失败、等价竞争和未发布操作。下线旧 epoch 后，等待所有客户端停止准入，排空网络/设备工作并释放全部逻辑、物理租约。此时旧 store 的 `purge_offline(op_ids)` 可回收整个 epoch，包含失败写入留下的意图。可先列发布 op_id，再列载荷 op_id。每次清理最后删除意图，应答遗失或部分删除可以用原清单重试。
 - 异常退出的私有请求可用保存的 secret 与原操作清单重建 `store.private_request(secret).store`，在原进程与接管方均已排空后执行同样的 `purge_offline(op_ids)`。当前 SDK 的在线回收覆盖显式结束的私有页和读写租约。公共池自动跨 namespace 扫描、孤立写入探测、活动页的在线 TTL/容量 GC 仍需目录侧策略。未记录写入清单时，应为旧池保留容量直至运维完成恢复。
