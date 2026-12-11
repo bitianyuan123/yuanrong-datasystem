@@ -23,6 +23,23 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "python"))
 
+
+def _ensure_sdk() -> None:
+    """The wheel generates _build_features at build time; a source checkout does not have it yet."""
+    try:
+        import yr.datasystem  # noqa: F401
+    except ModuleNotFoundError as error:
+        if error.name != "yr.datasystem._build_features":
+            raise
+        import types
+
+        features = types.ModuleType("yr.datasystem._build_features")
+        features.STREAM_EXPORTS = []
+        sys.modules["yr.datasystem._build_features"] = features
+
+
+_ensure_sdk()
+
 from yr.datasystem.hisparse_onload.contract import (  # noqa: E402
     Access, GatherPlan, Locality, ObjectRef, RowLayout, Status, WriteIntent, WriteRange,
 )
