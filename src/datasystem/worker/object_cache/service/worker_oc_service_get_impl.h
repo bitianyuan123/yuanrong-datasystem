@@ -122,7 +122,7 @@ public:
      * @param redirect if need redirect
      */
     void SetQueryMetaInfo(master::QueryMetaReqPb &req, const std::vector<std::string> &objectKeys,
-                          const std::string &masterAddr, bool redirect);
+                          const std::string &masterAddr, bool redirect, bool skipAddLocation = false);
 
     /**
      * @brief Check and set status K_WORKER_PULL_OBJECT_NOT_FOUND to retry.
@@ -205,6 +205,8 @@ private:
     using TbbTransportStubTable = tbb::concurrent_hash_map<std::string, std::shared_ptr<WorkerRemoteWorkerTransApi>>;
 
     struct QueryMetadataFromMasterResult {
+        Status ConfirmKeys(const std::vector<std::string> &objectKeys, std::unordered_set<std::string> confirmed,
+                           const std::unordered_map<std::string, Status> &routeFailures, const Status &queryRc) const;
         std::vector<master::QueryMetaInfoPb> queryMetas;
         std::vector<RpcMessage> payloads;
         std::map<std::string, uint64_t> absentObjectKeysWithVersion;
@@ -507,7 +509,8 @@ private:
      * @return Status of the call.
      */
     Status QueryMetadataFromMaster(const std::vector<std::string> &objectKeys, uint64_t subTimeout,
-                                   QueryMetadataFromMasterResult &result, bool queryEtcdMeta = true);
+                                   QueryMetadataFromMasterResult &result, bool queryEtcdMeta = true,
+                                   bool skipAddLocation = false, bool requireComplete = false);
 
     /**
      * @brief Query the metadata of the specified objects in the redirect master.
@@ -516,7 +519,7 @@ private:
      * @return Status of the call.
      */
     Status QueryMetadataFromRedirectMaster(master::QueryMetaRspPb &rsp, uint64_t subTimeout,
-                                           std::vector<RpcMessage> &payloads);
+                                           std::vector<RpcMessage> &payloads, bool skipAddLocation);
 
     /**
      * @brief Query metadata from etcd by complete object-key hash.
@@ -912,7 +915,8 @@ private:
      */
     Status QueryMetaDataFromMasterImpl(const HostPort &destMasterHostPort, uint64_t subTimeout,
                                        const std::vector<std::string> &objKeysToQuery,
-                                       datasystem::master::QueryMetaRspPb &rsp, std::vector<RpcMessage> &payloads);
+                                       datasystem::master::QueryMetaRspPb &rsp, std::vector<RpcMessage> &payloads,
+                                       bool skipAddLocation);
 
     /**
      * @brief Process the object keys that fail to query metadata If meta is stored in etcd.
@@ -924,7 +928,7 @@ private:
      */
     void ProcessQueryMetaFailedObjsWhenMetaStoredInEtcd(
         const std::unordered_set<std::string> &routeFailedObjectKeys,
-        std::unordered_set<std::string> &&objectKeysNotExist, const std::unordered_set<std::string> &objectKeysPuzzled,
+        const std::unordered_set<std::string> &objectKeysNotExist, const std::unordered_set<std::string> &objectKeysPuzzled,
         std::vector<master::QueryMetaInfoPb> &queryMetas, std::vector<std::string> &absentObjectKeys);
 
     void HandleGetFailureHelper(const std::string &objectKey, uint64_t version, std::shared_ptr<SafeObjType> &entry,

@@ -377,7 +377,7 @@ public:
      *         K_NOT_READY: Worker not ready.
      *         K_RUNTIME_ERROR: Can not get objectKey size from worker.
      */
-    virtual Status QuerySize(const std::vector<std::string> &objectKeys, QuerySizeRspPb &rsp) = 0;
+    virtual Status QuerySize(const std::vector<std::string> &objectKeys, QuerySizeRspPb &rsp, bool requireComplete = false) = 0;
 
     /**
      * @brief Worker health check.

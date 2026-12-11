@@ -32,6 +32,7 @@
 #include "datasystem/worker/cluster_event_type.h"
 #include "datasystem/worker/object_cache/obj_cache_shm_unit.h"
 #define private public
+#include "datasystem/worker/object_cache/service/worker_oc_service_get_impl.h"
 #include "datasystem/worker/object_cache/worker_oc_service_impl.h"
 #undef private
 
@@ -127,6 +128,20 @@ protected:
     std::shared_ptr<WorkerOcServiceDeleteImpl> deleteProc_;
     std::shared_ptr<WorkerOcServiceClearDataFlow> dataClearImpl_;
 };
+
+TEST(WorkerDirectoryQueryTest, ConfirmsEtcdRecoveryAndRejectsUncertainAbsence)
+{
+    WorkerOcServiceGetImpl::QueryMetadataFromMasterResult result;
+    result.queryMetas.emplace_back().mutable_meta()->set_object_key("recovered");
+    result.absentObjectKeysWithVersion.emplace("unknown", 0);
+    Status unavailable(K_RPC_UNAVAILABLE, "metadata owner unavailable");
+    std::unordered_map<std::string, Status> failed{ { "recovered", unavailable }, { "unknown", unavailable } };
+    EXPECT_TRUE(result.ConfirmKeys({ "missing", "recovered", "recovered" }, { "missing" }, failed, unavailable).IsOk());
+    EXPECT_EQ(result.ConfirmKeys({ "missing", "unknown" }, { "missing" }, failed, Status::OK()).GetCode(),
+              K_RPC_UNAVAILABLE);
+    EXPECT_EQ(result.ConfirmKeys({ "unknown" }, {}, {}, unavailable).GetCode(), K_RPC_UNAVAILABLE);
+    EXPECT_EQ(result.ConfirmKeys({ "unknown" }, {}, {}, Status::OK()).GetCode(), K_TRY_AGAIN);
+}
 
 TEST_F(WorkerOcServiceImplTest, TestParallelClearData)
 {

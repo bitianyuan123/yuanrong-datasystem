@@ -373,6 +373,9 @@ public:
      *         K_INVALID: the key or val is empty.
      */
     Status Set(const std::string &key, const StringView &val, const SetParam &setParam);
+    Status SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
+                                const HostPort &owner, const std::unordered_set<std::string> &dependencies);
+
 
     /**
      * @brief Update token for yr iam
@@ -673,6 +676,7 @@ public:
      *         K_RUNTIME_ERROR: Can not get objectKey size from worker.
      */
     Status QuerySize(const std::vector<std::string> &objectKeys, std::vector<uint64_t> &outSizes);
+    Status QuerySize(const std::vector<std::string> &objectKeys, std::vector<uint64_t> &outSizes, bool requireComplete);
 
     /**
      * @brief Check whether the keys exist in the data system.
@@ -1248,6 +1252,10 @@ private:
     {
         return buffer->bufferInfo_;
     }
+
+    Status PutToWorker(const std::string &objectKey, const uint8_t *data, uint64_t size, const FullParam &param,
+                       const std::unordered_set<std::string> &nestedObjectKeys, uint32_t ttlSecond, int existence,
+                       const HostPort *requiredOwner);
 
     /**
      * @brief Process put in shm scenes.

@@ -115,7 +115,7 @@ public:
                           std::vector<ObjMetaInfo> &objMetas) override;
     Status MultiCreate(bool skipCheckExistence, std::vector<MultiCreateParam> &createParams, uint32_t &version,
                        std::vector<bool> &exists, bool &useShmTransfer) override;
-    Status QuerySize(const std::vector<std::string> &objectKeys, QuerySizeRspPb &rsp) override;
+    Status QuerySize(const std::vector<std::string> &objectKeys, QuerySizeRspPb &rsp, bool requireComplete = false) override;
     Status HealthCheck(ServerState &state) override;
     Status Exist(const std::vector<std::string> &keys, std::vector<bool> &exists, const bool queryL2Cache,
                  const bool isLocal) override;

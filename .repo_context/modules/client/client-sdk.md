@@ -186,3 +186,24 @@
 
 - Should service discovery be documented as a C++-only advanced entrypoint for now, since Python constructors do not currently expose it directly?
 - Should `DsTensorClient` live in this module document permanently, or split into a future hetero/transfer-engine focused document once that area is deepened?
+
+## HiSparse immutable pages
+
+- `python/yr/datasystem/hisparse.py` implements ordered directory reads, operation receipts, complete
+  manifests, logical references and coalesced physical read leases. `SetImmutableOnWorker` uses the
+  configured endpoint and native single-object NX publication. Ordinary Set routing is independent.
+- Manifest publication supplies native nested dependencies. Per-request logical references use the
+  local registered reader's GIncreaseRef/GDecreaseRef. Private writers and readers share one host
+  window. Operators retire inactive namespaces using their complete inventory of operation IDs.
+- `prefix_candidate` isolates public shards by producer attempt and elects a complete manifest with
+  native NX. Its `matches` compares all roles, sizes and digests. An optional owner-only
+  `candidate_journal_dir` persists the complete role inventory before the first remote staging
+  operation. After the original writer and its RPCs have drained, `reconcile_journal_offline`
+  rechecks the canonical manifest and cleans only that attempt. No automatic recovery scans a live writer.
+- Durable directory operations consult strict, tenant-authenticated QuerySize metadata, including
+  versions available only in L2 after an in-place restart. Worker-resident existence is separate.
+- Private P/D transfer uses `seal_handoff` and `claim_handoff` in the same authenticated tenant. The
+  explicit owner arbitrates via NX and cleanup waits for a drained-consumer acknowledgement.
+- End-to-end usage, memory accounting, recovery and validation commands are in
+  `docs/source_zh_cn/best_practices/hisparse_host_pool.md`. The SDK unit tests are in
+  `tests/python/test_hisparse.py` and the live-worker test is part of `test_kv_cache_client.py`.

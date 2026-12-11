@@ -1267,7 +1267,7 @@ Status OCMetadataManager::QueryMetaFromMetaTable(const QueryMetaReqPb &req, cons
             info.set_single_copy(accessor->second.IsPrimaryWithoutCopy(accessor->second.meta.primary_address()));
         };
         QueryMetaInfoPb info;
-        if (!FLAGS_enable_data_replication) {
+        if (!FLAGS_enable_data_replication || req.skip_add_location()) {
             TbbMetaTable::const_accessor accessor;
             size_t shardIdx = GetShardIndex(objectKey);
             if (metaShards_[shardIdx].table.find(accessor, objectKey) && accessor->second.multiSetState != PENDING) {

@@ -532,10 +532,11 @@ Status ClientWorkerLocalApi::ReconcileShmRef(const std::unordered_set<ShmKey> &c
     return Status::OK();
 }
 
-Status ClientWorkerLocalApi::QuerySize(const std::vector<std::string> &objectKeys, QuerySizeRspPb &rsp)
+Status ClientWorkerLocalApi::QuerySize(const std::vector<std::string> &objectKeys, QuerySizeRspPb &rsp, bool requireComplete)
 {
     reqTimeoutDuration.Init(ClientGetRequestTimeout(requestTimeoutMs_));
     QuerySizeReqPb req;
+    req.set_require_complete(requireComplete);
     *req.mutable_object_keys() = { objectKeys.begin(), objectKeys.end() };
     req.set_client_id(clientId_);
     RETURN_IF_NOT_OK_PRINT_ERROR_MSG(SetTokenAndTenantId(req), "Fail to set token when QuerySize.");

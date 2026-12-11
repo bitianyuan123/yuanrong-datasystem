@@ -1361,9 +1361,10 @@ Status ClientWorkerRemoteApi::GetObjMetaInfo(const std::string &tenantId, const 
     return Status::OK();
 }
 
-Status ClientWorkerRemoteApi::QuerySize(const std::vector<std::string> &objectKeys, QuerySizeRspPb &rsp)
+Status ClientWorkerRemoteApi::QuerySize(const std::vector<std::string> &objectKeys, QuerySizeRspPb &rsp, bool requireComplete)
 {
     QuerySizeReqPb req;
+    req.set_require_complete(requireComplete);
     *req.mutable_object_keys() = { objectKeys.begin(), objectKeys.end() };
     req.set_client_id(clientId_);
     RETURN_IF_NOT_OK_PRINT_ERROR_MSG(SetTokenAndTenantId(req), "Fail to set token when QuerySize.");

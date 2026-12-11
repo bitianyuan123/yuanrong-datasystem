@@ -2680,6 +2680,13 @@ Status ObjectClientImpl::Publish(const std::vector<std::shared_ptr<DeviceBuffer>
 Status ObjectClientImpl::Put(const std::string &objectKey, const uint8_t *data, uint64_t size, const FullParam &param,
                              const std::unordered_set<std::string> &nestedObjectKeys, uint32_t ttlSecond, int existence)
 {
+    return PutToWorker(objectKey, data, size, param, nestedObjectKeys, ttlSecond, existence, nullptr);
+}
+
+Status ObjectClientImpl::PutToWorker(const std::string &objectKey, const uint8_t *data, uint64_t size,
+                                     const FullParam &param, const std::unordered_set<std::string> &nestedObjectKeys,
+                                     uint32_t ttlSecond, int existence, const HostPort *requiredOwner)
+{
     std::shared_lock<std::shared_timed_mutex> shutdownLck(shutdownMux_);
     RETURN_IF_NOT_OK(IsClientReady());
     PerfPoint perfPoint(PerfKey::CLIENT_PUT_OBJECT);
@@ -2699,6 +2706,8 @@ Status ObjectClientImpl::Put(const std::string &objectKey, const uint8_t *data, 
     ApiDeadlineGuard deadlineGuard(requestTimeoutMs_);
     RETURN_IF_NOT_OK(GetAvailableWorkerApi(workerApi, raii));
 
+    CHECK_FAIL_RETURN_STATUS(requiredOwner == nullptr || workerApi->hostPort_ == *requiredOwner, K_RUNTIME_ERROR,
+                             "Selected worker differs from the immutable write owner");
     Timer setTimer;
     LOG(INFO) << FormatString("[Set] Begin, objectKey: %s, clientId: %s, worker: %s, path: %s", objectKey,
                               workerApi->clientId_, workerApi->hostPort_.ToString(),
@@ -3978,6 +3987,25 @@ Status ObjectClientImpl::MSet(const std::vector<std::shared_ptr<Buffer>> &buffer
     return HandleShmRefCountAfterMultiPublish(buffers, rsp);
 }
 
+Status ObjectClientImpl::SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
+                                              const HostPort &owner,
+                                              const std::unordered_set<std::string> &dependencies)
+{
+    CHECK_FAIL_RETURN_STATUS(!owner.Empty() && !value.empty(), K_INVALID, "Immutable writes require owner and bytes");
+    CHECK_FAIL_RETURN_STATUS(mode == WriteMode::NONE_L2_CACHE || mode == WriteMode::WRITE_THROUGH_L2_CACHE,
+                             K_INVALID, "Invalid immutable write mode");
+    CHECK_FAIL_RETURN_STATUS(!enableCrossNodeConnection_, K_INVALID, "Immutable writes require a fixed worker");
+    CHECK_FAIL_RETURN_STATUS(Validator::IsBatchSizeUnderLimit(dependencies.size()), K_INVALID,
+                             "Too many immutable object dependencies");
+    RETURN_IF_NOT_OK(CheckValidObjectKeyVector(dependencies, true));
+    AccessTransportTracker::Reset();
+    FullParam param;
+    param.writeMode = mode;
+    param.consistencyType = ConsistencyType::CAUSAL;
+    return PutToWorker(key, reinterpret_cast<const uint8_t *>(value.data()), value.size(), param, dependencies, 0,
+                       static_cast<int>(ExistenceOpt::NX), &owner);
+}
+
 Status ObjectClientImpl::Set(const std::string &key, const StringView &val, const SetParam &setParam)
 {
     AccessTransportTracker::Reset();
@@ -4485,6 +4513,12 @@ Status ObjectClientImpl::MultiPublish(const std::vector<std::shared_ptr<Buffer>>
 
 Status ObjectClientImpl::QuerySize(const std::vector<std::string> &objectKeys, std::vector<uint64_t> &outSizes)
 {
+    return QuerySize(objectKeys, outSizes, false);
+}
+
+Status ObjectClientImpl::QuerySize(const std::vector<std::string> &objectKeys, std::vector<uint64_t> &outSizes,
+                                   bool requireComplete)
+{
     RETURN_IF_NOT_OK(IsClientReady());
     RETURN_IF_NOT_OK(CheckValidObjectKeyVector(objectKeys));
     CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(objectKeys.size() <= QUERY_SIZE_OBJECT_LIMIT, K_INVALID,
@@ -4496,7 +4530,7 @@ Status ObjectClientImpl::QuerySize(const std::vector<std::string> &objectKeys, s
     Status lastRc;
     outSizes.clear();
     outSizes.reserve(objectKeys.size());
-    RETURN_IF_NOT_OK(workerApi->QuerySize(objectKeys, rsp));
+    RETURN_IF_NOT_OK(workerApi->QuerySize(objectKeys, rsp, requireComplete));
     bool isAllZero = true;
     for (auto &size : rsp.sizes()) {
         if (size != 0) {
@@ -4505,11 +4539,16 @@ Status ObjectClientImpl::QuerySize(const std::vector<std::string> &objectKeys, s
         outSizes.emplace_back(size);
     }
 
+    auto recvRc = Status(static_cast<StatusCode>(rsp.last_rc().error_code()), rsp.last_rc().error_msg());
+    if (requireComplete) {
+        RETURN_IF_NOT_OK(recvRc);
+        CHECK_FAIL_RETURN_STATUS(outSizes.size() == objectKeys.size(), K_RUNTIME_ERROR, "Incomplete QuerySize reply");
+        return Status::OK();
+    }
     if (!isAllZero) {
         return Status::OK();
     }
 
-    auto recvRc = Status(static_cast<StatusCode>(rsp.last_rc().error_code()), rsp.last_rc().error_msg());
     return recvRc.IsOk() ? Status(StatusCode::K_NOT_FOUND, "All objects are not found!") : recvRc;
 }
 

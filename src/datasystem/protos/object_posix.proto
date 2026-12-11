@@ -541,6 +541,7 @@ message QuerySizeReqPb {
   string token = 2;
   string tenant_id = 3;
   repeated string object_keys = 4;
+  bool require_complete = 6; // Field 5 is used by routed SDKs on later releases.
 
   // put to the end, the previous data is used to generate AK and SK signatures.
   uint64 timestamp = 100;

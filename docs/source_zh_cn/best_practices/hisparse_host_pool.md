@@ -1,0 +1,125 @@
+# HiSparse 主机内存池的读写与回收
+
+此版本以 `abbfde3b6` 和 UMDK 25.12.0-B089 为基线。Python 页对象、清单、收据和交接协议与配套开发分支相同，两个版本使用相同的对象键和序列化格式。reader 和 owner 均显式配置 host、port。旧 SDK 的 owner 使用 `enable_cross_node_connection=False` 固定连接；服务发现或可切换到备节点的写客户端均不能执行条件写。旧 SDK 的 `read(ReadParam)` 可取连续字节片段，本实现使用整页 `get_read_only_buffers` 保活对象并校验摘要。
+
+两侧 worker 及其内置 master 均使用此版本。元数据查询沿初次路由和重定向透传与新版本同号的 `QueryMetaReqPb.skip_add_location = 7`，仅查询大小或存在性时不会在目录中登记请求者为副本。老 master 会忽略此 protobuf 可选字段，混合部署不能据此验证本机窗口限额。严格目录查询另外设置 `QuerySizeReqPb.require_complete = 6`。元数据路由或远端 RPC 失败时先尝试已启用的 etcd 后备。主目录确认不存在或后备找到实际元数据后才确认这一项；单凭失败的 RPC、etcd 超时或后备查无记录都会留下未确认项并报错。普通大小查询和存在性查询保留旧版错误处理。阶段一使用普通 KV worker→worker URMA 和本地 GPU 搬运。单机 pipeline RH2D 的构建选项和 MLCacheDirect 不属于这组 API 的依赖。
+
+
+推理进程使用两个已认证的 `KVClient`，分别连接计算节点的 reader worker 和池内选定的 owner worker。reader 使用本地缓存和注册会话，owner 使用显式 host、port。将模型权重、量化/布局、TP 分片、索引器版本及租户内的共享范围纳入 namespace。DataSystem 的租户凭据决定跨租户访问权限。
+
+```python
+from yr.datasystem import HiSparseStore, KVClient
+
+reader = KVClient(local_host, local_port)
+owner = KVClient(pool_host, pool_port, enable_cross_node_connection=False)
+reader.init()
+owner.init()
+store = HiSparseStore(reader, 1 << 20, owner_client=owner, namespace=compatibility_id)
+shard = store.put("prefill.164.layer0", b"abcdefgh")
+store.publish_manifest(prefix_key, {"kv": shard}, op_id="publish.164", required_roles={"kv"})
+with store.retain(prefix_key) as page:
+    with store.acquire_read(page["kv"]) as lease:
+        selected = bytes(lease.view[2:4])
+```
+
+`set_immutable` 向指定 worker 发一次 NX 发布，转发相同凭据、写模式和依赖键。该 worker 不可用时此次调用失败；调用方可以使用原 op_id 重试。集群随后仍可迁移数据。`store.locations(refs)` 逐项返回大小及目录中的 worker ID（当前为 worker 对外通告的 host:port），启用租户认证时查询位置需要有元数据读取权限的 AK/SK。位置查询可以在首次读入前检查冷数据来自指定节点。传输介质通过 native transport 指标核验。
+
+## 确认与恢复
+
+多个框架 worker 可能同时为同一前缀计算出 KV 和 indexer。每个写者先取得独立的候选，逐个分片写入。收齐全部分片后，owner 对同一页键执行一次带依赖的 NX 发布，返回实际入选的整份清单。SDK 按角色、摘要和长度核对候选。相同内容可以来自不同的操作 ID。两份计算结果不同时，框架继续用自己的请求私有数据。网络错误和不完整的收据会向调用方传播。
+
+```python
+roles = {"kv", "index"}
+with store.prefix_candidate(prefix_key, roles=roles) as candidate:
+    shards = {role: store.put(candidate.shard_id(role), payloads[role]) for role in roles}
+    winner = candidate.publish(shards, required_roles=roles)
+    if candidate.matches:
+        with store.retain(prefix_key) as retained:
+            assert dict(retained) == winner
+```
+
+候选暂存的分片仅供本写者本次发布使用。退出上下文后，未被清单引用的候选对象、意图与收据一并释放，已发布的公共引用可被后续清单复用。正常入选的页可用 `query_commit(candidate.publish_op_id)` 查询清单收据。已有的 `publish_manifest` 仍按显式操作 ID 检查不可变提交。
+
+### 写者进程故障后的候选对账
+
+可为公共 store 配置 `candidate_journal_dir`，在本机可持久保存的卷上为写者分配专用目录，权限为 0700。调用 `prefix_candidate` 时一次传入所有角色。SDK 在首次远端操作前以 0600 文件保存页键、尝试 UUID、角色集和存储域的摘要，并同步文件内容和目录项。正常退出时移除记录。该选项只在公共候选发布时产生文件 I/O，读路径和请求私有的 decode 行写回沿用内存路径。共享前缀低频写入的文件同步开销需计入发布时延。
+
+恢复方核实原写者已退出、该候选已提交的 RPC 均已终止后，使用原租户、owner 端点、namespace、持久化配置及日志目录打开 store。对这个写者留下的每份记录执行以下调用。SDK 从 owner 查询获胜清单，保留其引用，清理本次尝试的其他分片并补齐清单收据。成功处理后删除日志，同一记录可重复对账。运维应按单写者隔离目录或逐个识别已停止的尝试，恢复过程可能与其他候选同时发布。
+
+```python
+from pathlib import Path
+
+for record in Path(candidate_journal_dir).glob("*.candidate.json"):
+    store.reconcile_journal_offline(record)
+```
+
+分片 RPC 超时且未观察到其提交收据时，SDK 保留暂存记录并传播原始错误，以供排空后对账。清单 NX 应答遗失时，上下文先重放同一不可变候选。仍无法确认或清理发生错误时，`IncompletePublication.candidate` 可用于重试 `close()`。未配置本地日志的部署可在写入前自行保存 `page_key`、`attempt_id` 和角色集，并在原写者及 RPC 停止后调用 `reconcile_candidate_offline(page_key, attempt_id, roles)`。集群没有从所有 KV 键枚举未完成尝试的自动清理器。单个实例硬停止且缺少尝试记录时，孤立暂存可能继续占用池空间。
+
+### 按显式操作 ID 重放
+
+每次对象写入依次记录不可变意图、载荷、完成收据，同一 op_id 绑定一个摘要和长度。`publish_manifest` 核对所有角色的收据，经 native NX 将清单和 nested keys 一起交给 master。并发生产等价前缀时返回胜出的引用。不同内容或同一 op_id 对应不同意图会抛出 `CommitConflict`。用 `required_roles` 传入框架本次模型的完整角色集合。
+
+`query_commit(op_id)` 返回确认收据，目录中尚无收据时返回 `None`。若提交应答遗失，保留源数据，先查询，再按原操作和原内容重试。清单条件发布与其操作收据是两次原生写入，期间其他请求已经可以读取完整清单。
+
+`durable=True` 为数据、意图、清单和收据选择同步 `WRITE_THROUGH_L2_CACHE`，需要 owner 配置可写的 L2 后端；默认内存模式的恢复能力依赖存活的 worker 副本。两种模式用独立键域。读取时重新核对长度和 SHA-256，相同不可变对象的并发读者共享一次校验和物化。
+
+持久部署中，worker 使用共享且可恢复的 L2，并将每个节点的 `rocksdb_store_dir` 放在跨重启保留的独立卷上，设置 `rocksdb_write_mode=sync` 和 `enable_l2_cache_fallback=true`。原位恢复保留原集群的 etcd 拓扑和 worker 自身的通告地址。启动日志应显示 `Restarted node, try recovery from local metadata store`。完成正常退群后重新加入会初始化该节点的元数据卷，整组缩容到零再重新建群需要另行恢复目录。持久层对象文件本身不能重建租户目录、发布次序或引用关系。
+
+客户端和 worker 需一起更新。持久模式的目录查询通过租户鉴权的 `QuerySize` 读取 master 元数据，即使副本位置列表为空仍可解析清单。HiSparse 记录均非空，零长度表示目录缺失，网络错误直接返回调用方。随后 GET 按元数据中的版本取 L2 并校验数据。确认模式、查询、保活和离线回收均使用同一套目录语义。
+
+## 窗口与线程
+
+每个公共 store 及其派生的私有会话共享 `window_bytes`。预留写与读 pin 共同计费；`window_used` 和 `peak_window_bytes` 统计当前值及高水位。请求超额立即得到 `BufferError`，由上层分波。同一对象并发读取只占一次物理预算。调用方可以传入一个有界线程池运行 `prefetch(ref, executor=pool)`，它返回 future，预留发生在入队前；取消某个订阅会在本次传输排空后释放它的份额。已运行的读者通过 `ReadLease.release()` 或上下文退出归还。设备最后一次 DMA 完成后才能释放派生视图和租约。
+
+读写预算锁只保护计数，物化锁只保护在途表；多个页的网络 I/O 及哈希均在锁外执行。并发订阅通过 Future 完成通知。ARMv9 上可将推理进程、传输线程池及内存绑定到 GPU PCIe 和主机网口相邻的 NUMA 节点。直接写 `begin_write` 的可写视图可以省去 `put` 对外部可变缓冲区做稳定快照的开销。提交开始后调用方须停止修改该视图。
+
+SDK 窗口只计正在使用的载荷。本机 worker 释放 SHM 引用后可以继续缓存已读的副本；其原生分配上限由 `shared_memory_size_mb` 控制，`eviction_high_watermark_ratio`、`eviction_low_watermark_ratio` 控制后台逐出。部署预算还要包含 owner 的权威副本、SDK 传输池（`fast_transport_mem_size`）、元数据、设备插件 pinned staging 与进程其余内存。做容量验收时分别采 worker 实际 SHM、进程 RSS 和 SDK 高水位。使用 `HiSparseStore(..., profile=True)` 可经 `profile_snapshot()` 获取成功操作的纳秒累计耗时和载荷字节，其中包含读物化、读写摘要、owner 写入和写元数据。私有派生会话共享统计；默认关闭时跳过读时钟和更新统计锁。可用 `ENABLE_PERF` 构建 native perf 点，由 DataSystem 已有 access/transport 记录定位 SET、GET 和实际承载介质。
+
+## 生命周期
+
+- 共享页采用 TTL=0。清单的 nested keys 保留分片间的关系；`retain` 在本机注册会话取得额外的全局引用，同时验证必需分片存在。跨模块传递只读 `LogicalRef`，最后一个逻辑使用者调用 `release()`；失败后用同一个 handle 重试。物理 pin 独立于逻辑引用。
+- 私有 decode 页面使用 `private = store.private_request()`，通过 `private.store.begin_write` 或 `private.put` 写入，私有 scope 内读取。新旧版本应使用不同 op_id；所有消费者排空后可 `private.discard(old_ref)`，请求结束后 `private.close()`。同一会话有写入或读租在途时拒绝清理。P/D 转交使用下一节的单次票据；保留原始 secret 以恢复生产端清理。
+- 公共池采用可管理的 namespace 轮换。上线新 epoch 指向新 namespace；调度方保存这一 epoch 的完整写入/发布 op_id 清单，包含失败、等价竞争和未发布操作。下线旧 epoch 后，等待所有客户端停止准入，排空网络/设备工作并释放全部逻辑、物理租约。此时旧 store 的 `purge_offline(op_ids)` 可回收整个 epoch，包含失败写入留下的意图。可先列发布 op_id，再列载荷 op_id。每次清理最后删除意图，应答遗失或部分删除可以用原清单重试。
+- 异常退出的私有请求可用保存的 secret 与原操作清单重建 `store.private_request(secret).store`，在原进程与接管方均已排空后执行同样的 `purge_offline(op_ids)`。当前 SDK 的在线回收覆盖显式结束的私有页和读写租约。公共池自动跨 namespace 扫描、孤立写入探测、活动页的在线 TTL/容量 GC 仍需目录侧策略。未记录写入清单时，应为旧池保留容量直至运维完成恢复。
+
+## Prefill 与 decode 单次交接
+
+prefill 和 decode 使用同一租户、namespace、写入 owner 和持久化级别。控制面为每次请求生成独有的高熵 `ticket`，仅向授权接收端传递。两端若须独立计算票据，用部署密钥对带长度的 namespace、bootstrap 端点和本次唯一 room/generation 做 HMAC。公开的地址与 room 编号不足以充当私有能力。每个接收代次还要生成自己的随机 `claimant`。两端在本次重试中分别沿用同一票据和同一 claimant。
+
+| 操作 | 生效和回收条件 |
+|---|---|
+| `private.seal_handoff(ticket, shards, metadata)` | 使用 `store.private_request()` 新建的独占源 owner。源 D2H、提交和所有本地读写租约已排空。角色映射指向此 owner 的已提交版本；全部为公共前缀时允许空映射。metadata 是应用定义的 JSON 对象，可记录公共前缀键和有效行数。密封后源 owner 停止新的读写、丢弃和提前关闭。 |
+| `store.claim_handoff(ticket, claimant)` | decode 侧在写入 owner 上用原生不可变条件写争抢单一接收权。得到 `claim.metadata`、`claim.shards` 和只允许读取清单内分片的 `claim.store`。同一存活的 store 与 claimant 可重试。其他接收会话被拒绝。 |
+| `claim.ack()` 或 `claim.abort()` | 接收方先排空源快照的设备读取并归还租约。ACK 表示导入已完成，abort 表示接收失败且已排空。后续 decode 使用 `store.private_request()` 新建的独立可写代次。两种终态互斥，重复同一种结果是幂等的。 |
+| `store.handoff_status(ticket)` | 单次查询，返回 `missing`、`offered`、`claimed`、`acked`、`aborted` 或 `cancelled`。应用在调度回调中按截止时间和间隔检查，SDK 不启动后台轮询。 |
+| `private.cancel_handoff(ticket)` | 尚未被领取时通过同一条件写门闩取消并返回 True。接收者已赢得领取时返回 False，生产端继续持有数据直至可见 ACK 或 abort。 |
+| `private.finish_handoff(ticket)` | 在 acked、aborted、cancelled 后移除快照并回收源 owner 的全部版本及收据。清理失败可重试，进程重启后用保存的 source secret 和 ticket 恢复。 |
+
+下面的调用按两个进程的执行顺序排列。实际部署用调度器或 bootstrap 通道通知接收方。
+
+```python
+private = prefill_store.private_request()
+tail = private.put("tail-v1", b"abcd")
+private.seal_handoff(ticket, {"tail": tail}, {"valid_rows": 1})
+
+claim = decode_store.claim_handoff(ticket, claimant)
+new_owner = decode_store.private_request()
+with claim.store.acquire_read(claim.shards["tail"]) as lease:
+    new_tail = new_owner.put("decode-v1", bytes(lease.view))
+claim.ack()
+
+if prefill_store.handoff_status(ticket) == "acked":
+    private.finish_handoff(ticket)
+# decode 完成、所有设备消费者排空后
+new_owner.close()
+```
+
+网络调用超时后可以用原参数重试或查询状态。ACK 写入已成功但响应丢失时，生产端可根据写入 owner 上的终态清理。ACK 尚未写入时，源页保留。进程重启可用 `prefill_store.private_request(saved_secret).finish_handoff(ticket)` 重试已终止请求的清理。曾用原始 secret 开启可写恢复会话的源不再适合独占交接，可以将所需字节置入新的独占 owner。接收者崩溃且没有可见终态时，记录维持 claimed；墙钟过期本身无法证明设备访问已排空，SDK 不自动将这次领取转给其他进程。
+
+每个已结束票据保留小型控制记录，防止迟到的领取或旧应答复活请求。轮换并停用整个 namespace、所有参与方都已停机或完成排空后，维护端用保存的票据清单调用 `store.purge_handoffs_offline(tickets)` 回收这些记录。尚未完成 finish 的票据会被拒绝。部分删除可按相同清单重试，旧 namespace 和票据停止复用。
+
+## 开发验证
+
+在安装与源码匹配的 SDK 后，于仓库根目录执行 `python -m unittest discover -s tests/python -p test_hisparse.py -v`。该测试使用受控 KV fixture 检查失去提交应答、容量耗尽、并发条件写、取消订阅和回收重试。
+
+仓库现有 Python 用例的 worker 配置生成后，从项目的 Python 测试工作目录运行 `python -m unittest test_kv_cache_client.TestKVClientMethods.test_hisparse_immutable_owner_and_nested_refs -v`。此用例经过 native client、worker 和 master，验证位置、重复提交及释放逻辑引用后的再次取回。

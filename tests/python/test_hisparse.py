@@ -1,0 +1,650 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# Licensed under the Apache License, Version 2.0.
+
+import json
+import tempfile
+import threading
+import unittest
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from yr.datasystem.hisparse import CommitConflict, HiSparseStore, IncompletePublication, IncompleteRelease, ObjectRef
+
+
+class Buffer:
+    def __init__(self, data):
+        self.data = data
+
+    def immutable_data(self):
+        return memoryview(self.data)
+
+
+class MemoryKV:
+    def __init__(self):
+        self.values = {}
+        self.durable_keys = set()
+        self.writes = []
+        self.reads = []
+        self.lock = threading.Lock()
+        self.delay_reads = None
+        self.fail_write = None
+        self.fail_before_write = None
+        self.fail_delete = None
+        self.references = Counter()
+        self.dependencies = {}
+
+    def set_immutable(self, key, data, *, durable, dependencies=()):
+        with self.lock:
+            if self.fail_before_write and self.fail_before_write in key:
+                self.fail_before_write = None
+                raise TimeoutError(key)
+            self.writes.append(key)
+            self.values.setdefault(key, bytes(data))
+            self.dependencies.setdefault(key, set(dependencies))
+            if durable:
+                self.durable_keys.add(key)
+            if self.fail_write and self.fail_write in key:
+                self.fail_write = None
+                raise TimeoutError(key)
+
+    def exist(self, keys):
+        with self.lock:
+            return [k in self.values for k in keys]
+
+    def get(self, keys):
+        with self.lock:
+            return [self.values.get(k) for k in keys]
+
+    def increase_refs(self, keys):
+        with self.lock:
+            self.references.update(keys)
+        return []
+
+    def decrease_refs(self, keys):
+        with self.lock:
+            self.references.subtract(keys)
+        return []
+
+    def query_object_sizes(self, keys):
+        with self.lock:
+            return [len(self.values.get(key, b"")) for key in keys]
+
+    def get_object_locations(self, keys):
+        with self.lock:
+            return [(len(self.values[k]), ["owner"]) if k in self.values else (0, []) for k in keys]
+
+    def get_read_only_buffers(self, keys):
+        if self.delay_reads:
+            started, resume = self.delay_reads
+            started.set()
+            if not resume.wait(5):
+                raise TimeoutError("read did not resume")
+        self.reads.extend(keys)
+        return [Buffer(value) if value is not None else None for value in self.get(keys)]
+
+    def delete(self, keys):
+        with self.lock:
+            for key in keys:
+                if self.fail_delete and self.fail_delete in key:
+                    self.fail_delete = None
+                    return [key]
+                self.values.pop(key, None)
+            return []
+
+
+class HiSparseTest(unittest.TestCase):
+    def setUp(self):
+        self.kv = MemoryKV()
+        self.store = HiSparseStore(self.kv, 8)
+
+    def test_prefill_prefix_and_private_decode(self):
+        first = self.store
+        ref = first.put("layer-0", b"ABCDEFGH")
+        written = first.publish_manifest("prefix", {"kv": ref}, op_id="prefill", required_roles=["kv"])
+        second = HiSparseStore(self.kv, 8)
+        self.assertEqual([written, None, written], second.resolve(["prefix", "other", "prefix"]))
+        with second.retain("prefix") as active:
+            self.assertEqual(written, active)
+            self.assertEqual(self.kv.references[ref.key], 1)
+        active.release()
+        self.assertEqual(self.kv.references[ref.key], 0)
+        self.assertIn({ref.key}, self.kv.dependencies.values())
+        self.assertEqual(second.locations([ref] * 65), [(8, ["owner"])] * 65)
+        self.assertEqual(self.kv.reads, [])
+        with second.acquire_read(written["kv"]) as lease:
+            self.assertEqual(bytes(lease.view[2:4]), b"CD")
+            self.assertEqual(second.window_used, 8)
+        private = second.private_request()
+        tail = private.put("tail:1", b"IJ")
+        with private.store.acquire_read(tail) as lease:
+            self.assertEqual(bytes(lease.view), b"IJ")
+            with self.assertRaises(BufferError):
+                private.discard(tail)
+        with self.assertRaises(ValueError):
+            second.acquire_read(tail)
+        with self.assertRaises(ValueError):
+            second.publish_manifest("tail", {"kv": tail}, op_id="reject")
+        with self.assertRaises(ValueError):
+            private.store.publish_manifest("tail", {"kv": tail}, op_id="reject")
+        private.close()
+        self.assertFalse(self.kv.exist([tail.key])[0])
+        self.assertTrue(self.kv.exist([ref.key])[0])
+        self.assertEqual(second.window_used, 0)
+        self.assertEqual(second.peak_window_bytes, 8)
+
+    def test_commit_replay_lost_acks_and_immutability(self):
+        self.kv.fail_write = ".data."
+        with self.assertRaises(TimeoutError):
+            self.store.put("fixed-op", b"data")
+        self.assertIsNone(self.store.query_commit("fixed-op"))
+        with self.assertRaises(CommitConflict):
+            self.store.put("fixed-op", b"different"[:8])
+        self.kv.fail_write = ".receipt."
+        with self.assertRaises(TimeoutError):
+            self.store.put("fixed-op", b"data")
+        ref = self.store.query_commit("fixed-op")
+        self.assertEqual(self.store.put("fixed-op", b"data"), ref)
+        self.assertEqual(ObjectRef.from_dict(ref.to_dict()), ref)
+        with self.assertRaises(ValueError):
+            self.store.publish_manifest("page", {"kv": ref}, op_id="rejected", required_roles=["kv", "index"])
+        with self.assertRaises(ValueError):
+            self.store.publish_manifest("page", {"kv": replace(ref, size=1)}, op_id="bad")
+        self.assertEqual(self.store.resolve(["page"]), [None])
+        self.kv.fail_write = ".manifest."
+        with self.assertRaises(TimeoutError):
+            self.store.publish_manifest("page", {"kv": ref}, op_id="publish")
+        accepted = self.store.publish_manifest("page", {"kv": ref}, op_id="publish")
+        self.assertEqual(self.store.query_commit("publish"), accepted)
+
+    def test_competing_manifests_and_durability(self):
+        def publish(op):
+            store = HiSparseStore(self.kv, 8, durable=True)
+            ref = store.put(op, b"equal")
+            return store.publish_manifest("page", {"kv": ref}, op_id="publish-" + op)
+        with ThreadPoolExecutor(2) as executor:
+            results = list(executor.map(publish, ["a", "b"]))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(self.kv.durable_keys, set(self.kv.values))
+        store = HiSparseStore(self.kv, 8, durable=True)
+        other = store.put("different", b"different"[:8])
+        with self.assertRaises(CommitConflict):
+            store.publish_manifest("page", {"kv": other}, op_id="conflict")
+        self.assertEqual(self.store.resolve(["page"]), [None])
+        with self.assertRaises(ValueError):
+            HiSparseStore(self.kv, 8, namespace="other", durable=True).acquire_read(other)
+
+    def test_prefix_candidates_elect_one_complete_writer(self):
+        roles = ("kv", "index")
+        for equal in (True, False):
+            with self.subTest(equal=equal):
+                barrier = threading.Barrier(2)
+                key = str(equal)
+
+                def publish(writer):
+                    store = HiSparseStore(self.kv, 8, durable=True)
+                    with store.prefix_candidate(key) as candidate:
+                        refs = {role: store.put(candidate.shard_id(role), bytes([i + (0 if equal else writer)]))
+                                for i, role in enumerate(roles)}
+                        barrier.wait(5)
+                        winner = candidate.publish(refs, required_roles=roles)
+                        return refs, winner, candidate.matches
+
+                with ThreadPoolExecutor(2) as executor:
+                    a, b = executor.map(publish, (1, 2))
+                self.assertEqual(a[1], b[1])
+                self.assertIn(a[1], (a[0], b[0]))
+                self.assertEqual(a[2] + b[2], 2 if equal else 1)
+                store = HiSparseStore(self.kv, 8, durable=True)
+                self.assertEqual(store.resolve([key]), [a[1]])
+                op_id = store.prefix_candidate(key).publish_op_id
+                self.assertEqual(store.query_commit(op_id), a[1])
+                for refs, winner, _ in (a, b):
+                    for role, ref in refs.items():
+                        live = ref == winner[role]
+                        self.assertEqual(store.query_commit(ref.op_id), ref if live else None)
+                        self.assertEqual(ref.key in self.kv.values, live)
+                        self.assertEqual(store._key("intent", ref.op_id) in self.kv.values, live)
+                self.assertEqual(self.kv.dependencies[store._key("manifest", key)], {r.key for r in a[1].values()})
+
+    def test_candidate_failure_before_manifest_and_lost_publish_reply(self):
+        for stage in (".intent.", ".data.", ".receipt."):
+            with self.subTest(stage=stage), self.assertRaises(TimeoutError):
+                with self.store.prefix_candidate("partial") as candidate:
+                    self.kv.fail_write = stage
+                    ref_id = candidate.shard_id("kv")
+                    self.store.put(ref_id, b"x")
+            self.assertIsNone(self.store.query_commit(ref_id))
+            self.assertEqual(self.store.resolve(["partial"]), [None])
+            if stage == ".receipt.":
+                self.assertFalse(self.kv.values)
+            else:
+                self.assertTrue(self.kv.values)
+                self.store.reconcile_candidate_offline("partial", candidate.attempt_id, ["kv"])
+            self.assertFalse(self.kv.values)
+        with self.assertRaises(TimeoutError):
+            with self.store.prefix_candidate("complete") as candidate:
+                ref = self.store.put(candidate.shard_id("kv"), b"x")
+                self.kv.fail_write = ".manifest."
+                candidate.publish({"kv": ref}, required_roles=["kv"])
+        self.assertEqual(self.store.query_commit(candidate.publish_op_id), {"kv": ref})
+        self.assertEqual(self.store.query_commit(ref.op_id), ref)
+        self.assertEqual(self.store.resolve(["complete"]), [{"kv": ref}])
+
+    def test_unconfirmed_candidate_preserves_shards_until_reconciled(self):
+        candidate = self.store.prefix_candidate("page")
+        ref = self.store.put(candidate.shard_id("kv"), b"x")
+        with self.assertRaises(IncompletePublication) as pending:
+            with patch.object(self.store, "_select_manifest", side_effect=TimeoutError), candidate:
+                candidate.publish({"kv": ref}, required_roles=["kv"])
+        self.assertIs(pending.exception.candidate, candidate)
+        self.assertEqual(self.store.query_commit(ref.op_id), ref)
+        self.assertEqual(self.store.resolve(["page"]), [None])
+        pending.exception.candidate.close()
+        self.assertEqual(self.store.query_commit(candidate.publish_op_id), {"kv": ref})
+        leftover = self.store.prefix_candidate("page")
+        unselected = self.store.put(leftover.shard_id("kv"), b"y")
+        self.store.reconcile_candidate_offline("page", leftover.attempt_id, ["kv"])
+        self.store.reconcile_candidate_offline("page", candidate.attempt_id, ["kv"])
+        self.assertIsNone(self.store.query_commit(unselected.op_id))
+        self.assertEqual(self.store.query_commit(ref.op_id), ref)
+
+    def test_candidate_reuses_only_published_shards(self):
+        owner = self.store.private_request()
+        with self.assertRaises(ValueError):
+            owner.store.prefix_candidate("page")
+        owner.close()
+        with self.store.prefix_candidate("first") as first:
+            ref = self.store.put(str(first.shard_id("kv")), b"x")
+            with self.assertRaisesRegex(ValueError, "role mismatch"):
+                first.publish({"other": ref}, required_roles=["other"])
+            with self.store.prefix_candidate("other") as other, self.assertRaises(ValueError):
+                other.publish({"kv": ref}, required_roles=["kv"])
+            with self.assertRaises(ValueError):
+                self.store.publish_manifest("legacy", {"kv": ref}, op_id="legacy")
+            first.publish({"kv": ref}, required_roles=["kv"])
+        with self.store.prefix_candidate("other") as other:
+            self.assertEqual(other.publish({"kv": ref}, required_roles=["kv"]), {"kv": ref})
+            self.assertTrue(other.matches)
+        legacy = self.store.put("prefix-shard/foo", b"x")
+        self.store.publish_manifest("legacy", {"kv": legacy}, op_id="old-publish")
+        with self.store.prefix_candidate("legacy") as other:
+            mine = self.store.put(other.shard_id("kv"), b"x")
+            self.assertEqual(other.publish({"kv": mine}, required_roles=["kv"]), {"kv": legacy})
+            self.assertTrue(other.matches)
+        self.assertIsNone(self.store.query_commit(mine.op_id))
+        self.assertEqual(self.store.put(str(ref.op_id), b"x"), ref)
+        old_name = f"prefix-shard/{'4' * 64}/{'3' * 32}/{'5' * 64}"
+        old_ref = self.store.put(old_name, b"y")
+        self.store.publish_manifest("old-shape", {"kv": old_ref}, op_id="old-shape")
+
+    def test_candidate_journal_survives_writer_loss(self):
+        roles = ("kv", "index")
+        with tempfile.TemporaryDirectory() as directory:
+            store = HiSparseStore(self.kv, 8, candidate_journal_dir=directory)
+            def records():
+                return list(Path(directory).glob("*.candidate.json"))
+
+            with self.assertRaisesRegex(ValueError, "all candidate roles"):
+                store.prefix_candidate("page").shard_id("kv")
+            with store.prefix_candidate("page", roles=roles) as complete:
+                key = complete.shard_id("kv")
+                path, = records()
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(path.read_text())["roles"], ["index", "kv"])
+                ours = {"kv": store.put(key, b"x"), "index": store.put(complete.shard_id("index"), b"i")}
+                winner = complete.publish(ours, required_roles=roles)
+            self.assertEqual(records(), [])
+            abandoned = store.prefix_candidate("page", roles=roles)
+            orphan = store.put(abandoned.shard_id("kv"), b"y")
+            path, = records()
+            wrong = HiSparseStore(self.kv, 8, namespace="other", candidate_journal_dir=directory)
+            with self.assertRaisesRegex(ValueError, "another store"):
+                wrong.reconcile_journal_offline(path)
+            self.assertTrue(path.exists())
+            recovered = HiSparseStore(self.kv, 8, candidate_journal_dir=directory)
+            recovered.reconcile_journal_offline(path)
+            recovered.reconcile_journal_offline(path)
+            self.assertEqual(records(), [])
+            self.assertIsNone(store.query_commit(orphan.op_id))
+            self.assertEqual(store.resolve(["page"]), [winner])
+
+    def test_journal_reconciles_after_manifest_before_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = HiSparseStore(self.kv, 8, candidate_journal_dir=directory)
+            candidate = store.prefix_candidate("page", roles=["kv"])
+            ref = store.put(candidate.shard_id("kv"), b"x")
+            self.kv.fail_before_write = store._key("intent", candidate.publish_op_id)
+            with self.assertRaises(TimeoutError):
+                candidate.publish({"kv": ref}, required_roles=["kv"])
+            self.assertIsNone(store.query_commit(candidate.publish_op_id))
+            path, = Path(directory).glob("*.candidate.json")
+            recovered = HiSparseStore(self.kv, 8, candidate_journal_dir=directory)
+            recovered.reconcile_journal_offline(path)
+            self.assertEqual(store.query_commit(candidate.publish_op_id), {"kv": ref})
+            self.assertEqual(store.query_commit(ref.op_id), ref)
+            self.assertFalse(path.exists())
+
+    def test_journal_reconciles_late_shard_rpc_after_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = HiSparseStore(self.kv, 8, candidate_journal_dir=directory)
+            delayed = []
+            submit = self.kv.set_immutable
+
+            def delay_payload(key, data, **kwargs):
+                if ".data." in key:
+                    delayed.append((key, bytes(data), kwargs))
+                    raise TimeoutError("remote write still pending")
+                submit(key, data, **kwargs)
+
+            with self.assertRaises(TimeoutError), self.assertLogs("yr.datasystem.hisparse", level="WARNING"):
+                with patch.object(self.kv, "set_immutable", side_effect=delay_payload):
+                    with store.prefix_candidate("page", roles=["kv"]) as candidate:
+                        store.put(candidate.shard_id("kv"), b"x")
+            path, = Path(directory).glob("*.candidate.json")
+            key, data, kwargs = delayed[0]
+            submit(key, data, **kwargs)
+            self.assertIn(key, self.kv.values)
+            store.reconcile_journal_offline(path)
+            self.assertFalse(self.kv.values)
+            self.assertFalse(path.exists())
+
+    def test_durable_directory_with_no_resident_worker(self):
+        store = HiSparseStore(self.kv, 8, durable=True)
+        ref = store.put("kv", b"1234")
+        manifest = store.publish_manifest("prefix", {"kv": ref}, op_id="publish")
+        with patch.object(self.kv, "exist", side_effect=AssertionError("resident-only lookup")):
+            self.assertEqual(store.resolve(["absent", "prefix"]), [None, manifest])
+            with store.retain("prefix") as active:
+                with store.acquire_read(active["kv"]) as lease:
+                    self.assertEqual(bytes(lease.view), b"1234")
+            self.assertEqual(store.put("kv", b"1234"), ref)
+            self.assertEqual(store.publish_manifest("prefix", {"kv": ref}, op_id="publish"), manifest)
+            with self.assertRaises(CommitConflict):
+                store.put("kv", b"5678")
+            with patch.object(self.kv, "query_object_sizes", side_effect=TimeoutError):
+                with self.assertRaises(TimeoutError):
+                    store.resolve(["absent", "prefix"])
+            store.purge_offline(["kv", "publish"])
+            self.assertEqual(store.resolve(["prefix"]), [None])
+
+    def test_partial_reference_failure_and_release_retry(self):
+        kv = self.store.put("kv", b"1234")
+        index = self.store.put("index", b"ab")
+        self.store.publish_manifest("page", {"kv": kv, "index": index}, op_id="pub")
+        native_increase = self.kv.increase_refs
+        native_decrease = self.kv.decrease_refs
+
+        def partial_increase(keys):
+            native_increase([kv.key])
+            return [index.key]
+
+        self.kv.increase_refs = partial_increase
+        self.kv.decrease_refs = lambda keys: list(keys)
+        with self.assertRaises(IncompleteRelease) as failure:
+            self.store.retain("page")
+        self.assertEqual(self.kv.references[kv.key], 1)
+        self.kv.decrease_refs = native_decrease
+        failure.exception.logical_ref.release()
+        self.assertEqual(self.kv.references[kv.key], 0)
+        self.kv.increase_refs = native_increase
+        self.kv.values.pop(index.key)
+        with self.assertRaises(KeyError):
+            self.store.retain("page")
+        with self.assertRaises(KeyError):
+            self.store.publish_manifest("other", {"index": index}, op_id="bad")
+        self.assertEqual(self.store.resolve(["other"]), [None])
+        self.assertFalse(any(self.kv.references.values()))
+
+    def test_physical_budget_single_flight_cancel_and_corruption(self):
+        ref = self.store.put("full", b"12345678")
+        started, resume = threading.Event(), threading.Event()
+        self.kv.delay_reads = started, resume
+        with ThreadPoolExecutor(2) as executor:
+            a = self.store.prefetch(ref, executor=executor)
+            self.assertTrue(started.wait(5))
+            b = self.store.prefetch(ref, executor=executor)
+            cancelled = self.store.prefetch(ref, executor=executor)
+            self.assertTrue(cancelled.cancel())
+            with self.assertRaises(BufferError):
+                self.store.begin_write("other", 1)
+            resume.set()
+            first, second = a.result(5), b.result(5)
+            first.release()
+            first.release()
+            self.assertEqual(self.store.window_used, 8)
+            self.assertEqual(bytes(second.view), b"12345678")
+            second.release()
+            self.assertEqual(self.store.window_used, 0)
+        self.assertEqual(self.kv.reads, [ref.key])
+        self.kv.values[ref.key] = b"bad"
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.store.acquire_read(ref)
+        self.assertEqual(self.store.window_used, 0)
+
+    def test_offline_inventory_replays_partial_cleanup(self):
+        ref = self.store.put("shard", b"1234")
+        self.store.publish_manifest("prefix", {"kv": ref}, op_id="publish")
+        inventory = ["publish", "shard"]
+        self.kv.fail_delete = ".receipt."
+        with self.assertRaises(RuntimeError):
+            self.store.purge_offline(inventory)
+        self.store.purge_offline(inventory)
+        self.store.purge_offline(inventory)
+        self.assertEqual(self.kv.values, {})
+
+    def test_optional_profile_counts_physical_fetches(self):
+        self.assertEqual(self.store.profile_snapshot(), {})
+        store = HiSparseStore(self.kv, 8, profile=True)
+        private = store.private_request()
+        ref = private.put("tail", b"abcd")
+        with private.store.acquire_read(ref), private.store.acquire_read(ref):
+            profile = store.profile_snapshot()
+        self.assertEqual(profile["commits"], 1)
+        self.assertEqual(profile["materializations"], 1)
+        self.assertEqual(profile["materialized_bytes"], 4)
+        self.assertGreaterEqual(profile["read_checksum_ns"], 0)
+        private.close()
+
+    def test_private_write_leases_and_cleanup_retry(self):
+        private = self.store.private_request()
+        write = private.store.begin_write("write", 8)
+        write.view[:] = b"complete"
+        with self.assertRaises(BufferError):
+            private.close()
+        ref = private.store.commit(write)
+        self.assertEqual(private.store.commit(write), ref)
+        abandoned = private.store.begin_write("abandoned", 1)
+        private.store.abort(abandoned)
+        with self.assertRaises(ValueError):
+            private.store.commit(abandoned)
+        self.kv.fail_delete = ".receipt."
+        with self.assertRaisesRegex(RuntimeError, "partial"):
+            private.close()
+        private.close()
+        private.discard(ref)
+        self.assertFalse(self.kv.values)
+        self.assertEqual(self.store.window_used, 0)
+        with self.assertRaises(ValueError):
+            private.store.begin_write("stale", 1)
+
+
+    def test_pd_snapshot_is_private_and_claimed_once(self):
+        source = self.store.private_request()
+        ref = source.put("last", b"1234")
+        stray = source.put("not-offered", b"skip")
+        source.seal_handoff("room-a", {"kv": ref}, {"rows": 4})
+        source.seal_handoff("room-a", {"kv": ref}, {"rows": 4})
+        self.assertEqual(self.store.handoff_status("room-a"), "offered")
+        with self.assertRaises(RuntimeError):
+            source.put("late", b"x")
+        with self.assertRaises(RuntimeError):
+            source.discard(ref)
+        with self.assertRaises(RuntimeError):
+            source.close()
+        restarted_source = self.store.private_request(source.secret)
+        with self.assertRaises(RuntimeError):
+            restarted_source.store.purge_offline(["last"])
+        with self.assertRaises(BufferError):
+            restarted_source.finish_handoff("room-a")
+        decoder = HiSparseStore(self.kv, 8)
+        claim = decoder.claim_handoff("room-a", "generation-1")
+        self.assertIs(decoder.claim_handoff("room-a", "generation-1"), claim)
+        with self.assertRaises(CommitConflict):
+            decoder.claim_handoff("room-a", "generation-2")
+        with self.assertRaises(CommitConflict):
+            HiSparseStore(self.kv, 8).claim_handoff("room-a", "generation-1")
+        self.assertFalse(source.cancel_handoff("room-a"))
+        self.assertEqual(claim.metadata, {"rows": 4})
+        self.assertEqual(claim.shards, {"kv": ref})
+        self.assertFalse(hasattr(claim.store, "put"))
+        with self.assertRaises(ValueError):
+            claim.store.acquire_read(stray)
+        with claim.store.acquire_read(claim.shards["kv"]) as lease:
+            self.assertEqual(bytes(lease.view), b"1234")
+            with self.assertRaises(BufferError):
+                claim.ack()
+        self.kv.fail_write = "handoff-end"
+        with self.assertRaises(TimeoutError):
+            claim.ack()
+        self.assertEqual(self.store.handoff_status("room-a"), "acked")
+        with self.assertRaises(ValueError):
+            claim.store.acquire_read(ref)
+        claim.ack()
+        self.kv.fail_delete = ref.key
+        with self.assertRaises(RuntimeError):
+            restarted_source.finish_handoff("room-a")
+        restarted_source.finish_handoff("room-a")
+        source.finish_handoff("room-a")
+        self.assertEqual(self.store.handoff_status("room-a"), "acked")
+        self.assertEqual(self.kv.exist([stray.key, ref.key]), [False, False])
+        with self.assertRaises(CommitConflict):
+            self.store.private_request().seal_handoff("room-a", {}, {})
+
+    def test_pd_uncertain_offer_claim_and_abort(self):
+        source = self.store.private_request()
+        self.kv.fail_write = "handoff-offer"
+        with self.assertRaises(TimeoutError):
+            source.seal_handoff("room-b", {}, {"shared": []})
+        source.seal_handoff("room-b", {}, {"shared": []})
+        self.kv.fail_write = "handoff-gate"
+        with self.assertRaises(TimeoutError):
+            self.store.claim_handoff("room-b", "decode")
+        claim = self.store.claim_handoff("room-b", "decode")
+        self.assertEqual(claim.shards, {})
+        self.assertEqual(self.store.handoff_status("room-b"), "claimed")
+        with self.assertRaises(BufferError):
+            source.finish_handoff("room-b")
+        self.kv.fail_before_write = "handoff-end"
+        with self.assertRaises(TimeoutError):
+            claim.abort()
+        self.assertEqual(self.store.handoff_status("room-b"), "claimed")
+        self.assertIs(self.store.claim_handoff("room-b", "decode"), claim)
+        claim.abort()
+        source.seal_handoff("room-b", {}, {"shared": []})
+        with self.assertRaises(CommitConflict):
+            claim.ack()
+        source.finish_handoff("room-b")
+        self.assertEqual(self.store.handoff_status("room-b"), "aborted")
+
+    def test_pd_claim_cancel_race_and_explicit_deadline(self):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for i in range(12):
+                ticket = f"race-{i}"
+                source = self.store.private_request()
+                ref = source.put("t", b"tail")
+                source.seal_handoff(ticket, {"tail": ref}, {})
+                barrier = threading.Barrier(2)
+
+                def claim():
+                    barrier.wait()
+                    try:
+                        return self.store.claim_handoff(ticket, "worker")
+                    except CommitConflict:
+                        return None
+
+                def cancel():
+                    barrier.wait()
+                    return source.cancel_handoff(ticket)
+
+                a, b = pool.submit(claim), pool.submit(cancel)
+                claimed, cancelled = a.result(timeout=4), b.result(timeout=4)
+                self.assertEqual(claimed is None, cancelled)
+                if claimed is not None:
+                    self.assertTrue(self.kv.exist([ref.key])[0])
+                    claimed.abort()
+                source.finish_handoff(ticket)
+                self.assertFalse(self.kv.exist([ref.key])[0])
+        late = self.store.private_request()
+        late.seal_handoff("expired-room", {}, {})
+        self.kv.fail_write = "handoff-gate"
+        with self.assertRaises(TimeoutError):
+            late.cancel_handoff("expired-room")
+        self.assertTrue(late.cancel_handoff("expired-room"))
+        with self.assertRaises(CommitConflict):
+            self.store.claim_handoff("expired-room", "late-decode")
+        late.finish_handoff("expired-room")
+
+
+    def test_pd_source_capability_recovery_and_tombstone_gc(self):
+        legacy = self.store.private_request()
+        alias = self.store.private_request(legacy.secret)
+        with self.assertRaises(CommitConflict):
+            legacy.seal_handoff("exclusive", {}, {})
+        alias.close()
+        legacy.close()
+        source = self.store.private_request()
+        ref = source.put("row", b"1234")
+        self.kv.fail_write = "handoff-owner"
+        with self.assertRaises(TimeoutError):
+            source.seal_handoff("restart", {"x": ref}, {})
+        resumed = self.store.private_request(source.secret)
+        with self.assertRaises(RuntimeError):
+            resumed.store.acquire_read(ref)
+        resumed.seal_handoff("restart", {"x": ref}, {})
+        with self.assertRaises(BufferError):
+            self.store.purge_handoffs_offline(["restart"])
+        self.assertTrue(resumed.cancel_handoff("restart"))
+        self.kv.fail_delete = resumed.store._fence_key
+        with self.assertRaises(RuntimeError):
+            resumed.finish_handoff("restart")
+        resumed.finish_handoff("restart")
+        resumed.close()
+        self.kv.fail_delete = "handoff-gate"
+        with self.assertRaises(RuntimeError):
+            self.store.purge_handoffs_offline(["restart"])
+        self.store.purge_handoffs_offline(["restart"])
+        self.store.purge_handoffs_offline(["restart"])
+        self.assertEqual(self.store.handoff_status("restart"), "missing")
+
+
+    def test_pd_concurrent_decode_sessions_have_one_winner(self):
+        owner = self.store.private_request()
+        ref = owner.put("source", b"rows")
+        with owner.store.acquire_read(ref):
+            with self.assertRaises(BufferError):
+                owner.seal_handoff("one", {"kv": ref}, {})
+        owner.seal_handoff("one", {"kv": ref}, {})
+        barrier = threading.Barrier(6)
+
+        def try_claim(i):
+            receiver = HiSparseStore(self.kv, 8)
+            barrier.wait()
+            try:
+                return receiver.claim_handoff("one", str(i))
+            except CommitConflict:
+                return None
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            winners = [claim for claim in pool.map(try_claim, range(6)) if claim is not None]
+        self.assertEqual(len(winners), 1)
+        with winners[0].store.acquire_read(ref) as lease:
+            self.assertEqual(bytes(lease.view), b"rows")
+        winners[0].ack()
+        owner.finish_handoff("one")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1449,11 +1449,11 @@ void WorkerOcServiceGetImpl::AttemptGetObjectsLocally(const std::shared_ptr<GetR
 Status WorkerOcServiceGetImpl::QueryMetaDataFromMasterImpl(const HostPort &destMasterHostPort, uint64_t subTimeout,
                                                            const std::vector<std::string> &objKeysToQuery,
                                                            datasystem::master::QueryMetaRspPb &rsp,
-                                                           std::vector<RpcMessage> &payloads)
+                                                           std::vector<RpcMessage> &payloads, bool skipAddLocation)
 {
     PerfPoint point(PerfKey::WORKER_QUERY_META_IMPL);
     datasystem::master::QueryMetaReqPb req;
-    SetQueryMetaInfo(req, objKeysToQuery, destMasterHostPort.ToString(), true);
+    SetQueryMetaInfo(req, objKeysToQuery, destMasterHostPort.ToString(), true, skipAddLocation);
     std::shared_ptr<WorkerMasterOCApi> workerMasterApi =
         workerMasterApiManager_->GetWorkerMasterApi(destMasterHostPort);
     CHECK_FAIL_RETURN_STATUS(workerMasterApi != nullptr, K_RUNTIME_ERROR, "Get masterApi failed, cannot queryMeta");
@@ -1468,12 +1468,12 @@ Status WorkerOcServiceGetImpl::QueryMetaDataFromMasterImpl(const HostPort &destM
     std::vector<RpcMessage> tmpPayloads;
     RETURN_IF_NOT_OK(RedirectRetryWhenMetasMoving(req, rsp, tmpPayloads, func));
     RETURN_IF_NOT_OK(CorrectQueryMetaResponse(tmpPayloads, rsp, payloads));
-    RETURN_IF_NOT_OK(QueryMetadataFromRedirectMaster(rsp, subTimeout, payloads));
+    RETURN_IF_NOT_OK(QueryMetadataFromRedirectMaster(rsp, subTimeout, payloads, skipAddLocation));
     return Status::OK();
 }
 
 void WorkerOcServiceGetImpl::ProcessQueryMetaFailedObjsWhenMetaStoredInEtcd(
-    const std::unordered_set<std::string> &routeFailedObjectKeys, std::unordered_set<std::string> &&objectKeysNotExist,
+    const std::unordered_set<std::string> &routeFailedObjectKeys, const std::unordered_set<std::string> &objectKeysNotExist,
     const std::unordered_set<std::string> &objectKeysPuzzled, std::vector<master::QueryMetaInfoPb> &queryMetas,
     std::vector<std::string> &absentObjectKeys)
 {
@@ -1499,7 +1499,8 @@ void WorkerOcServiceGetImpl::ProcessQueryMetaFailedObjsWhenMetaStoredInEtcd(
 }
 
 Status WorkerOcServiceGetImpl::QueryMetadataFromMaster(const std::vector<std::string> &objectKeys, uint64_t subTimeout,
-                                                       QueryMetadataFromMasterResult &result, bool queryEtcdMeta)
+                                                       QueryMetadataFromMasterResult &result, bool queryEtcdMeta,
+                                                       bool skipAddLocation, bool requireComplete)
 {
     PerfPoint point(PerfKey::WORKER_QUERY_META_PRE);
     auto config = GetServerLatencyTraceConfig();
@@ -1532,14 +1533,14 @@ Status WorkerOcServiceGetImpl::QueryMetadataFromMaster(const std::vector<std::st
     for (auto &item : objKeysGrpByMaster) {
         BatchQueryMetaResult &res = batchQueryResults[idx++];
         auto *itemPtr = &item;
-        auto func = [&res, remainingUs, subTimeout, itemPtr, &traceID, dispatchTime, this]() {
+        auto func = [&res, remainingUs, subTimeout, itemPtr, &traceID, dispatchTime, skipAddLocation, this]() {
             TraceGuard traceGuard = Trace::Instance().SetTraceNewID(traceID, true);
             RETURN_IF_NOT_OK(InitTimeoutsFromDispatch(remainingUs, dispatchTime));
             HostPort masterAddr = itemPtr->first.GetAddress();
             const std::vector<std::string> &currentIds = itemPtr->second;
             datasystem::master::QueryMetaRspPb &rsp = res.rsp;
             Timer queryMetaTimer;
-            auto rc = QueryMetaDataFromMasterImpl(masterAddr, subTimeout, currentIds, rsp, res.payloads);
+            auto rc = QueryMetaDataFromMasterImpl(masterAddr, subTimeout, currentIds, rsp, res.payloads, skipAddLocation);
             if (rc.IsError()) {
                 LOG(ERROR) << FormatString("Query metadata from master[%s]: %s, elapsed %.3f ms", masterAddr.ToString(),
                                            rc.ToString(), queryMetaTimer.ElapsedMilliSecond());
@@ -1605,7 +1606,7 @@ Status WorkerOcServiceGetImpl::QueryMetadataFromMaster(const std::vector<std::st
     // If l2cache is disabled, there is no need to query meta in etcd.
     bool isL2CacheDisable = FLAGS_l2_cache_type == "none" || FLAGS_l2_cache_type == "distributed_disk";
     if (metaStoredInEtcd && queryEtcdMeta && !isL2CacheDisable) {
-        ProcessQueryMetaFailedObjsWhenMetaStoredInEtcd(routeFailedObjectKeys, std::move(objectKeysNotExist),
+        ProcessQueryMetaFailedObjsWhenMetaStoredInEtcd(routeFailedObjectKeys, objectKeysNotExist,
                                                        objectKeysPuzzled, queryMetas, absentObjectKeys);
     } else {
         absentObjectKeys.insert(absentObjectKeys.end(), objectKeysNotExist.begin(), objectKeysNotExist.end());
@@ -1618,11 +1619,34 @@ Status WorkerOcServiceGetImpl::QueryMetadataFromMaster(const std::vector<std::st
         absentObjectKeysWithVersion.emplace(id, deletingVersion);
     }
     point.RecordAndReset(PerfKey::WORKER_QUERY_META_OTHER);
+    if (requireComplete) {
+        return result.ConfirmKeys(objectKeys, std::move(objectKeysNotExist), grouped.failures, lastRc);
+    }
     return lastRc;
 }
 
+Status WorkerOcServiceGetImpl::QueryMetadataFromMasterResult::ConfirmKeys(
+    const std::vector<std::string> &objectKeys, std::unordered_set<std::string> confirmed,
+    const std::unordered_map<std::string, Status> &routeFailures, const Status &queryRc) const
+{
+    for (const auto &meta : queryMetas) {
+        confirmed.insert(meta.meta().object_key());
+    }
+    for (const auto &key : objectKeys) {
+        if (confirmed.count(key) == 0) {
+            RETURN_IF_NOT_OK(queryRc);
+            const auto routeError = routeFailures.find(key);
+            if (routeError != routeFailures.end()) {
+                return routeError->second;
+            }
+            RETURN_STATUS(K_TRY_AGAIN, "Incomplete directory lookup for QuerySize");
+        }
+    }
+    return Status::OK();
+}
+
 Status WorkerOcServiceGetImpl::QueryMetadataFromRedirectMaster(master::QueryMetaRspPb &rsp, uint64_t subTimeout,
-                                                               std::vector<RpcMessage> &payloads)
+                                                               std::vector<RpcMessage> &payloads, bool skipAddLocation)
 {
     for (const auto &redirectInfo : rsp.info()) {
         std::vector<RpcMessage> redirectPayloads;
@@ -1632,7 +1656,7 @@ Status WorkerOcServiceGetImpl::QueryMetadataFromRedirectMaster(master::QueryMeta
                                                  redirectInfo.change_meta_ids().end() };
         HostPort redirectMasterAddr;
         RETURN_IF_NOT_OK(GetPrimaryReplicaAddr(redirectInfo.redirect_meta_address(), redirectMasterAddr));
-        SetQueryMetaInfo(redirectQueryReq, redirectIds, redirectMasterAddr.ToString(), false);
+        SetQueryMetaInfo(redirectQueryReq, redirectIds, redirectMasterAddr.ToString(), false, skipAddLocation);
         std::shared_ptr<WorkerMasterOCApi> redirectWorkerMasterApi =
             workerMasterApiManager_->GetWorkerMasterApi(redirectMasterAddr);
         CHECK_FAIL_RETURN_STATUS(redirectWorkerMasterApi != nullptr, K_RUNTIME_ERROR,
@@ -1697,7 +1721,7 @@ Status WorkerOcServiceGetImpl::QueryMetaDataFromEtcd(const std::unordered_set<st
 }
 
 void WorkerOcServiceGetImpl::SetQueryMetaInfo(master::QueryMetaReqPb &req, const std::vector<std::string> &objectKeys,
-                                              const std::string &masterAddr, bool redirect)
+                                              const std::string &masterAddr, bool redirect, bool skipAddLocation)
 {
     // Get master addr successfully, query metadata by WorkerMastrOCApi.
     const std::string queryReqId = GetStringUuid();
@@ -1707,6 +1731,7 @@ void WorkerOcServiceGetImpl::SetQueryMetaInfo(master::QueryMetaReqPb &req, const
     *req.mutable_ids() = { objectKeys.begin(), objectKeys.end() };
     req.set_request_id(queryReqId);
     req.set_redirect(redirect);
+    req.set_skip_add_location(skipAddLocation);
     req.set_address(localAddress_.ToString());
 }
 
@@ -2646,7 +2671,8 @@ Status WorkerOcServiceGetImpl::QuerySize(const QuerySizeReqPb &req, QuerySizeRsp
     QueryMetadataFromMasterResult queryMetaResult;
     std::vector<master::QueryMetaInfoPb> &queryMetas = queryMetaResult.queryMetas;
     int64_t subTimeout = 0;
-    Status lastRc = QueryMetadataFromMaster(objectKeys, subTimeout, queryMetaResult);
+    Status lastRc = QueryMetadataFromMaster(objectKeys, subTimeout, queryMetaResult, true, /*skipAddLocation=*/true,
+                                           req.require_complete());
     std::unordered_map<std::string, uint64_t> result;
     result.reserve(queryMetas.size());
     for (auto queryIt = queryMetas.begin(); queryIt != queryMetas.end(); ++queryIt) {
@@ -2742,7 +2768,7 @@ Status WorkerOcServiceGetImpl::Exist(const ExistReqPb &req, ExistRspPb &rsp)
         std::vector<master::QueryMetaInfoPb> &queryMetas = queryResult.queryMetas;
         std::vector<RpcMessage> payloads;
         std::map<std::string, uint64_t> absentObjectKeys;
-        rc = QueryMetadataFromMaster(nonLocalKeys, 0, queryResult, req.query_l2cache());
+        rc = QueryMetadataFromMaster(nonLocalKeys, 0, queryResult, req.query_l2cache(), /*skipAddLocation=*/true);
         if (traceEnabled) {
             Trace::Instance().AddLatencyTick(LatencyTickKey::WORKER_EXIST_QUERYMETA_END);
         }
