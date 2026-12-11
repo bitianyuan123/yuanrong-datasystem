@@ -78,6 +78,7 @@ yr/datasystem/helm_chart/datasystem/templates/worker_daemonset.yaml
 yr/datasystem/helm_chart/datasystem/values.yaml
 yr/datasystem/hisparse_onload/__init__.py
 yr/datasystem/hisparse_onload/contract.py
+yr/datasystem/hisparse_onload/datasystem_source.py
 yr/datasystem/hisparse_onload/native.py
 yr/datasystem/hisparse_onload/native_backend.py
 yr/datasystem/hisparse_onload/page_directory.py

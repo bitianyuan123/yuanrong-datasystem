@@ -276,6 +276,78 @@ TEST(Store, PrefetchMergesSubscribersAndCancellationKeepsThePageUnreadable)
     EXPECT_TRUE(items[0].status.Is(StatusCode::K_STALE));
 }
 
+TEST(Store, ExternalBackingCompletesTransfersWithTheGivenBytesAndKeepsOnlyTheWindow)
+{
+    Store::Options options;
+    options.localBudgetBytes = WINDOW_BYTES;
+    options.externalBacking = true;
+    Store store(options);
+    std::atomic<int> transfers{ 0 };
+    store.SetTransferHook([&transfers](const std::string &, int64_t, std::vector<uint8_t> *) {
+        ++transfers;
+        return Status(StatusCode::K_PENDING);
+    });
+    EXPECT_TRUE(store.DeclareRemote("page.kv", -1, PAGE_BYTES).Is(StatusCode::K_INVALID_ARGUMENT));
+    EXPECT_TRUE(store.DeclareRemote("page.kv", 1, PAGE_BYTES).IsOk());
+    EXPECT_EQ(store.LocalityOf("page.kv"), Locality::K_REMOTE);
+
+    uint64_t ticket = 0;
+    std::vector<PrefetchItem> items;
+    const std::vector<ObjectRef> refs{ ObjectRef{ "page.kv", 1 } };
+    EXPECT_TRUE(store.Prefetch(refs, PAGE_BYTES, &ticket, &items).IsOk());
+    EXPECT_TRUE(items[0].status.Is(StatusCode::K_PENDING));
+    EXPECT_TRUE(store.CompleteTransfer("page.kv", 1, nullptr, PAGE_BYTES).Is(StatusCode::K_CORRUPT));
+    EXPECT_TRUE(store.PollPrefetch(ticket, &items).IsOk());
+    EXPECT_TRUE(items[0].status.Is(StatusCode::K_CORRUPT));
+    EXPECT_TRUE(store.CompleteTransfer("page.kv", 1, nullptr, 0).Is(StatusCode::K_NOT_FOUND));
+    EXPECT_EQ(store.LocalBytesUsed(), 0);
+
+    std::vector<uint8_t> bytes(PAGE_BYTES);
+    for (int64_t i = 0; i < PAGE_BYTES; ++i) {
+        bytes[static_cast<size_t>(i)] = static_cast<uint8_t>(PAGE_BYTES - i);
+    }
+    EXPECT_TRUE(store.Prefetch(refs, PAGE_BYTES, &ticket, &items).IsOk());
+    EXPECT_TRUE(store.CompleteTransfer("page.kv", 1, bytes.data(), PAGE_BYTES - 1).Is(StatusCode::K_CORRUPT));
+    EXPECT_TRUE(store.Prefetch(refs, PAGE_BYTES, &ticket, &items).IsOk());
+    EXPECT_TRUE(store.CompleteTransfer("page.kv", 1, bytes.data(), PAGE_BYTES).IsOk());
+    EXPECT_TRUE(store.PollPrefetch(ticket, &items).IsOk());
+    EXPECT_TRUE(items[0].status.IsOk());
+    ReadLease lease;
+    EXPECT_TRUE(store.AcquireRead(ObjectRef{ "page.kv", 1 }, 0, 0, &lease).IsOk());
+    BoundPage page;
+    Binding binding;
+    EXPECT_TRUE(store.ReadBinding(lease, &page, &binding).IsOk());
+    EXPECT_EQ(page.base[3], bytes[3]);
+    EXPECT_TRUE(store.Release(lease).IsOk());
+    EXPECT_EQ(store.LocalBytesUsed(), PAGE_BYTES);
+    EXPECT_EQ(transfers.load(), 3);
+
+    // Nothing is kept beyond the window: once evicted, the store alone cannot bring the page back.
+    EXPECT_TRUE(store.Evict("page.kv").IsOk());
+    EXPECT_EQ(store.LocalBytesUsed(), 0);
+    store.ResetTransferHook();
+    EXPECT_TRUE(PrefetchAll(store, "page.kv", 1, PAGE_BYTES)[0].status.Is(StatusCode::K_NOT_FOUND));
+    EXPECT_TRUE(store.DeclareRemote("page.kv", 2, PAGE_BYTES).Is(StatusCode::K_STALE));
+}
+
+TEST(Store, ExternalBackingHoldsThePagesWrittenHere)
+{
+    Store::Options options;
+    options.localBudgetBytes = 1 << 20;
+    options.externalBacking = true;
+    Store store(options);
+    const CommitReceipt receipt = PutObject(store, "shared", true, PAGE_BYTES, AckLevel::K_DURABLE);
+    EXPECT_EQ(receipt.ack, AckLevel::K_OWNER);
+    EXPECT_TRUE(store.Evict("shared").IsOk());
+    EXPECT_TRUE(PrefetchAll(store, "shared", 1, PAGE_BYTES)[0].status.Is(StatusCode::K_NOT_FOUND));
+
+    PutObject(store, "private", false);
+    EXPECT_TRUE(store.Evict("private").Is(StatusCode::K_NO_CAPACITY));
+    EXPECT_TRUE(store.DeclareRemote("private", 1, PAGE_BYTES).IsOk());
+    EXPECT_TRUE(store.Evict("private").IsOk());
+    EXPECT_EQ(store.LocalityOf("private"), Locality::K_REMOTE);
+}
+
 TEST(Store, RestartKeepsDurableStateAndInvalidatesOldBindings)
 {
     std::unique_ptr<Store> store = OpenStore(1 << 20);

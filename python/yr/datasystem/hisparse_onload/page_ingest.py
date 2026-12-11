@@ -41,7 +41,7 @@ from yr.datasystem.hisparse_onload.page_directory import PageDirectory, shard_ke
 
 class PageIngestor:
     def __init__(self, backend, directory: PageDirectory, page_tokens: int, row_bytes: int, capacity_pages: int = 256,
-                 page_shards: int = 0, compatibility_id: str = "pages", ack: AckLevel = AckLevel.OWNER):
+                 page_shards: int = 0, compatibility_id: str = "pages", ack: AckLevel = AckLevel.OWNER, source=None):
         self.backend = backend
         self.directory = directory
         self.page_tokens = page_tokens
@@ -50,6 +50,7 @@ class PageIngestor:
         self.page_shards = page_shards
         self.compatibility_id = compatibility_id
         self.ack = ack
+        self.source = source
         self.staged: "OrderedDict[str, np.ndarray]" = OrderedDict()
         self.watermarks: Dict[str, int] = {}
         self.versions: Dict[str, int] = {}
@@ -80,8 +81,18 @@ class PageIngestor:
         if page_hash is None or self.watermarks[key] != self.page_tokens:
             return Status.OK
         # The finished shard becomes shared, so another host can fetch it under the page's manifest.
+        if self.source is not None:
+            return self._share(key, page_hash, shard)
         self.backend.set_remote_copy(key, self.versions[key], self.staged[key])
         return self._publish(page_hash, shard)
+
+    def _share(self, key: str, page_hash: bytes, shard: int) -> Status:
+        """The worker takes the finished shard first; only then does the store count on it beyond the window."""
+        version = self.versions[key]
+        if not self.source.write(key, self.staged[key]):
+            return Status.INTERNAL
+        status = self.backend.declare_remote(key, version, self.page_tokens * self.row_bytes)
+        return status if status != Status.OK else self._publish(page_hash, shard)
 
     def _continue_key(self, logical_page: int, page_hash: Optional[bytes], shard: int, row_offset: int) -> str:
         """A hashed page is named by its hash. A private page keeps its name until a write starts again at row 0."""

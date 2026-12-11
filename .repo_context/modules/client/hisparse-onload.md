@@ -34,8 +34,13 @@ the DataSystem worker; it is the executable contract that the real worker integr
   protocol with two-level references, eviction, spill, restart and idempotent commit, the MPMC completion queue with
   parked-only futex wakes and thread pinning, and the profiling switch.
 - Verified: the ctypes binding reproduces the operator results and the store protocol from Python.
-- Pending verification: the CUDA kernels (differential and micro-benchmark on a 4090D), the two-host page fetch over
-  URMA, and the integration with the real DataSystem worker.
+- Verified: a DataSystem worker as the backing of finished pages (`datasystem_source.py`, store option
+  `externalBacking`). A page the store does not hold is declared at the worker, lands in the window as a
+  completed transfer and is read again after eviction, so nothing stays in the process beyond the window; a
+  page finished here goes to the worker first. The worker calls follow the client of the deployed DataSystem
+  version. They are exercised with an in-memory stand-in.
+- Pending verification: the CUDA kernels (differential and micro-benchmark on a 4090D), the two-host page fetch
+  over URMA, and the source against a running DataSystem worker.
 
 ## Companion Docs
 

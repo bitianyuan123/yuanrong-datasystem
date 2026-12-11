@@ -14,17 +14,19 @@
 
 """Two-host page fetch behind the transfer hook of the reference store: latency, capacity, versions, faults.
 
-    python3 remote_pages.py --self-check                      # both roles on this host, no network
+    python3 remote_pages.py --self-check                      # both transports on this host, no network
     python3 remote_pages.py --role server --port 9376 [--pages 4096 --page-bytes 41776]
     python3 remote_pages.py --role client --server HOST:9376 --rounds 20
+    python3 remote_pages.py --role seed --worker HOST:31501 [--pages 4096]        # DataSystem transport
+    python3 remote_pages.py --role client --transport datasystem --worker HOST:31501 --rounds 20
 
-The server owns the authoritative pages; the client's DataSystem window is smaller than the page set. A
-fetch asks for (key, version), registers the returned bytes as the remote copy and completes the transfer.
-TCP is the transport of this script. The URMA transport plugs into the same ``fetch`` contract once the
-stack is installed on both hosts; nothing else in the measurement changes.
+The authority owns the pages; the client's DataSystem window is smaller than the page set. A fetch asks for
+(key, version) and the bytes arrive behind the store's transfer. Three transports plug into the same fetch
+contract: a TCP page server, DataSystem itself (its worker holds the pages and moves them over URMA when
+they belong to the other host), and URMA, which is attached once the stack is installed on both hosts.
 
 What a 24 GB 4090D cannot do is run the real sparse-attention model, so these numbers describe the data
-path (page latency under URMA, local capacity, PCIe bytes), not model latency.
+path (page latency, local capacity, PCIe bytes), not model latency.
 """
 from __future__ import annotations
 
@@ -174,6 +176,56 @@ class RemoteFetcher:
         return bytes(data)
 
 
+class MemoryWorker:
+    """Stands in for a DataSystem worker on this host: the calls the source makes, pages held in memory."""
+
+    def __init__(self, pages):
+        self.pages = pages
+        self.reads = 0
+
+    def exist(self, keys):
+        return [key in self.pages for key in keys]
+
+    def get_read_only_buffers(self, keys, timeout_ms=0):
+        self.reads += 1
+        return [None if key not in self.pages else _View(self.pages[key]) for key in keys]
+
+
+class _View:
+    def __init__(self, data):
+        self.data = data
+
+    def immutable_data(self):
+        return memoryview(self.data)
+
+
+def fetch_hook(backend: NativeBackend, transport: str, address, page_bytes: int, worker=None):
+    """The fetch contract of the store, backed by one transport."""
+    if transport == "datasystem":
+        from yr.datasystem.hisparse_onload.datasystem_source import DataSystemSource
+
+        if worker is None:
+            host, port = address.rsplit(":", 1)
+            return DataSystemSource.connect(backend, host, int(port), page_bytes)
+        return DataSystemSource(backend, worker, page_bytes)
+    return RemoteFetcher(address, backend, transport, page_bytes)
+
+
+def seed(address: str, pages: int, page_bytes: int) -> int:
+    """Puts the authoritative pages into a DataSystem worker for a run whose transport is DataSystem."""
+    from yr.datasystem.kv_client import KVClient
+
+    host, port = address.rsplit(":", 1)
+    client = KVClient(host, int(port))
+    client.init()
+    # One mset takes at most 2000 keys, and each value must stay below 500 KiB.
+    for first in range(0, pages, 2000):
+        keys = [f"page-{index}" for index in range(first, min(first + 2000, pages))]
+        client.mset(keys, [page_content(index, 1, page_bytes) for index in range(first, first + len(keys))])
+    print(f"seeded {pages} pages of {page_bytes} bytes", flush=True)
+    return 0
+
+
 def read_page(backend: NativeBackend, key: str, version: int, page_bytes: int, budget: int) -> np.ndarray:
     """Makes the page local if it was evicted, then reads it under a lease."""
     if backend.locality(key) != 0:
@@ -192,13 +244,13 @@ def read_page(backend: NativeBackend, key: str, version: int, page_bytes: int, b
 
 
 def fetch_and_poll(backend: NativeBackend, references, budget: int):
-    """Unknown pages are registered by the fetch hook first; a page with a pending transfer is completed by it."""
-    results = backend.prefetch(references, budget)
-    unknown = [reference for reference, status in results
-               if status in (Status.NOT_FOUND, Status.STALE) and backend.fetch is not None]
-    if unknown:
+    """Pages the store does not hold are registered by the fetch hook first; a pending transfer is completed by it."""
+    hints = backend.resolve([reference.key for reference in references])
+    unknown = [reference for reference, hint in zip(references, hints)
+               if hint.locality == Locality.MISSING or hint.content_version != reference.content_version]
+    if unknown and backend.fetch is not None:
         backend.fetch(unknown)
-        results = backend.prefetch(unknown, budget)
+    results = backend.prefetch(references, budget)
     waiting = [reference for reference, status in results if status == Status.PENDING]
     failed = [status for _, status in results if status not in (Status.OK, Status.PENDING)]
     if failed:
@@ -209,10 +261,10 @@ def fetch_and_poll(backend: NativeBackend, references, budget: int):
 
 
 def exercise(address, pages: int, page_bytes: int, budget: int, rounds: int, fault: bool,
-             transport: str = "tcp") -> dict:
-    backend = NativeBackend(budget_bytes=budget)
+             transport: str = "tcp", worker=None) -> dict:
+    backend = NativeBackend(budget_bytes=budget, external_backing=transport == "datasystem")
     backend.defer_transfers(True)
-    backend.fetch = RemoteFetcher(address, backend, transport, page_bytes)
+    backend.fetch = fetch_hook(backend, transport, address, page_bytes, worker)
     report = {"pages": pages, "page_bytes": page_bytes, "local_budget_bytes": budget, "transport": transport}
     latencies = []
     statuses = []
@@ -263,18 +315,26 @@ def extent_generation(backend: NativeBackend, page_bytes: int, budget: int) -> d
             "unknown_version_status": fetch_and_poll(backend, [ObjectRef("page-1", 99)], budget)[0].name}
 
 
-def self_check() -> int:
-    pages, page_bytes = 256, 37440
-    server = PageServer(pages, page_bytes)
-    port = server.serve()
-    report = exercise(("127.0.0.1", port), pages, page_bytes, budget=page_bytes * 96, rounds=4, fault=True)
+def failures_of(report: dict) -> int:
     generation = report["extent_generation"]
     failures = [not report["sample_bytes_equal"], not report["local_bytes_within_budget"],
                 report["status_counts"].get("OK", 0) == 0, report.get("missing_key_status") != "NOT_FOUND",
                 report.get("dropped_connection_status") == "OK", not generation["generation_advanced"],
                 not generation["bytes_equal"], generation["unknown_version_status"] != "STALE"]
+    return sum(bool(failure) for failure in failures)
+
+
+def self_check() -> int:
+    pages, page_bytes = 256, 37440
+    server = PageServer(pages, page_bytes)
+    port = server.serve()
+    tcp = exercise(("127.0.0.1", port), pages, page_bytes, budget=page_bytes * 96, rounds=4, fault=True)
+    worker = MemoryWorker({f"page-{index}": page_content(index, 1, page_bytes) for index in range(pages)})
+    store = exercise(None, pages, page_bytes, budget=page_bytes * 96, rounds=4, fault=True,
+                     transport="datasystem", worker=worker)
+    report = {"tcp": tcp, "datasystem": store, "worker_reads": worker.reads}
     report["self_check"] = "remote pages"
-    report["failures"] = sum(bool(failure) for failure in failures)
+    report["failures"] = failures_of(tcp) + failures_of(store)
     print(json.dumps(report, indent=2))
     return 1 if report["failures"] else 0
 
@@ -282,26 +342,30 @@ def self_check() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--self-check", action="store_true")
-    parser.add_argument("--role", choices=("server", "client"))
+    parser.add_argument("--role", choices=("server", "client", "seed"))
     parser.add_argument("--server", default="127.0.0.1:9376")
+    parser.add_argument("--worker", help="host:port of the DataSystem worker, for the datasystem transport")
     parser.add_argument("--port", type=int, default=9376)
     parser.add_argument("--pages", type=int, default=4096)
     parser.add_argument("--page-bytes", type=int, default=37440)
     parser.add_argument("--budget-mib", type=int, default=256)
     parser.add_argument("--rounds", type=int, default=20)
-    parser.add_argument("--transport", choices=("tcp", "urma"), default="tcp")
+    parser.add_argument("--transport", choices=("tcp", "urma", "datasystem"), default="tcp")
     args = parser.parse_args()
     if args.self_check:
         return self_check()
-    host, port = args.server.rsplit(":", 1)
+    if args.role == "seed":
+        return seed(args.worker, args.pages, args.page_bytes)
     if args.role == "server":
         server = PageServer(args.pages, args.page_bytes)
         server.serve("0.0.0.0", args.port)
         print(f"serving {args.pages} pages of {args.page_bytes} bytes on port {args.port}", flush=True)
         threading.Event().wait()
         return 0
-    report = exercise((host, int(port)), args.pages, args.page_bytes, args.budget_mib << 20, args.rounds, fault=True,
-                      transport=args.transport)
+    if args.transport == "datasystem" and args.worker is None:
+        parser.error("--transport datasystem needs --worker host:port")
+    report = exercise(args.worker if args.transport == "datasystem" else args.server, args.pages, args.page_bytes,
+                      args.budget_mib << 20, args.rounds, fault=True, transport=args.transport)
     print(json.dumps(report, indent=2))
     return 0 if report["status_counts"].get("OK", 0) else 1
 

@@ -128,11 +128,12 @@ struct HisparseOnloadStore {
     Store store;
 };
 
-HisparseOnloadStore *hisparse_onload_store_create(int64_t budgetBytes, int32_t durableBackend)
+HisparseOnloadStore *hisparse_onload_store_create(int64_t budgetBytes, int32_t durableBackend, int32_t externalBacking)
 {
     Store::Options options;
     options.localBudgetBytes = budgetBytes;
     options.durableBackend = durableBackend != 0;
+    options.externalBacking = externalBacking != 0;
     return new (std::nothrow) HisparseOnloadStore(options);
 }
 
@@ -376,6 +377,19 @@ int32_t hisparse_onload_set_remote_copy(HisparseOnloadStore *store, const char *
     }
     const std::vector<uint8_t> copy(bytes, bytes + (bytes == nullptr ? 0 : length));
     return Code(store->store.SetRemoteCopy(key, version, copy));
+}
+
+int32_t hisparse_onload_declare_remote(HisparseOnloadStore *store, const char *key, int64_t version, int64_t size)
+{
+    return store == nullptr || key == nullptr ? static_cast<int32_t>(StatusCode::K_INVALID_ARGUMENT)
+                                              : Code(store->store.DeclareRemote(key, version, size));
+}
+
+int32_t hisparse_onload_complete_transfer(HisparseOnloadStore *store, const char *key, int64_t version,
+                                          const uint8_t *bytes, int64_t length)
+{
+    return store == nullptr || key == nullptr ? static_cast<int32_t>(StatusCode::K_INVALID_ARGUMENT)
+                                              : Code(store->store.CompleteTransfer(key, version, bytes, length));
 }
 
 int32_t hisparse_onload_finish_transfer(HisparseOnloadStore *store, const char *key, int64_t version, int32_t ok)
