@@ -189,6 +189,13 @@
 
 ## HiSparse immutable pages
 
+- `acquire_device_read` verifies the scoped ObjectRef and obtains an opaque lease from the authenticated
+  reader or its device-read provider. Private requests and handoff snapshots retain their access fences.
+  On the owner worker a scoped `acquire_read(ref)` pins the native Buffer and verifies its size and digest.
+  Directory placement is a preflight observation. Source memory registration requires transport support.
+  A provider may preflight a destination allocation without queuing DMA via `prepare_destination`.
+  Any destination registration shares the source lease's lifetime. Staged reads remain the default.
+
 - `python/yr/datasystem/hisparse.py` implements ordered directory reads, operation receipts, complete
   manifests, logical references and coalesced physical read leases. `SetImmutableOnWorker` uses the
   configured endpoint and native single-object NX publication. Ordinary Set routing is independent.

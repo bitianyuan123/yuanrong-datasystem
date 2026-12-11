@@ -73,6 +73,36 @@ for record in Path(candidate_journal_dir).glob("*.candidate.json"):
 
 客户端和 worker 需一起更新。此历史版本中，HiSparse 的内存和持久模式均通过租户鉴权的严格 `QuerySize` 成批读取目录。每批查询 master，正常返回后，非空记录的正长度表示已登记，零表示 master 已确认缺失。目录故障会中断本次对账，保留候选日志供重试。框架随后读取并校验实际载荷；内存模式需要可读副本，持久模式还可按版本从 L2 取回。其他业务仍可调用原有的 `KVClient.exist` 查询副本状态。
 
+## 向已授权的设备目标交付行
+
+默认 `HiSparseStore(..., rh2d_mode="staged")` 沿用本机只读窗口。选择 `auto` 或 `required` 后，`store.acquire_device_read(ref)` 先验证不可变引用的作用域、长度和摘要身份，再向已认证 reader 的 `acquire_verified_device_read(key, size, digest)` 申请不透明源租约。集成方可通过构造参数 `device_read_provider` 提供使用本会话认证信息的适配器。公共页、请求私有页及接管快照分别沿用原访问边界。私有对象尚有租约时，释放、交接确认和回收必须等待。
+
+provider 应在存储端确认访问权限、对象版本、长度及内容摘要，固定实际源缓冲并执行在途配额。目标由调用进程持有且具有明确的分配边界。provider 可实现可选的 `lease.prepare_destination(destination, stream=stream)`，在不提交传输的前提下核对或注册这次目标分配。注册由源租约持有，随租约释放。没有此方法的 provider 在获取源租约时应已清楚其支持的目标范围。随后的调用顺序为 `completion = lease.submit_gather(destination, spans, stream=stream)`、`visible_bytes = completion.wait_visible()`、`lease.release()`。每个 span 是源字节偏移、目标字节偏移和长度。provider 必须复核两端边界和会话权限。完成对象在传输排空且数据对指定消费流可见后返回整数，表示已交付的去重 span 总字节数。排空未确认时保留源租约与目标，释放失败的租约可重试。
+
+源租约获取时的 `NotImplementedError` 表示源能力缺失，目标预检时的同一异常表示这次分配不受支持。两处均保证尚无 DMA 入队。调用方归还全部已取得的租约和注册后，`auto` 才能改走本机窗口，`required` 向调用方报告原因。权限、参数、版本和校验失败直接上报。一旦进入 `submit_gather`，提交或等待期间的任何异常（包括 `NotImplementedError`）都进入隔离，保留源与目标直至确认排空。本次交付提供 SDK 契约与 CPU 回归，现场 B089 及本次较新 DataSystem 原生 reader 均未内置 RTX 4090 D 的此项能力，硬件执行取决于安装的授权 provider。
+
+### 在 B 侧取得可读的源页
+
+在内存池节点 B 运行源服务，reader 和 writer 均连接 B 本地 worker，并使用与请求相符的租户凭据和 namespace。公开前缀的分片引用取自已确认的页清单。服务先鉴别请求方和其允许读取的页，选择该作用域的 `scoped_owner`。知道对象键或摘要本身不足以取得权限。
+
+下面的代码使用已有 SDK 接口，可在 B 的公开前缀会话内同步检查一页。`local_worker_id` 取自部署时确认的 B worker 目录身份，`ref` 为清单内的 `ObjectRef`。
+
+```python
+(size, worker_ids), = scoped_owner.locations([ref])
+if size != ref.size or local_worker_id not in worker_ids:
+    raise LookupError("owner page is unavailable locally")
+
+with scoped_owner.acquire_read(ref) as source:
+    view = source.view
+    assert view.readonly and view.c_contiguous and view.nbytes == ref.size
+```
+
+`acquire_read` 使用 native `get_read_only_buffers`，在返回前以整页长度和 SHA-256 验证内容。租约在 B 的窗口按整页计费，并持有 native Buffer 及其只读字节视图。请求私有页必须使用原私有作用域；交接页只使用 `claim.store.acquire_read(claim.shards[role])`，保持票据白名单。目录位置仅供路由预检。在位置查询与取租约之间可能发生迁移，SDK 取得的只读视图也没有声明底层分配具有设备注册资格。
+
+正式传输实现必须能够通过受支持的注册接口绑定 **这份** `source.view` 的底层分配，保持源端读取权限和实际传输期间的 pin。同步检查可以像示例一样退出 `with`。异步提交时由在途记录持有源租约、注册和目标分配，在 `wait_visible()` 确认设备工作排空且消费流可见后，先注销再归还源租约。发生超时、部分提交或可见性不明时，在途记录继续持有资源，直到 provider 确认排空。A 侧只使用控制描述和完成状态；可在独立进程分别核对 B 侧 `window_used`、A 侧 `profile_snapshot()` 的 `materialized_bytes` 和同一页的目录位置。现场证明直通还需要成功注册及数据链路计量。
+
+B089 在单核 x86 虚拟机以两个独立 worker、两个客户端进程做过上述检查。使用已有 `43297f2c4` worker 制品，每个 worker 配置 128 MiB 共享内存。1 MiB 测试页在 B 占用一份 1 MiB 读租约，视图拒绝写入，释放后窗口归零且原视图失效。A 在 B 读前、持有中、释放后分别查询目录，三次均只见 B；A 始终零物化、零窗口，`required` 下原生设备读报告能力缺失。本地测试关闭 URMA，使用默认测试租户；跨租户认证、分配注册和 GPU 完成可见性留给双机环境验证。
+
 ## 窗口与线程
 
 每个公共 store 及其派生的私有会话共享 `window_bytes`。预留写与读 pin 共同计费；`window_used` 和 `peak_window_bytes` 统计当前值及高水位。请求超额立即得到 `BufferError`，由上层分波。同一对象并发读取只占一次物理预算。调用方可以传入一个有界线程池运行 `prefetch(ref, executor=pool)`，它返回 future，预留发生在入队前；取消某个订阅会在本次传输排空后释放它的份额。已运行的读者通过 `ReadLease.release()` 或上下文退出归还。设备最后一次 DMA 完成后才能释放派生视图和租约。

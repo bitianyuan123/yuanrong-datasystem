@@ -124,6 +124,35 @@ class ReadLease:
         self.release()
 
 
+class _PrivateDeviceReadLease:
+    def __init__(self, lease, store, op_id):
+        self._lease = lease
+        self._store = store
+        self._op_id = op_id
+        self._lock = threading.Lock()
+
+    def prepare_destination(self, destination, *, stream=None):
+        with self._lock:
+            if self._lease is None:
+                raise ValueError("device read lease already released")
+            prepare = getattr(self._lease, "prepare_destination", None)
+            if prepare is not None:
+                prepare(destination, stream=stream)
+
+    def submit_gather(self, destination, spans, *, stream=None):
+        with self._lock:
+            if self._lease is None:
+                raise ValueError("device read lease already released")
+            return self._lease.submit_gather(destination, spans, stream=stream)
+
+    def release(self):
+        with self._lock:
+            if self._lease is not None:
+                self._lease.release()
+                self._store._leave_op(self._op_id)
+                self._lease = None
+
+
 @dataclass
 class _Fetch:
     ready: Future = field(default_factory=Future)
@@ -457,9 +486,16 @@ class HiSparseStore:
     """One fixed write owner and one local reader, using the same authenticated tenant."""
 
     def __init__(self, client, window_bytes, *, owner_client=None, namespace="hisparse", durable=False, profile=False,
-                 candidate_journal_dir=None):
+                 candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None):
         self._reader = client
         self._writer = client if owner_client is None else owner_client
+        if rh2d_mode not in ("staged", "auto", "required"):
+            raise ValueError("rh2d_mode must be staged, auto or required")
+        if device_read_provider is not None and not callable(
+                getattr(device_read_provider, "acquire_verified_device_read", None)):
+            raise TypeError("device_read_provider must support acquire_verified_device_read")
+        self.rh2d_mode = rh2d_mode
+        self._device_read_provider = device_read_provider
         self._window = _Window(window_bytes)
         self._profile = _Profile() if profile else None
         self._reads = _ReadPool(self._window)
@@ -801,6 +837,18 @@ class HiSparseStore:
     def acquire_read(self, ref):
         return self._subscribe(ref, None).result()
 
+    def acquire_device_read(self, ref):
+        """Acquire an authenticated provider lease for one immutable object in this scope."""
+        self._check_ref(ref)
+        return self._open_device_read(ref)
+
+    def _open_device_read(self, ref):
+        provider = self._reader if self._device_read_provider is None else self._device_read_provider
+        acquire = getattr(provider, "acquire_verified_device_read", None)
+        if self.rh2d_mode == "staged" or not callable(acquire):
+            raise NotImplementedError("verified device reads are unavailable for this session")
+        return acquire(ref.key, ref.size, ref.digest)
+
     def prefetch(self, ref, *, executor):
         """Reserve now and fetch on the supplied executor. The ticket yields a ReadLease."""
         return self._subscribe(ref, executor)
@@ -891,7 +939,8 @@ class HiSparseStore:
 class _PrivateStore(HiSparseStore):
     def __init__(self, parent, scope):
         super().__init__(parent._reader, parent.window_bytes, owner_client=parent._writer,
-                         namespace=scope, durable=parent.durable)
+                         namespace=scope, durable=parent.durable, rh2d_mode=parent.rh2d_mode,
+                         device_read_provider=parent._device_read_provider)
         self._window = parent._window
         self._reads = parent._reads
         self._profile = parent._profile
@@ -919,6 +968,8 @@ class _PrivateStore(HiSparseStore):
     def purge_offline(self, op_ids):
         with self._lock:
             self._require_mutable()
+            if self._active:
+                raise BufferError("private request still has active accesses")
             super().purge_offline(op_ids)
             self._delete_existing([self._fence_key])
 
@@ -963,6 +1014,15 @@ class _PrivateStore(HiSparseStore):
         except BaseException:
             self._leave_op(ref.op_id)
             raise
+
+    def _open_device_read(self, ref):
+        self._enter_op(ref.op_id, writing=False)
+        try:
+            lease = super()._open_device_read(ref)
+        except BaseException:
+            self._leave_op(ref.op_id)
+            raise
+        return _PrivateDeviceReadLease(lease, self, ref.op_id)
 
     def publish_manifest(self, page_key, shards, *, op_id, required_roles=None):
         raise ValueError("request-private shards cannot be published")
@@ -1134,6 +1194,15 @@ class _SnapshotReader:
         if ref not in self._allowed:
             raise ValueError("shard outside claimed snapshot")
         return self._store.acquire_read(ref)
+
+    @property
+    def rh2d_mode(self):
+        return self._store.rh2d_mode
+
+    def acquire_device_read(self, ref):
+        if ref not in self._allowed:
+            raise ValueError("shard outside claimed snapshot")
+        return self._store.acquire_device_read(ref)
 
     def prefetch(self, ref, *, executor):
         if ref not in self._allowed:
