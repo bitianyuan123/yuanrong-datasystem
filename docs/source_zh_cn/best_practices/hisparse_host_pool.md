@@ -67,6 +67,8 @@ for record in Path(candidate_journal_dir).glob("*.candidate.json"):
 
 `durable=True` 为数据、意图、清单和收据选择同步 `WRITE_THROUGH_L2_CACHE`，需要 owner 配置可写的 L2 后端；默认内存模式的恢复能力依赖存活的 worker 副本。两种模式用独立键域。读取时重新核对长度和 SHA-256，相同不可变对象的并发读者共享一次校验和物化。
 
+使用 SFS 时，两个 worker 可以同时在同一挂载点建立 `datasystem` 目录，也可以为同一对象的不同版本并行建立对象分目录。已存在的目录可复用，同名普通文件或权限错误会返回失败。
+
 持久部署中，worker 使用共享且可恢复的 L2，并将每个节点的 `rocksdb_store_dir` 放在跨重启保留的独立卷上，设置 `rocksdb_write_mode=sync` 和 `enable_l2_cache_fallback=true`。原位恢复保留原集群的 etcd 拓扑和 worker 自身的通告地址。启动日志应显示 `Restarted node, try recovery from local metadata store`。完成正常退群后重新加入会初始化该节点的元数据卷，整组缩容到零再重新建群需要另行恢复目录。持久层对象文件本身不能重建租户目录、发布次序或引用关系。
 
 客户端和 worker 需一起更新。此历史版本中，HiSparse 的内存和持久模式均通过租户鉴权的严格 `QuerySize` 成批读取目录。每批查询 master，正常返回后，非空记录的正长度表示已登记，零表示 master 已确认缺失。目录故障会中断本次对账，保留候选日志供重试。框架随后读取并校验实际载荷；内存模式需要可读副本，持久模式还可按版本从 L2 取回。其他业务仍可调用原有的 `KVClient.exist` 查询副本状态。

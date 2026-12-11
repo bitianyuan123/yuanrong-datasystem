@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "datasystem/common/flags/flags.h"
+#include "datasystem/common/util/file_util.h"
 #include "datasystem/common/util/format.h"
 #include "datasystem/common/util/raii.h"
 #include "datasystem/common/util/status_helper.h"
@@ -41,6 +42,20 @@ DS_DEFINE_string(sfs_path, "", "The path to the mounted SFS.");
 DS_DEFINE_validator(sfs_path, &Validator::ValidatePathString);
 
 namespace datasystem {
+namespace {
+Status EnsureSfsDirectory(const std::string &path)
+{
+    struct stat info;
+    if (stat(path.c_str(), &info) == 0) {
+        CHECK_FAIL_RETURN_STATUS(S_ISDIR(info.st_mode), K_RUNTIME_ERROR, "Path exists but is not a directory: " + path);
+        return Status::OK();
+    }
+    const auto error = errno;
+    CHECK_FAIL_RETURN_STATUS(error == ENOENT, K_RUNTIME_ERROR, FormatString("stat %s failed: %s", path, StrErr(error)));
+    return CreateDir(path, false, S_IRWXU | S_IRWXG | S_IROTH);
+}
+}  // namespace
+
 Status SfsClient::IsSfsUsable()
 {
     struct stat info;
@@ -59,7 +74,7 @@ Status SfsClient::Init()
     CHECK_FAIL_RETURN_STATUS(Validator::IsNotEmpty(FLAGS_sfs_path), StatusCode::K_INVALID,
                              "sfs_path gflag can't be empty.");
     RETURN_IF_NOT_OK(IsSfsUsable());
-    RETURN_IF_NOT_OK(NewDirIfNotExists(dsPath_));
+    RETURN_IF_NOT_OK(EnsureSfsDirectory(dsPath_));
     LOG(INFO) << FormatString("Successfully initialized SfsClient.");
     return Status::OK();
 }
@@ -95,7 +110,7 @@ Status SfsClient::Upload(const std::string &objectPath, int64_t timeoutMs, const
     // check if the directory for this object exists
     std::string objDir;
     RETURN_IF_NOT_OK(GenerateFullPath(objName, objDir));
-    RETURN_IF_NOT_OK(NewDirIfNotExists(objDir));
+    RETURN_IF_NOT_OK(EnsureSfsDirectory(objDir));
 
     std::string fullPath;
     RETURN_IF_NOT_OK(GenerateFullPath(objectPath, fullPath));

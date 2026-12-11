@@ -13,6 +13,7 @@ ds_cc_library(
     deps = [
         "//src/datasystem/common/l2cache:get_object_info_list_resp",
         "//src/datasystem/common/l2cache:l2cache_client",
+        "//src/datasystem/common/util:file_util",
         "//src/datasystem/common/util:format",
         "//src/datasystem/common/util:raii",
         "//src/datasystem/common/util:status_helper",

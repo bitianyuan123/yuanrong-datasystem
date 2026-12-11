@@ -142,17 +142,6 @@ private:
         return Status::OK();
     }
 
-    inline Status NewDirIfNotExists(const std::string &dirPath)
-    {
-        struct stat info;
-        if (stat(dirPath.c_str(), &info) != 0) {
-            if (mkdir(dirPath.c_str(), S_IRWXU | S_IRWXG | S_IROTH) != 0) {
-                RETURN_STATUS(K_RUNTIME_ERROR, "Failed to create the given directory.");
-            }
-        }
-        return Status::OK();
-    }
-
     Status ValidateObjNameWithVersion(const std::string &name);
     void FillInListObjectData(const SfsObjList &objList, std::shared_ptr<GetObjectInfoListResp> &listResp);
 

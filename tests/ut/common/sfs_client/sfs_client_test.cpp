@@ -18,6 +18,8 @@
  * Description: Test SfsClient.
  */
 
+#include <fstream>
+#include <future>
 #include <memory>
 #include <string>
 #include <dirent.h>
@@ -85,6 +87,38 @@ void SfsClientTest::RecursiveDelete(const std::string &dirStr)
     if (std::remove(dirStr.c_str()) != 0) {
         LOG(ERROR) << "Failed to remove this path: " << dirStr;
     }
+}
+
+TEST_F(SfsClientTest, ConcurrentDirectoryCreation)
+{
+    SfsClient first(FLAGS_sfs_path);
+    SfsClient second(FLAGS_sfs_path);
+    std::promise<void> start;
+    auto ready = start.get_future().share();
+    auto init = [&ready](SfsClient &client) {
+        ready.wait();
+        return client.Init();
+    };
+    auto a = std::async(std::launch::async, init, std::ref(first));
+    auto b = std::async(std::launch::async, init, std::ref(second));
+    start.set_value();
+    DS_ASSERT_OK(a.get());
+    DS_ASSERT_OK(b.get());
+    DS_ASSERT_OK(first.Init());
+
+    const std::string path = FLAGS_sfs_path + "/datasystem";
+    struct stat info;
+    ASSERT_EQ(stat(path.c_str(), &info), 0);
+    EXPECT_TRUE(S_ISDIR(info.st_mode));
+}
+
+TEST_F(SfsClientTest, RejectsNonDirectory)
+{
+    std::ofstream blocker(FLAGS_sfs_path + "/datasystem");
+    ASSERT_TRUE(blocker.is_open());
+    blocker.close();
+    SfsClient client(FLAGS_sfs_path);
+    EXPECT_EQ(client.Init().GetCode(), K_RUNTIME_ERROR);
 }
 
 TEST_F(SfsClientTest, TestHappyPath)
