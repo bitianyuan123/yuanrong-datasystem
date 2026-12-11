@@ -509,9 +509,9 @@ class HiSparseStore:
             raise ValueError("object reference outside store scope or confirmation policy")
 
     def _present(self, client, keys):
-        if self.durable:
-            return [size > 0 for size in client.query_object_sizes(keys)]
-        return client.exist(keys)
+        if not keys:
+            return []
+        return [size > 0 for size in client.query_object_sizes(keys)]
 
     def _read_records(self, keys):
         if not keys:

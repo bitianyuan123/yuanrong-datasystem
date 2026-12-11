@@ -311,6 +311,26 @@ class HiSparseTest(unittest.TestCase):
             self.assertIsNone(store.query_commit(orphan.op_id))
             self.assertEqual(store.resolve(["page"]), [winner])
 
+    def test_memory_candidate_keeps_journal_on_incomplete_directory_lookup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = HiSparseStore(self.kv, 8, candidate_journal_dir=directory)
+            abandoned = store.prefix_candidate("page", roles=["kv"])
+            ref = store.put(abandoned.shard_id("kv"), b"x")
+            path, = Path(directory).glob("*.candidate.json")
+            before = self.kv.values.copy()
+
+            with patch.object(self.kv, "exist", return_value=[False, False]), \
+                 patch.object(self.kv, "query_object_sizes", side_effect=TimeoutError("metadata owner unavailable")):
+                with self.assertRaises(TimeoutError):
+                    store.reconcile_journal_offline(path)
+            self.assertEqual(self.kv.values, before)
+            self.assertTrue(path.exists())
+
+            store.reconcile_journal_offline(path)
+            self.assertFalse(path.exists())
+            self.assertIsNone(store.query_commit(ref.op_id))
+            self.assertEqual(store.resolve(["page"]), [None])
+
     def test_journal_reconciles_after_manifest_before_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             store = HiSparseStore(self.kv, 8, candidate_journal_dir=directory)

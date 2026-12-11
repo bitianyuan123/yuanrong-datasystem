@@ -200,8 +200,10 @@
   `candidate_journal_dir` persists the complete role inventory before the first remote staging
   operation. After the original writer and its RPCs have drained, `reconcile_journal_offline`
   rechecks the canonical manifest and cleans only that attempt. No automatic recovery scans a live writer.
-- Durable directory operations consult strict, tenant-authenticated QuerySize metadata, including
-  versions available only in L2 after an in-place restart. Worker-resident existence is separate.
+- Both HiSparse write modes check the authenticated metadata directory with strict QuerySize.
+  Memory-only cleanup retains its candidate journal on unresolved routes. Durable reads can also
+  recover versions available only in L2 after an in-place restart. Ordinary KV Exist keeps its
+  partial-success contract.
 - Private P/D transfer uses `seal_handoff` and `claim_handoff` in the same authenticated tenant. The
   explicit owner arbitrates via NX and cleanup waits for a drained-consumer acknowledgement.
 - End-to-end usage, memory accounting, recovery and validation commands are in

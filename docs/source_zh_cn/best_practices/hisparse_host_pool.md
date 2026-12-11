@@ -65,7 +65,7 @@ for record in Path(candidate_journal_dir).glob("*.candidate.json"):
 
 持久部署中，worker 使用共享且可恢复的 L2，并将每个节点的 `rocksdb_store_dir` 放在跨重启保留的独立卷上，设置 `rocksdb_write_mode=sync` 和 `enable_l2_cache_fallback=true`。原位恢复保留原集群的 etcd 拓扑和 worker 自身的通告地址。启动日志应显示 `Restarted node, try recovery from local metadata store`。完成正常退群后重新加入会初始化该节点的元数据卷，整组缩容到零再重新建群需要另行恢复目录。持久层对象文件本身不能重建租户目录、发布次序或引用关系。
 
-客户端和 worker 需一起更新。持久模式的目录查询通过租户鉴权的 `QuerySize` 读取 master 元数据，即使副本位置列表为空仍可解析清单。HiSparse 记录均非空，零长度表示目录缺失，网络错误直接返回调用方。随后 GET 按元数据中的版本取 L2 并校验数据。确认模式、查询、保活和离线回收均使用同一套目录语义。
+客户端和 worker 需一起更新。此历史版本中，HiSparse 的内存和持久模式均通过租户鉴权的严格 `QuerySize` 成批读取目录。每批查询 master，正常返回后，非空记录的正长度表示已登记，零表示 master 已确认缺失。目录故障会中断本次对账，保留候选日志供重试。框架随后读取并校验实际载荷；内存模式需要可读副本，持久模式还可按版本从 L2 取回。其他业务仍可调用原有的 `KVClient.exist` 查询副本状态。
 
 ## 窗口与线程
 

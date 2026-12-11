@@ -77,6 +77,7 @@ yr/datasystem/helm_chart/datasystem/templates/sfs-turbo/pvc-sfsturbo.yaml
 yr/datasystem/helm_chart/datasystem/templates/worker_daemonset.yaml
 yr/datasystem/helm_chart/datasystem/values.yaml
 yr/datasystem/hetero_client.py
+yr/datasystem/hisparse.py
 yr/datasystem/include/datasystem/BUILD.bazel
 yr/datasystem/include/datasystem/context/context.h
 yr/datasystem/include/datasystem/datasystem.h
