@@ -1,0 +1,29 @@
+package(default_visibility = ["//visibility:private"])
+
+cc_library(
+    name = "hisparse_onload",
+    srcs = glob(["src/*.cc"]),
+    hdrs = glob(["include/hisparse_onload/*.h"]),
+    copts = [
+        "-std=c++17",
+        "-Wall",
+        "-Wextra",
+        "-fPIC",
+        "-DHISPARSE_ONLOAD_USE_GTEST=0",
+    ],
+    linkopts = ["-pthread"],
+    visibility = ["//visibility:public"],
+)
+
+cc_binary(
+    name = "onload_tests",
+    testonly = True,
+    srcs = glob(["tests/*_test.cc"]) + ["tests/main.cc"],
+    copts = [
+        "-std=c++17",
+        "-Wall",
+        "-Wextra",
+        "-DHISPARSE_ONLOAD_USE_GTEST=0",
+    ],
+    deps = [":hisparse_onload"],
+)

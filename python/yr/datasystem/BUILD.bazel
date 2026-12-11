@@ -5,7 +5,7 @@ py_library(
     name = "datasystem_client",
     srcs = glob(
         ["*.py"],
-    ),
+    ) + glob(["hisparse_onload/*.py"]),
     data = [
         "//:libds_client_py_file",
     ],

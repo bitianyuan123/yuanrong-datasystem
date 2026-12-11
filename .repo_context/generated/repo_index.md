@@ -262,6 +262,7 @@ include/datasystem/
 
 ```text
 python/yr/datasystem/
+- hisparse_onload/
 - BUILD.bazel
 - __init__.py
 - ds_client.py

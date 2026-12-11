@@ -252,6 +252,7 @@
       "path": "python/yr/datasystem",
       "exists": true,
       "tree": [
+        "- hisparse_onload/",
         "- BUILD.bazel",
         "- __init__.py",
         "- ds_client.py",
