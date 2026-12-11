@@ -512,8 +512,9 @@ Status Store::Commit(const WriteLease &lease, int64_t validBytes, uint64_t diges
         && (existing->second.manifestRefs > 0 || Recoverable(existing->second) || existing->second.leases > 0)) {
         return Status(StatusCode::K_CONFLICT);
     }
-    const AckLevel granted = ack == AckLevel::K_DURABLE && options_.durableBackend ? AckLevel::K_DURABLE
-                                                                                   : AckLevel::K_OWNER;
+    const AckLevel granted = ack == AckLevel::K_DURABLE && options_.durableBackend && !options_.externalBacking
+        ? AckLevel::K_DURABLE
+        : AckLevel::K_OWNER;
     Object object;
     object.key = current.intent.objectKey;
     object.version = existing != objects_.end() ? existing->second.version + 1 : 1;
@@ -528,12 +529,14 @@ Status Store::Commit(const WriteLease &lease, int64_t validBytes, uint64_t diges
     if (existing != objects_.end()) {
         FreeBytes(existing->second.size);
     }
-    const Copy copy{ object.version, object.bytes, object.digest };
-    if (object.remote) {
-        remote_[object.key] = copy;
-    }
-    if (object.durable) {
-        durable_[object.key] = copy;
+    if (!options_.externalBacking) {
+        const Copy copy{ object.version, object.bytes, object.digest };
+        if (object.remote) {
+            remote_[object.key] = copy;
+        }
+        if (object.durable) {
+            durable_[object.key] = copy;
+        }
     }
     localBytes_ += object.size;
     objects_[object.key] = std::move(object);
@@ -716,6 +719,43 @@ Status Store::SetRemoteCopy(const std::string &key, int64_t contentVersion, cons
     if (target.locality == Locality::K_MISSING) {
         target.locality = Locality::K_REMOTE;
     }
+    return Status::OK();
+}
+
+Status Store::DeclareRemote(const std::string &key, int64_t contentVersion, int64_t size)
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    const auto object = objects_.find(key);
+    if (contentVersion < 0 || size < 0) {
+        return Status(StatusCode::K_INVALID_ARGUMENT);
+    }
+    if (object != objects_.end() && object->second.version != contentVersion) {
+        return Status(StatusCode::K_STALE);
+    }
+    Object &target = objects_[key];
+    target.key = key;
+    target.version = contentVersion;
+    target.remote = true;
+    if (target.locality == Locality::K_MISSING) {
+        target.size = size;
+        target.locality = Locality::K_REMOTE;
+    }
+    return Status::OK();
+}
+
+Status Store::CompleteTransfer(const std::string &key, int64_t contentVersion, const uint8_t *bytes, int64_t length)
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    const InFlightKey id{ key, contentVersion };
+    if (inFlight_.count(id) == 0) {
+        return Status(StatusCode::K_NOT_FOUND);
+    }
+    const auto object = objects_.find(key);
+    if (bytes == nullptr || length <= 0 || object == objects_.end() || object->second.size != length) {
+        SettleInFlightLocked(id, Status(StatusCode::K_CORRUPT), {});
+        return Status(StatusCode::K_CORRUPT);
+    }
+    SettleInFlightLocked(id, Status::OK(), std::vector<uint8_t>(bytes, bytes + length));
     return Status::OK();
 }
 

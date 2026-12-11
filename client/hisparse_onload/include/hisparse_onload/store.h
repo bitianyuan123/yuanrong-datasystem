@@ -141,6 +141,9 @@ public:
     struct Options {
         int64_t localBudgetBytes = 1LL << 30;
         bool durableBackend = true;
+        // Finished pages live in a backing outside this process: no copy of them is kept here, and a transfer
+        // is completed with bytes read from that backing.
+        bool externalBacking = false;
     };
 
     // Returns K_OK with the bytes, K_PENDING to complete later through FinishTransfer, or an error.
@@ -175,6 +178,11 @@ public:
     Status Evict(const std::string &key);
     Status Spill(const std::string &key);
     Status SetRemoteCopy(const std::string &key, int64_t contentVersion, const std::vector<uint8_t> &bytes);
+    // The backing outside this process holds (`key`, `contentVersion`). Nothing is kept here for it beyond the
+    // local window, so the object can be evicted and is fetched again when it is needed.
+    Status DeclareRemote(const std::string &key, int64_t contentVersion, int64_t size);
+    // Completes a pending transfer with `length` bytes read from the backing outside this process.
+    Status CompleteTransfer(const std::string &key, int64_t contentVersion, const uint8_t *bytes, int64_t length);
     void SetTransferHook(TransferHook hook);
     void ResetTransferHook();
     Status FinishTransfer(const std::string &key, int64_t contentVersion, bool ok);

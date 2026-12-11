@@ -49,10 +49,11 @@ def digest_bytes(data: np.ndarray) -> int:
 
 
 class NativeBackend:
-    def __init__(self, library=None, budget_bytes: int = 1 << 30, durable: bool = True):
+    def __init__(self, library=None, budget_bytes: int = 1 << 30, durable: bool = True, external_backing: bool = False):
         self._library = native.load_library(library)
         native.bind(self._library)
-        self._store = self._library.hisparse_onload_store_create(budget_bytes, 1 if durable else 0)
+        self._store = self._library.hisparse_onload_store_create(budget_bytes, 1 if durable else 0,
+                                                                 1 if external_backing else 0)
         if not self._store:
             raise MemoryError("cannot create the onload store")
         self._op_ids = itertools.count(1)
@@ -262,6 +263,14 @@ class NativeBackend:
         payload = np.ascontiguousarray(data, dtype=np.uint8)
         return Status(self._library.hisparse_onload_set_remote_copy(self._store, key.encode(), version,
                                                                      payload.ctypes.data_as(UINT8P), payload.size))
+
+    def declare_remote(self, key: str, version: int, size: int) -> Status:
+        return Status(self._library.hisparse_onload_declare_remote(self._store, key.encode(), version, size))
+
+    def complete_transfer(self, key: str, version: int, data: np.ndarray) -> Status:
+        payload = np.ascontiguousarray(data, dtype=np.uint8)
+        return Status(self._library.hisparse_onload_complete_transfer(self._store, key.encode(), version,
+                                                                      payload.ctypes.data_as(UINT8P), payload.size))
 
     def finish_transfer(self, key: str, version: int, ok: bool = True) -> Status:
         return Status(self._library.hisparse_onload_finish_transfer(self._store, key.encode(), version, int(ok)))

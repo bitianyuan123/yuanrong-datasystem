@@ -79,7 +79,7 @@ def load_library(path: str | None = None) -> ctypes.CDLL:
 def bind(library: ctypes.CDLL) -> None:
     store = ctypes.c_void_p
     signatures = {
-        "hisparse_onload_store_create": ([INT64, INT32], store),
+        "hisparse_onload_store_create": ([INT64, INT32, INT32], store),
         "hisparse_onload_store_destroy": ([store], None),
         "hisparse_onload_resolve": ([store, ctypes.POINTER(ctypes.c_char_p), INT64, ctypes.POINTER(CHint)], INT32),
         "hisparse_onload_prefetch": ([store, ctypes.POINTER(ctypes.c_char_p), INT64P, INT64, INT64,
@@ -104,6 +104,8 @@ def bind(library: ctypes.CDLL) -> None:
         "hisparse_onload_evict": ([store, ctypes.c_char_p], INT32),
         "hisparse_onload_spill": ([store, ctypes.c_char_p], INT32),
         "hisparse_onload_set_remote_copy": ([store, ctypes.c_char_p, INT64, UINT8P, INT64], INT32),
+        "hisparse_onload_declare_remote": ([store, ctypes.c_char_p, INT64, INT64], INT32),
+        "hisparse_onload_complete_transfer": ([store, ctypes.c_char_p, INT64, UINT8P, INT64], INT32),
         "hisparse_onload_finish_transfer": ([store, ctypes.c_char_p, INT64, INT32], INT32),
         "hisparse_onload_defer_transfers": ([store, INT32], INT32),
         "hisparse_onload_deferred_transfer_calls": ([], INT64),

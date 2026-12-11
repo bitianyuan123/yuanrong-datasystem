@@ -81,7 +81,7 @@ typedef struct {
     int64_t requests;
 } HisparseOnloadCompact;
 
-HisparseOnloadStore *hisparse_onload_store_create(int64_t budgetBytes, int32_t durableBackend);
+HisparseOnloadStore *hisparse_onload_store_create(int64_t budgetBytes, int32_t durableBackend, int32_t externalBacking);
 void hisparse_onload_store_destroy(HisparseOnloadStore *store);
 
 int32_t hisparse_onload_resolve(HisparseOnloadStore *store, const char *const *keys, int64_t count,
@@ -118,6 +118,9 @@ int32_t hisparse_onload_evict(HisparseOnloadStore *store, const char *key);
 int32_t hisparse_onload_spill(HisparseOnloadStore *store, const char *key);
 int32_t hisparse_onload_set_remote_copy(HisparseOnloadStore *store, const char *key, int64_t version,
                                         const uint8_t *bytes, int64_t length);
+int32_t hisparse_onload_declare_remote(HisparseOnloadStore *store, const char *key, int64_t version, int64_t size);
+int32_t hisparse_onload_complete_transfer(HisparseOnloadStore *store, const char *key, int64_t version,
+                                          const uint8_t *bytes, int64_t length);
 int32_t hisparse_onload_finish_transfer(HisparseOnloadStore *store, const char *key, int64_t version, int32_t ok);
 int32_t hisparse_onload_defer_transfers(HisparseOnloadStore *store, int32_t enable);
 int64_t hisparse_onload_deferred_transfer_calls(void);
