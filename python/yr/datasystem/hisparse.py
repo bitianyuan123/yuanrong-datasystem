@@ -220,6 +220,10 @@ class WriteLease:
             self._on_release()
 
 
+class PrefixUnavailableError(KeyError):
+    """This request can recompute the prefix. No shard references remain held by this attempt."""
+
+
 class IncompleteRelease(RuntimeError):
     def __init__(self, logical_ref):
         super().__init__("retry release on logical_ref")
@@ -751,16 +755,21 @@ class HiSparseStore:
         """Shared manifests and dependencies use immutable, non-TTL keys."""
         shards, = self.resolve([page_key])
         if shards is None:
-            raise KeyError(page_key)
+            raise PrefixUnavailableError(page_key)
         keys = list(dict.fromkeys(ref.key for ref in shards.values()))
         failed = set(self._reader.increase_refs(keys))
         held = LogicalRef(self._reader, shards, [key for key in keys if key not in failed])
+        if failed:
+            held.release()
+            if failed < set(keys):
+                raise PrefixUnavailableError(page_key)
+            raise RuntimeError("incomplete logical reference acquisition")
         try:
-            if failed:
-                raise RuntimeError("incomplete logical reference acquisition")
             exists = self._present(self._reader, keys)
-            if len(exists) != len(keys) or not all(exists):
-                raise KeyError("incomplete shared page")
+            if len(exists) != len(keys):
+                raise RuntimeError("incomplete directory response")
+            if not all(exists):
+                raise PrefixUnavailableError(page_key)
         except BaseException:
             held.release()
             raise

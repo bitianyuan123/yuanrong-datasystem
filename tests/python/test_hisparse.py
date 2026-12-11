@@ -11,7 +11,14 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from yr.datasystem.hisparse import CommitConflict, HiSparseStore, IncompletePublication, IncompleteRelease, ObjectRef
+from yr.datasystem.hisparse import (
+    CommitConflict,
+    HiSparseStore,
+    IncompletePublication,
+    IncompleteRelease,
+    ObjectRef,
+    PrefixUnavailableError,
+)
 
 
 class Buffer:
@@ -382,6 +389,10 @@ class HiSparseTest(unittest.TestCase):
             return [index.key]
 
         self.kv.increase_refs = partial_increase
+        with self.assertRaises(PrefixUnavailableError) as unavailable:
+            self.store.retain("page")
+        self.assertEqual(unavailable.exception.args, ("page",))
+        self.assertFalse(any(self.kv.references.values()))
         self.kv.decrease_refs = lambda keys: list(keys)
         with self.assertRaises(IncompleteRelease) as failure:
             self.store.retain("page")
@@ -391,11 +402,25 @@ class HiSparseTest(unittest.TestCase):
         self.assertEqual(self.kv.references[kv.key], 0)
         self.kv.increase_refs = native_increase
         self.kv.values.pop(index.key)
-        with self.assertRaises(KeyError):
+        with self.assertRaises(PrefixUnavailableError):
             self.store.retain("page")
         with self.assertRaises(KeyError):
             self.store.publish_manifest("other", {"index": index}, op_id="bad")
         self.assertEqual(self.store.resolve(["other"]), [None])
+        self.assertFalse(any(self.kv.references.values()))
+
+    def test_retain_propagates_unconfirmed_reference_and_directory_results(self):
+        kv = self.store.put("kv", b"1234")
+        self.store.publish_manifest("page", {"kv": kv}, op_id="pub")
+        with patch.object(self.kv, "increase_refs", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                self.store.retain("page")
+        with patch.object(self.kv, "increase_refs", side_effect=list):
+            with self.assertRaisesRegex(RuntimeError, "incomplete logical reference acquisition"):
+                self.store.retain("page")
+        with patch.object(self.store, "_present", side_effect=[[True], []]):
+            with self.assertRaisesRegex(RuntimeError, "incomplete directory response"):
+                self.store.retain("page")
         self.assertFalse(any(self.kv.references.values()))
 
     def test_physical_budget_single_flight_cancel_and_corruption(self):
