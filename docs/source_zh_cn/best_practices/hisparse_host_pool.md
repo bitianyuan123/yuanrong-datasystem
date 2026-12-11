@@ -2,6 +2,8 @@
 
 此版本以 `abbfde3b6` 和 UMDK 25.12.0-B089 为基线。Python 页对象、清单、收据和交接协议与配套开发分支相同，两个版本使用相同的对象键和序列化格式。reader 和 owner 均显式配置 host、port。旧 SDK 的 owner 使用 `enable_cross_node_connection=False` 固定连接；服务发现或可切换到备节点的写客户端均不能执行条件写。旧 SDK 的 `read(ReadParam)` 可取连续字节片段，本实现使用整页 `get_read_only_buffers` 保活对象并校验摘要。
 
+HiSparse 对象沿用主线的 `hs1.<摘要>...` 键格式。历史 SDK 的对象键校验允许分段点号，保留 255 字节上限，同时拒绝路径分隔符、单独的 `.` 与 `..` 以及租户分隔符 `$`。NX 会逐项校验清单依赖。worker 仍依据认证身份构造租户命名空间，客户端无需翻译逻辑引用。
+
 两侧 worker 及其内置 master 均使用此版本。元数据查询沿初次路由和重定向透传与新版本同号的 `QueryMetaReqPb.skip_add_location = 7`，仅查询大小或存在性时不会在目录中登记请求者为副本。老 master 会忽略此 protobuf 可选字段，混合部署不能据此验证本机窗口限额。严格目录查询另外设置 `QuerySizeReqPb.require_complete = 6`。元数据路由或远端 RPC 失败时先尝试已启用的 etcd 后备。主目录确认不存在或后备找到实际元数据后才确认这一项；单凭失败的 RPC、etcd 超时或后备查无记录都会留下未确认项并报错。普通大小查询和存在性查询保留旧版错误处理。阶段一使用普通 KV worker→worker URMA 和本地 GPU 搬运。单机 pipeline RH2D 的构建选项和 MLCacheDirect 不属于这组 API 的依赖。
 
 

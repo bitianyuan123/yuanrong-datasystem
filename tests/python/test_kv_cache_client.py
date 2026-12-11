@@ -144,6 +144,25 @@ class TestKVClientMethods(unittest.TestCase):
         finally:
             store.purge_offline(["publish", "layer"])
 
+    def test_immutable_dotted_key_and_dependency_validation(self):
+        owner = KVClient(self.host, self.port, enable_cross_node_connection=False)
+        owner.init()
+        prefix = self.random_str() + "."
+        key = prefix.ljust(255, "a")
+        try:
+            owner.set_immutable(key, b"data")
+            self.assertEqual(owner.get([key]), [b"data"])
+            for invalid in ("ten$ant", "a/b", ".", "..", key + "b"):
+                with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                    owner.set_immutable(invalid, b"data")
+            manifest = prefix + "manifest"
+            for invalid in ("", "foreign$dependency", "invalid/path"):
+                with self.subTest(dependency=invalid), self.assertRaises(RuntimeError):
+                    owner.set_immutable(manifest, b"manifest", dependencies=[key, invalid])
+            self.assertEqual(owner.query_object_sizes([manifest]), [0])
+        finally:
+            owner.delete([key])
+
     @unittest.skipUnless(is_torch_exist, "Run when dependency is exist")
     def test_mcreate_mset_zero_copy(self):
         Context.set_trace_id("test_mcreate_mset_zero_copy")

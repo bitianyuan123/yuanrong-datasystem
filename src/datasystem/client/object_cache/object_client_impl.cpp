@@ -3837,10 +3837,12 @@ void ObjectClientImpl::GDecreaseRefRollback(const std::vector<std::string> &roll
 
 Status ObjectClientImpl::CheckValidObjectKey(const std::string &key)
 {
-    CHECK_FAIL_RETURN_STATUS(Validator::IsIdFormat(key), K_INVALID,
-                             FormatString("The key contains illegal char(s), allowed regex format: %s "
-                                          "or the length of key must be no more than 255. Current key: %s, length: %d.",
-                                          Validator::objKeyFormat, FormatStringForLog(key), key.size()));
+    static constexpr char objectKeyFormat[] = R"(^[a-zA-Z0-9\.\-_!@#%\^\*\(\)\+\=\:;]*$)";
+    static const re2::RE2 allowed(objectKeyFormat);
+    CHECK_FAIL_RETURN_STATUS(key != "." && key != ".." && Validator::IsRegexMatch(allowed, key), K_INVALID,
+                             FormatString("Invalid object key (allowed format %s, maximum 255 bytes, reserved names: . and ..). "
+                                          "Current key: %s, length: %d.",
+                                          objectKeyFormat, FormatStringForLog(key), key.size()));
     return Status::OK();
 }
 
@@ -3997,7 +3999,10 @@ Status ObjectClientImpl::SetImmutableOnWorker(const std::string &key, const Stri
     CHECK_FAIL_RETURN_STATUS(!enableCrossNodeConnection_, K_INVALID, "Immutable writes require a fixed worker");
     CHECK_FAIL_RETURN_STATUS(Validator::IsBatchSizeUnderLimit(dependencies.size()), K_INVALID,
                              "Too many immutable object dependencies");
-    RETURN_IF_NOT_OK(CheckValidObjectKeyVector(dependencies, true));
+    for (const auto &dependency : dependencies) {
+        CHECK_FAIL_RETURN_STATUS(!dependency.empty(), K_INVALID, "Empty immutable object dependency");
+        RETURN_IF_NOT_OK(CheckValidObjectKey(dependency));
+    }
     AccessTransportTracker::Reset();
     FullParam param;
     param.writeMode = mode;
