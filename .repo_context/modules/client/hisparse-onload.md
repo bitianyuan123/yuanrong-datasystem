@@ -23,6 +23,9 @@ the DataSystem worker; it is the executable contract that the real worker integr
   the top-level CMake and Bazel configurations do not include this directory yet.
 - The CUDA kernels are not compiled in the development environment. `tests/real_env/test_kernels_gpu.py` builds
   them with nvcc on a GPU host and compares each path with the host reference byte for byte.
+- `client/hisparse_onload/tests/real_env/datasystem_baseline.py` reports which client interfaces a checkout or a
+  running worker offers. The test hosts pin DataSystem at `abbfde3b6`, whose client differs from the current tree
+  in a few arguments; integration code adapts at run time as the workspace document `版本基线与兼容性` states.
 
 ## Responsibilities
 
