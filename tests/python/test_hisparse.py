@@ -9,7 +9,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from yr.datasystem.hisparse import (
     CommitConflict,
@@ -422,6 +422,98 @@ class HiSparseTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "incomplete directory response"):
                 self.store.retain("page")
         self.assertFalse(any(self.kv.references.values()))
+
+    def test_authenticated_device_read_validates_ref_before_provider(self):
+        provider = Mock()
+        direct = HiSparseStore(self.kv, 8, rh2d_mode="required", device_read_provider=provider)
+        ref = direct.put("layer", b"1234")
+        wrong_scope = HiSparseStore(self.kv, 8, namespace="other").put("layer", b"1234")
+        with self.assertRaises(ValueError):
+            direct.acquire_device_read(wrong_scope)
+        provider.acquire_verified_device_read.assert_not_called()
+        provider.acquire_verified_device_read.side_effect = PermissionError("denied")
+        with self.assertRaises(PermissionError):
+            direct.acquire_device_read(ref)
+        provider.acquire_verified_device_read.side_effect = None
+        self.assertIs(direct.acquire_device_read(ref), provider.acquire_verified_device_read.return_value)
+        provider.acquire_verified_device_read.assert_called_with(ref.key, ref.size, ref.digest)
+        self.assertEqual(self.kv.reads, [])
+        self.assertEqual(direct.window_used, 0)
+
+        with patch.object(self.kv, "acquire_verified_device_read", create=True) as native:
+            self.assertIs(HiSparseStore(self.kv, 8, rh2d_mode="auto").acquire_device_read(ref), native.return_value)
+            with self.assertRaises(NotImplementedError):
+                HiSparseStore(self.kv, 8).acquire_device_read(ref)
+            native.assert_called_once_with(ref.key, ref.size, ref.digest)
+        with self.assertRaises(NotImplementedError):
+            HiSparseStore(self.kv, 8, rh2d_mode="required").acquire_device_read(ref)
+        with self.assertRaises(ValueError):
+            HiSparseStore(self.kv, 8, rh2d_mode="arbitrary")
+        with self.assertRaises(TypeError):
+            HiSparseStore(self.kv, 8, device_read_provider=object())
+
+    def test_device_read_pins_private_object_and_snapshot(self):
+        provider = Mock()
+        store = HiSparseStore(self.kv, 8, rh2d_mode="auto", device_read_provider=provider)
+        source = store.private_request()
+        ref = source.put("kv", b"1234")
+        other = source.put("private", b"5678")
+        with self.assertRaises(ValueError):
+            store.acquire_device_read(ref)
+        provider.acquire_verified_device_read.side_effect = TimeoutError("owner unavailable")
+        with self.assertRaises(TimeoutError):
+            source.store.acquire_device_read(ref)
+        provider.acquire_verified_device_read.side_effect = None
+        lease = source.store.acquire_device_read(ref)
+        raw = provider.acquire_verified_device_read.return_value
+        with self.assertRaises(BufferError):
+            source.store.purge_offline([ref.op_id])
+        with self.assertRaises(BufferError):
+            source.discard(ref)
+        raw.release.side_effect = [BufferError("delivery pending"), None]
+        with self.assertRaises(BufferError):
+            lease.release()
+        with self.assertRaises(BufferError):
+            source.close()
+        lease.release()
+        lease.release()
+        self.assertEqual(raw.release.call_count, 2)
+        with self.assertRaises(ValueError):
+            lease.submit_gather(object(), (), stream=None)
+        with self.assertRaises(ValueError):
+            lease.prepare_destination(object(), stream=None)
+
+        source.seal_handoff("ticket", {"kv": ref}, {})
+        claim = store.claim_handoff("ticket", "consumer")
+        self.assertEqual(claim.store.rh2d_mode, "auto")
+        with self.assertRaises(ValueError):
+            claim.store.acquire_device_read(other)
+        raw.release.side_effect = None
+        claimed = claim.store.acquire_device_read(ref)
+        dst, spans, stream = bytearray(2), ((0, 0, 2),), object()
+        raw.prepare_destination.side_effect = PermissionError("allocation denied")
+        with self.assertRaises(PermissionError):
+            claimed.prepare_destination(dst, stream=stream)
+        raw.prepare_destination.assert_called_once_with(dst, stream=stream)
+        raw.prepare_destination.side_effect = NotImplementedError("unsupported allocation")
+        with self.assertRaises(NotImplementedError):
+            claimed.prepare_destination(dst, stream=stream)
+        raw.prepare_destination.side_effect = None
+        claimed.prepare_destination(dst, stream=stream)
+        del raw.prepare_destination
+        claimed.prepare_destination(dst, stream=stream)
+        raw.submit_gather.assert_not_called()
+        done = claimed.submit_gather(dst, spans, stream=stream)
+        raw.submit_gather.assert_called_once_with(dst, spans, stream=stream)
+        self.assertIs(done, raw.submit_gather.return_value)
+        with self.assertRaises(BufferError):
+            claim.ack()
+        done.wait_visible()
+        claimed.release()
+        claim.ack()
+        with self.assertRaises(ValueError):
+            claim.store.acquire_device_read(ref)
+        source.finish_handoff("ticket")
 
     def test_physical_budget_single_flight_cancel_and_corruption(self):
         ref = self.store.put("full", b"12345678")
