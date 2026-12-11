@@ -17,7 +17,7 @@ py_library(
     srcs = glob(
         ["*.py"],
         exclude = ["stream_client.py"],
-    ) + [":build_features"] + select({
+    ) + glob(["hisparse_onload/*.py"]) + [":build_features"] + select({
         "//:stream_cache_enabled": ["stream_client.py"],
         "//conditions:default": [],
     }),
