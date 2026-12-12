@@ -1272,7 +1272,10 @@ vector+set per failover call.
   reader or its device-read provider. Private requests and handoff snapshots retain their access fences.
   On the owner worker a scoped `acquire_read(ref)` pins the native Buffer and verifies its size and digest.
   Directory placement is a preflight observation. Source memory registration requires transport support.
-  A provider may preflight a destination allocation without queuing DMA via `prepare_destination`.
+  A provider lease may preflight `prepare_plan(destination, spans, stream=...)` without queueing DMA.
+  Private and claimed leases forward the plan or use the older destination-only preflight.
+  The active backend can advertise `supports_request_affinity`. Public and private stores expose its
+  optional cumulative per-rail counters through `device_read_stats()`. Use the parent store for claim telemetry.
   Any destination registration shares the source lease's lifetime. Staged reads remain the default.
 
 - `python/yr/datasystem/hisparse.py` implements ordered directory reads, operation receipts, complete

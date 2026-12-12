@@ -452,6 +452,65 @@ class HiSparseTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             HiSparseStore(self.kv, 8, device_read_provider=object())
 
+    def test_device_plan_preflight_and_legacy_lease(self):
+        provider = Mock()
+        store = HiSparseStore(self.kv, 8, rh2d_mode="auto", device_read_provider=provider)
+        private = store.private_request()
+        ref = private.put("rows", b"abcd")
+        dst, spans, stream = bytearray(4), ((0, 0, 4),), object()
+
+        class PlannedLease:
+            prepare_plan = Mock()
+            prepare_destination = Mock()
+            submit_gather = Mock()
+            release = Mock()
+
+        raw = PlannedLease()
+        provider.acquire_verified_device_read.return_value = raw
+        lease = private.store.acquire_device_read(ref)
+        raw.prepare_plan.side_effect = PermissionError("target denied")
+        with self.assertRaises(PermissionError):
+            lease.prepare_plan(dst, spans, stream=stream)
+        raw.prepare_plan.side_effect = None
+        lease.prepare_plan(dst, spans, stream=stream)
+        raw.prepare_plan.assert_called_with(dst, spans, stream=stream)
+        raw.prepare_destination.assert_not_called()
+        raw.submit_gather.assert_not_called()
+        lease.release()
+        with self.assertRaises(ValueError):
+            lease.prepare_plan(dst, spans, stream=stream)
+
+        for has_preflight in (True, False):
+            with self.subTest(has_preflight=has_preflight):
+                legacy = Mock(spec=["release", "prepare_destination"] if has_preflight else ["release"])
+                provider.acquire_verified_device_read.return_value = legacy
+                lease = private.store.acquire_device_read(ref)
+                lease.prepare_plan(dst, spans, stream=stream)
+                if has_preflight:
+                    legacy.prepare_destination.assert_called_once_with(dst, stream=stream)
+                lease.release()
+                legacy.release.assert_called_once_with()
+        private.close()
+
+    def test_device_read_affinity_and_counters_follow_active_provider(self):
+        class ProfiledReader(MemoryKV):
+            supports_request_affinity = True
+            acquire_verified_device_read = Mock()
+            stats = Mock(return_value={"port0": {"completed_bytes": 8}})
+
+        reader = ProfiledReader()
+        for store in (HiSparseStore(reader, 8, rh2d_mode="required"),
+                      HiSparseStore(self.kv, 8, rh2d_mode="auto", device_read_provider=reader)):
+            self.assertTrue(store.supports_request_affinity)
+            self.assertEqual(store.device_read_stats(), {"port0": {"completed_bytes": 8}})
+            private = store.private_request()
+            self.assertTrue(private.store.supports_request_affinity)
+            self.assertEqual(private.store.device_read_stats(), store.device_read_stats())
+            private.close()
+        for store in (HiSparseStore(reader, 8), HiSparseStore(self.kv, 8, rh2d_mode="required")):
+            self.assertFalse(store.supports_request_affinity)
+            self.assertEqual(store.device_read_stats(), {})
+
     def test_device_read_pins_private_object_and_snapshot(self):
         provider = Mock()
         store = HiSparseStore(self.kv, 8, rh2d_mode="auto", device_read_provider=provider)
@@ -486,6 +545,9 @@ class HiSparseTest(unittest.TestCase):
         source.seal_handoff("ticket", {"kv": ref}, {})
         claim = store.claim_handoff("ticket", "consumer")
         self.assertEqual(claim.store.rh2d_mode, "auto")
+        self.assertFalse(claim.store.supports_request_affinity)
+        provider.supports_request_affinity = True
+        self.assertTrue(claim.store.supports_request_affinity)
         with self.assertRaises(ValueError):
             claim.store.acquire_device_read(other)
         raw.release.side_effect = None
