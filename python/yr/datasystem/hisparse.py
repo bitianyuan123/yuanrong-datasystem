@@ -139,6 +139,17 @@ class _PrivateDeviceReadLease:
             if prepare is not None:
                 prepare(destination, stream=stream)
 
+    def prepare_plan(self, destination, spans, *, stream=None):
+        with self._lock:
+            if self._lease is None:
+                raise ValueError("device read lease already released")
+            if callable(getattr(type(self._lease), "prepare_plan", None)):
+                self._lease.prepare_plan(destination, spans, stream=stream)
+            else:
+                prepare = getattr(self._lease, "prepare_destination", None)
+                if prepare is not None:
+                    prepare(destination, stream=stream)
+
     def submit_gather(self, destination, spans, *, stream=None):
         with self._lock:
             if self._lease is None:
@@ -842,10 +853,26 @@ class HiSparseStore:
         self._check_ref(ref)
         return self._open_device_read(ref)
 
+    @property
+    def _device_read_backend(self):
+        if self.rh2d_mode != "staged":
+            return self._reader if self._device_read_provider is None else self._device_read_provider
+        return None
+
+    @property
+    def supports_request_affinity(self):
+        return getattr(self._device_read_backend, "supports_request_affinity", False) is True
+
+    def device_read_stats(self):
+        provider = self._device_read_backend
+        if (not callable(getattr(provider, "acquire_verified_device_read", None))
+                or not callable(getattr(type(provider), "stats", None))):
+            return {}
+        return provider.stats()
+
     def _open_device_read(self, ref):
-        provider = self._reader if self._device_read_provider is None else self._device_read_provider
-        acquire = getattr(provider, "acquire_verified_device_read", None)
-        if self.rh2d_mode == "staged" or not callable(acquire):
+        acquire = getattr(self._device_read_backend, "acquire_verified_device_read", None)
+        if not callable(acquire):
             raise NotImplementedError("verified device reads are unavailable for this session")
         return acquire(ref.key, ref.size, ref.digest)
 
@@ -1198,6 +1225,10 @@ class _SnapshotReader:
     @property
     def rh2d_mode(self):
         return self._store.rh2d_mode
+
+    @property
+    def supports_request_affinity(self):
+        return self._store.supports_request_affinity
 
     def acquire_device_read(self, ref):
         if ref not in self._allowed:

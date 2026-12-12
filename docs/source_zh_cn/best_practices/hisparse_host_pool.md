@@ -79,7 +79,11 @@ for record in Path(candidate_journal_dir).glob("*.candidate.json"):
 
 provider 应在存储端确认访问权限、对象版本、长度及内容摘要，固定实际源缓冲并执行在途配额。目标由调用进程持有且具有明确的分配边界。provider 可实现可选的 `lease.prepare_destination(destination, stream=stream)`，在不提交传输的前提下核对或注册这次目标分配。注册由源租约持有，随租约释放。没有此方法的 provider 在获取源租约时应已清楚其支持的目标范围。随后的调用顺序为 `completion = lease.submit_gather(destination, spans, stream=stream)`、`visible_bytes = completion.wait_visible()`、`lease.release()`。每个 span 是源字节偏移、目标字节偏移和长度。provider 必须复核两端边界和会话权限。完成对象在传输排空且数据对指定消费流可见后返回整数，表示已交付的去重 span 总字节数。排空未确认时保留源租约与目标，释放失败的租约可重试。
 
-源租约获取时的 `NotImplementedError` 表示源能力缺失，目标预检时的同一异常表示这次分配不受支持。两处均保证尚无 DMA 入队。调用方归还全部已取得的租约和注册后，`auto` 才能改走本机窗口，`required` 向调用方报告原因。权限、参数、版本和校验失败直接上报。一旦进入 `submit_gather`，提交或等待期间的任何异常（包括 `NotImplementedError`）都进入隔离，保留源与目标直至确认排空。本次交付提供 SDK 契约与 CPU 回归，现场 B089 及本次较新 DataSystem 原生 reader 均未内置 RTX 4090 D 的此项能力，硬件执行取决于安装的授权 provider。
+支持多连接的 provider 可在租约类型上实现 `prepare_plan(destination, spans, *, stream=None)`。调用方先固定 span 顺序并保持其只读，随后用同一目标、span 对象和流调用 `submit_gather`。预检可验证每段边界、选择连接并预留注册，成功返回时尚未提交 WRITE。私有请求和交接快照的租约沿用同一接口。旧 provider 只实现 `prepare_destination` 时仍检查目标，两种预检均缺省时保持原有提交流程。预检拒绝权限或计划无效时，错误直接返回。
+
+`store.supports_request_affinity` 为 True 时，框架可向传输适配器传递稳定的请求标识，使同一请求的小块选择同一连接。私有页和已领取的快照采用同一能力。公共或私有 store 上的 `device_read_stats()` 返回当前已认证 provider 的累计快照。开启多连接 provider 的 profiling 后，可在同一测量窗口前后取差，按连接比较 `posted_wrs`、`posted_sges`、`posted_bytes`、`completed_wrs`、`completed_bytes` 和 `cq_errors`。多个派生会话共享这些计数。staged 模式或缺少统计能力时返回空字典。物理端口归属还需结合同窗口硬件计数和站点映射核验。
+
+源租约获取时的 `NotImplementedError` 表示源能力缺失，目标预检时的同一异常表示这次分配不受支持。两处均保证尚无 DMA 入队。调用方归还全部已取得的租约和注册后，`auto` 才能改走本机窗口，`required` 向调用方报告原因。权限、参数、版本和校验失败直接上报。进入 `submit_gather` 后，失败的操作向上返回，禁止在同一目标上自动重放。完成对象若能明确证明全部已提交的 WRITE 均已终止且目标可安全复用，调用方可报告失败并释放租约。超时、未知提交结果及可见性未确认时，继续隔离并持有源与目标，直至确认排空。本次交付提供 SDK 契约与 CPU 回归，现场 B089 及本次较新 DataSystem 原生 reader 均未内置 RTX 4090 D 的此项能力，硬件执行取决于安装的授权 provider。
 
 ### 在 B 侧取得可读的源页
 
