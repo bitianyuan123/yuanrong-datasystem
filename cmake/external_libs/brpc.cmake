@@ -61,6 +61,11 @@ set(brpc_CMAKE_OPTIONS
     -DBUILD_BRPC_TOOLS:BOOL=OFF
     -DDOWNLOAD_GTEST:BOOL=OFF
     -DWITH_DEBUG_SYMBOL:BOOL=OFF
+    # The mcpack-enabled brpc sources call the system snappy namespace
+    # (snappy::RawCompress etc.) while the bundled copy lives in
+    # butil::snappy, so tools like protoc-gen-mcpack fail to link without
+    # the system snappy being linked in.
+    -DWITH_SNAPPY:BOOL=ON
     # brpc's CMakeLists.txt uses bare find_path/find_library (no PATHS arg) for
     # GFLAGS (FindGFLAGS.cmake:20-25), LEVELDB (CMakeLists.txt:226-227),
     # and PROTOC_LIB (CMakeLists.txt:270). On clean CI (no system packages),
