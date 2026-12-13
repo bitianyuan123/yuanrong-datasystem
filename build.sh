@@ -350,7 +350,6 @@ function main() {
   local end_time_s
   local sumTime
   start_time_s=$(date +%s)
-  normalize_build_options
   # Auto-detect Ascend environment only for the NPU backend.
   if is_on "${BUILD_HETERO}" && is_on "${BUILD_HETERO_NPU}" && ! check_ascend_env; then
     if is_on "${BUILD_HETERO_GPU}"; then

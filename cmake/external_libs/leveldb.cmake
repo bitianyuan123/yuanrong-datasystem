@@ -12,6 +12,10 @@ set(leveldb_CMAKE_OPTIONS
     -DCMAKE_POSITION_INDEPENDENT_CODE:BOOL=ON
     -DLEVELDB_BUILD_TESTS:BOOL=OFF
     -DLEVELDB_BUILD_BENCHMARKS:BOOL=OFF
+    # Force-disable the unconditional system-snappy probe in leveldb 1.23: hosts with
+    # snappy/snappy-devel installed produce a libleveldb.a with undefined snappy:: refs,
+    # which brpc later links into libbrpc.so without -lsnappy (undefined references).
+    -DHAVE_SNAPPY:BOOL=FALSE
     -DCMAKE_INSTALL_LIBDIR:STRING=lib)
 
 set(leveldb_CXX_FLAGS ${THIRDPARTY_SAFE_FLAGS})
