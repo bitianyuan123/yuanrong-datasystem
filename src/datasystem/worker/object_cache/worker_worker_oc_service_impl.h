@@ -123,6 +123,11 @@ public:
     Status NotifyRemoteGet(const NotifyRemoteGetReqPb &req, NotifyRemoteGetRspPb &rsp) override;
 
 private:
+    friend class WorkerGatherResponseTest;
+    static Status ApplyTransportFallback(BatchGetObjectRemoteRspPb &rsp, uint64_t first, uint64_t count,
+                                         const Status &transportStatus, const Status &fallbackStatus,
+                                         std::vector<RpcMessage> &prepared, std::vector<RpcMessage> &payload);
+
     struct AggregateInfo {
         bool canBatchHandler = false;
         std::vector<int64_t> batchReqSize;

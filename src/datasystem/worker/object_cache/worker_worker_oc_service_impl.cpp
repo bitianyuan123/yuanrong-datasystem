@@ -94,6 +94,15 @@ void MovePayload(std::vector<RpcMessage> &src, std::vector<RpcMessage> &dst)
     dst.insert(dst.end(), std::make_move_iterator(src.begin()), std::make_move_iterator(src.end()));
 }
 
+void SetBatchGetError(BatchGetObjectRemoteRspPb &rsp, uint64_t first, uint64_t count, const Status &status)
+{
+    for (uint64_t i = 0; i < count; ++i) {
+        auto *error = rsp.mutable_responses()->at(first + i).mutable_error();
+        error->set_error_code(status.GetCode());
+        error->set_error_msg(status.GetMsg());
+    }
+}
+
 std::string GetRemoteAddressForLog(const GetObjectRemoteReqPb &req)
 {
     if (req.has_urma_info()) {
@@ -351,8 +360,8 @@ Status WorkerWorkerOCServiceImpl::GatherWrite(uint64_t subIndex, AggregateInfo &
                           false, loc.eventKeys);
     }
 
-    if (rc.IsError() && subReq->has_urma_info() && !loc.eventKeys.empty()) {
-        // Unconfirmed DMA still owns its source. Do not replay the batch into the same destination.
+    const bool unconfirmed = IsUrmaEnabled() && subReq->has_urma_info() && !loc.eventKeys.empty();
+    if (rc.IsError() && (!FLAGS_enable_transport_fallback || unconfirmed || aggregatedMem->fallbackPayloads.empty())) {
         for (auto &response : loc.respPbs) {
             response.mutable_error()->set_error_code(rc.GetCode());
             response.mutable_error()->set_error_msg(rc.GetMsg());
@@ -375,10 +384,6 @@ Status WorkerWorkerOCServiceImpl::GatherWrite(uint64_t subIndex, AggregateInfo &
         loc.kps.emplace_back(loc.subIndex, std::make_pair(std::move(subKeys), std::vector<RpcMessage>()));
         for (auto &response : loc.respPbs) {
             response.set_data_source(datasystem::DataTransferSource::DATA_IN_PAYLOAD);
-            if (!FLAGS_enable_transport_fallback) {
-                response.mutable_error()->set_error_code(rc.GetCode());
-                response.mutable_error()->set_error_msg(rc.GetMsg());
-            }
         }
         return Status::OK();
     }
@@ -949,6 +954,12 @@ Status WorkerWorkerOCServiceImpl::MergeParallelBatchGetResult(const BatchGetObje
             Status fallbackStatus = kpIndex < loc.fallbackStatuses.size() ? loc.fallbackStatuses[kpIndex] : Status();
             const bool isSingleBatchKp = (loc.kps.size() == 1 && loc.respPbs.size() > 1);
             const uint64_t coveredRespNum = isSingleBatchKp ? static_cast<uint64_t>(loc.respPbs.size()) : 1;
+            if (kp.second.first.empty() && fallbackStatus.IsError()) {
+                LOG(WARNING) << "Worker-to-worker TCP fallback payload rejected: " << fallbackStatus.ToString();
+                SetBatchGetError(rsp, index, coveredRespNum, fallbackStatus);
+                index += coveredRespNum;
+                continue;
+            }
             const bool singleFallback = kp.second.first.empty() && !kp.second.second.empty();
             if (singleFallback) {
                 MovePayload(kp.second.second, payload);
@@ -958,14 +969,6 @@ Status WorkerWorkerOCServiceImpl::MergeParallelBatchGetResult(const BatchGetObje
 
             const bool batchFallback = kp.second.first.empty() && kp.second.second.empty();
             if (batchFallback) {
-                if (fallbackStatus.IsError()) {
-                    // fallbackStatus is populated only when transport fallback is enabled and the limiter rejects it.
-                    LOG(WARNING) << "Worker-to-worker TCP fallback payload rejected: " << fallbackStatus.ToString();
-                    rsp.mutable_responses()->at(index).mutable_error()->set_error_code(fallbackStatus.GetCode());
-                    rsp.mutable_responses()->at(index).mutable_error()->set_error_msg(fallbackStatus.GetMsg());
-                    index += coveredRespNum;
-                    continue;
-                }
                 MovePayload(loc.fallbackPayloads, payload);
                 index += coveredRespNum;
                 continue;
@@ -982,6 +985,27 @@ Status WorkerWorkerOCServiceImpl::MergeParallelBatchGetResult(const BatchGetObje
     return Status::OK();
 }
 
+Status WorkerWorkerOCServiceImpl::ApplyTransportFallback(BatchGetObjectRemoteRspPb &rsp, uint64_t first,
+                                                        uint64_t count, const Status &transportStatus,
+                                                        const Status &fallbackStatus, std::vector<RpcMessage> &prepared,
+                                                        std::vector<RpcMessage> &payload)
+{
+    if (!FLAGS_enable_transport_fallback || fallbackStatus.IsError() || prepared.empty()) {
+        auto error = fallbackStatus.IsError() ? fallbackStatus : transportStatus;
+        if (fallbackStatus.IsError()) {
+            error.AppendMsg(transportStatus.GetMsg());
+        }
+        SetBatchGetError(rsp, first, count, error);
+        return error;
+    }
+    MovePayload(prepared, payload);
+    prepared.clear();
+    for (uint64_t i = 0; i < count; ++i) {
+        rsp.mutable_responses()->at(first + i).set_data_source(DataTransferSource::DATA_IN_PAYLOAD);
+    }
+    return Status::OK();
+}
+
 Status WorkerWorkerOCServiceImpl::WaitFastTransportAndFallback(
     const BatchGetObjectRemoteReqPb &req, ParallelRes &loc,
     std::pair<uint64_t, std::pair<std::vector<uint64_t>, std::vector<RpcMessage>>> &kp, BatchGetObjectRemoteRspPb &rsp,
@@ -989,55 +1013,19 @@ Status WorkerWorkerOCServiceImpl::WaitFastTransportAndFallback(
 {
     auto remainingTime = []() { return reqTimeoutDuration.CalcRemainingTime(); };
     const auto srcAddress = localAddress_.ToString();
-    auto errorHandler = [&index, &rsp, &loc, &kp, &payload, coveredRespNum, &fallbackStatus, &srcAddress,
-                         &req](Status &status) {
-        const bool waitFailed = status.IsError();
-        if (waitFailed) {
-            if (fallbackStatus.IsError()) {
-                // fallbackStatus is populated only when transport fallback is enabled and the limiter rejects it.
-                HostPort requestAddress;
-                LOG_IF_ERROR(GetRemoteAddressFromBatchGetReq(req, requestAddress),
-                             "GetRemoteAddressFromBatchGetReq failed");
-                const auto targetAddress = requestAddress.ToString();
-                LOG(WARNING) << FormatString(
-                    "Worker-to-worker TCP fallback payload rejected, srcAddress = %s, targetAddress = %s, "
-                    "wait rc = %s, fallback rc = %s",
-                    srcAddress, targetAddress, status.ToString(), fallbackStatus.ToString());
-                auto newStatus = fallbackStatus;
-                newStatus.AppendMsg(status.GetMsg());
-                rsp.mutable_responses()->at(index).mutable_error()->set_error_code(newStatus.GetCode());
-                rsp.mutable_responses()->at(index).mutable_error()->set_error_msg(newStatus.GetMsg());
-                return newStatus;
-            }
-            const bool batchWaitFailed = kp.second.second.empty();
-            if (batchWaitFailed) {
-                MovePayload(loc.fallbackPayloads, payload);
-                for (uint64_t batchIndex = 0; batchIndex < coveredRespNum; ++batchIndex) {
-                    rsp.mutable_responses()
-                        ->at(index + batchIndex)
-                        .set_data_source(DataTransferSource::DATA_IN_PAYLOAD);
-                }
-                loc.fallbackPayloads.clear();
-            } else {
-                MovePayload(kp.second.second, payload);
-                rsp.mutable_responses()->at(index).set_data_source(DataTransferSource::DATA_IN_PAYLOAD);
-                kp.second.second.clear();
-            }
-
-            if (FLAGS_enable_transport_fallback) {
-                HostPort requestAddress;
-                LOG_IF_ERROR(GetRemoteAddressFromBatchGetReq(req, requestAddress),
-                             "GetRemoteAddressFromBatchGetReq failed");
-                const auto targetAddress = requestAddress.ToString();
-                LOG(WARNING) << FormatString("fallback to tcp, srcAddress = %s, targetAddress = %s, rc = %s",
-                                             srcAddress, targetAddress, status.ToString());
-                return Status::OK();
-            }
+    bool replayed = false;
+    auto errorHandler = [&](Status &status) {
+        if (replayed) {
+            return Status::OK();
         }
-
-        rsp.mutable_responses()->at(index).mutable_error()->set_error_code(status.GetCode());
-        rsp.mutable_responses()->at(index).mutable_error()->set_error_msg(status.GetMsg());
-        return status;
+        auto &prepared = kp.second.second.empty() ? loc.fallbackPayloads : kp.second.second;
+        auto rc = ApplyTransportFallback(rsp, index, coveredRespNum, status, fallbackStatus, prepared, payload);
+        replayed = rc.IsOk();
+        HostPort requestAddress;
+        LOG_IF_ERROR(GetRemoteAddressFromBatchGetReq(req, requestAddress), "GetRemoteAddressFromBatchGetReq failed");
+        LOG(WARNING) << "Worker-to-worker TCP fallback, src=" << srcAddress << ", target=" << requestAddress.ToString()
+                     << ", transport=" << status.ToString() << ", fallback=" << rc.ToString();
+        return rc;
     };
 
 #ifdef USE_URMA
@@ -1049,11 +1037,7 @@ Status WorkerWorkerOCServiceImpl::WaitFastTransportAndFallback(
                 (void)errorHandler(rc);
             }
         } else {
-            for (uint64_t i = 0; i < coveredRespNum; ++i) {
-                auto *error = rsp.mutable_responses()->at(index + i).mutable_error();
-                error->set_error_code(rc.GetCode());
-                error->set_error_msg(rc.GetMsg());
-            }
+            SetBatchGetError(rsp, index, coveredRespNum, rc);
         }
         loc.urmaGatherSource.reset();
         index += coveredRespNum;
