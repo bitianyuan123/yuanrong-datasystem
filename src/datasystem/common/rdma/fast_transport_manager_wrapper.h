@@ -141,13 +141,13 @@ Status UrmaRead(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localSegAddres
  * @brief Trigger UrmaManager logic to import segment and write payload, without memcopy.
  * @param[in] RemoteSegInfo  The remote destination address info of data.
  * @param[in] LocalSgeInfo   The local source address info of data.
- * @param[in] readOffset Offset in the object to read.
- * @param[in] blocking Whether to blocking wait for the urma_write to finish.
- * @param[out] eventKeys The new request id to wait for if not blocking.
+ * @param[in] blocking Whether to wait for completion before returning.
+ * @param[in] sourceGuard Owns the source buffers until completion on a partial post.
+ * @param[out] eventKeys Pending events on success, unconfirmed events on post failure.
  * @return Status of the call.
  */
 Status UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos, bool blocking,
-                       std::vector<uint64_t> &eventKeys);
+                       std::vector<uint64_t> &eventKeys, const std::shared_ptr<void> &sourceGuard);
 
 /**
  * @brief Fill in ucp_info pb for UCP RDMA.

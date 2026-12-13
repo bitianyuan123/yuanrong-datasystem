@@ -142,6 +142,7 @@ private:
         std::vector<std::pair<uint64_t, std::pair<std::vector<uint64_t>, std::vector<RpcMessage>>>> kps;
         std::vector<RpcMessage> fallbackPayloads;
         std::vector<Status> fallbackStatuses;
+        std::shared_ptr<AggregateMemory> urmaGatherSource;
         std::vector<uint64_t> eventKeys;
         uint64_t subIndex = 0;
     };

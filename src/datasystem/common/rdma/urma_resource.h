@@ -157,7 +157,23 @@ public:
         }
     }
 
+    bool RetainGatherSource(const std::shared_ptr<void> &source)
+    {
+        std::lock_guard<std::mutex> lock(eventMutex_);
+        if (ready_) {
+            return false;
+        }
+        retainedGatherSource_ = source;
+        return true;
+    }
+
+    bool HasRetainedGatherSource() const
+    {
+        return retainedGatherSource_ != nullptr;
+    }
+
 private:
+    std::shared_ptr<void> retainedGatherSource_;
     int statusCode_{ 0 };
     std::weak_ptr<UrmaJetty> jetty_;
     std::string remoteAddress_;
@@ -248,10 +264,11 @@ public:
      * @param[in] context Local Urma context.
      * @param[in] deviceAttr Attributes of the selected Urma device.
      * @param[out] jfc Created JFC wrapper.
+     * @param[in] jfce Optional notification channel for event mode.
      * @return Status of the call.
      */
     static Status Create(urma_context_t *context, const urma_device_attr_t &deviceAttr,
-                         std::unique_ptr<UrmaJfc> &jfc);
+                         std::unique_ptr<UrmaJfc> &jfc, urma_jfce_t *jfce = nullptr);
 
     /**
      * @brief Rearm the JFC when event mode is enabled.
