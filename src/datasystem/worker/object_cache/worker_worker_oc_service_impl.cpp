@@ -345,13 +345,27 @@ Status WorkerWorkerOCServiceImpl::GatherWrite(uint64_t subIndex, AggregateInfo &
             .port = urmaInfo.request_address().port(),
             .dstChipId = urmaInfo.has_chip_id() ? static_cast<uint8_t>(urmaInfo.chip_id()) : INVALID_CHIP_ID,
         };
-        rc = UrmaGatherWrite(remoteSegInfo, aggregatedMem->localSgeInfos, false, loc.eventKeys);
+        rc = UrmaGatherWrite(remoteSegInfo, aggregatedMem->localSgeInfos, false, loc.eventKeys, aggregatedMem);
     } else if (IsUcpEnabled() && subReq->has_ucp_info()) {
         rc = UcpGatherPut(subReq->ucp_info(), ocClientWorkerSvc_->GetMetadataSize(), aggregatedMem->localSgeInfos,
                           false, loc.eventKeys);
     }
 
-    loc.fallbackPayloads = std::move(aggregatedMem->fallbackPayloads);
+    if (rc.IsError() && subReq->has_urma_info() && !loc.eventKeys.empty()) {
+        // Unconfirmed DMA still owns its source. Do not replay the batch into the same destination.
+        for (auto &response : loc.respPbs) {
+            response.mutable_error()->set_error_code(rc.GetCode());
+            response.mutable_error()->set_error_msg(rc.GetMsg());
+        }
+        loc.kps.emplace_back(loc.subIndex, std::make_pair(std::vector<uint64_t>(), std::vector<RpcMessage>()));
+        loc.fallbackStatuses.emplace_back(rc);
+        return Status::OK();
+    }
+    if (rc.IsOk() && IsUrmaEnabled() && subReq->has_urma_info() && !loc.eventKeys.empty()) {
+        loc.urmaGatherSource = std::move(aggregatedMem);
+    } else {
+        loc.fallbackPayloads = std::move(aggregatedMem->fallbackPayloads);
+    }
 
     std::vector<uint64_t> subKeys;
     // if error, set fallback flag
@@ -359,11 +373,11 @@ Status WorkerWorkerOCServiceImpl::GatherWrite(uint64_t subIndex, AggregateInfo &
         LOG_IF_ERROR(rc, "GatherWrite failed, all objects will fallback to payload");
         // Set empty subkeys and empty payload, and get failed payload in objectFallbackPayload
         loc.kps.emplace_back(loc.subIndex, std::make_pair(std::move(subKeys), std::vector<RpcMessage>()));
-        for (int64_t i = startPos; i < startPos + info.batchReqSize[subIndex]; ++i) {
-            loc.respPbs[i].set_data_source(datasystem::DataTransferSource::DATA_IN_PAYLOAD);
+        for (auto &response : loc.respPbs) {
+            response.set_data_source(datasystem::DataTransferSource::DATA_IN_PAYLOAD);
             if (!FLAGS_enable_transport_fallback) {
-                loc.respPbs[i].mutable_error()->set_error_code(rc.GetCode());
-                loc.respPbs[i].mutable_error()->set_error_msg(rc.GetMsg());
+                response.mutable_error()->set_error_code(rc.GetCode());
+                response.mutable_error()->set_error_msg(rc.GetMsg());
             }
         }
         return Status::OK();
@@ -1026,6 +1040,26 @@ Status WorkerWorkerOCServiceImpl::WaitFastTransportAndFallback(
         return status;
     };
 
+#ifdef USE_URMA
+    if (loc.urmaGatherSource != nullptr) {
+        auto rc = UrmaManager::Instance().WaitGather(kp.second.first, loc.urmaGatherSource);
+        if (kp.second.first.empty()) {
+            loc.fallbackPayloads = std::move(loc.urmaGatherSource->fallbackPayloads);
+            if (rc.IsError()) {
+                (void)errorHandler(rc);
+            }
+        } else {
+            for (uint64_t i = 0; i < coveredRespNum; ++i) {
+                auto *error = rsp.mutable_responses()->at(index + i).mutable_error();
+                error->set_error_code(rc.GetCode());
+                error->set_error_msg(rc.GetMsg());
+            }
+        }
+        loc.urmaGatherSource.reset();
+        index += coveredRespNum;
+        return Status::OK();
+    }
+#endif
     (void)WaitFastTransportEvent(kp.second.first, remainingTime, errorHandler);
     index += coveredRespNum;
     return Status::OK();

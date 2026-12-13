@@ -78,6 +78,9 @@ list(FILTER DS_TEST_UT_SRCS EXCLUDE REGEX .*/flags_config_monitor_test\\.cpp$)
 
 if (NOT BUILD_WITH_RDMA)
     list(FILTER DS_TEST_UT_SRCS EXCLUDE REGEX ".*/rdma/.*\\.cpp$")
+    if (BUILD_WITH_URMA)
+        list(APPEND DS_TEST_UT_SRCS common/rdma/urma_gather_completion_test.cpp)
+    endif()
 endif()
 
 list(APPEND DS_UT_STREAM_SRCS)

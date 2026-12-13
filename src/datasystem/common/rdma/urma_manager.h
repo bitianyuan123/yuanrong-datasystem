@@ -62,6 +62,7 @@ using TbbJettyMap = tbb::concurrent_hash_map<std::string, std::shared_ptr<UrmaJe
 
 class UrmaManager {
     friend class UrmaAsyncEventHandler;
+    friend class UrmaGatherCompletionTest;
 
 public:
     /**
@@ -84,6 +85,8 @@ public:
      * @return Status of the call.
      */
     Status InitMemoryBufferPool();
+    Status WaitGather(std::vector<uint64_t> &eventKeys, const std::shared_ptr<void> &sourceGuard);
+    void RetainGatherDestination(const std::shared_ptr<ShmUnit> &destination);
 
     class BufferHandle {
     public:
@@ -319,13 +322,13 @@ public:
      * @brief Trigger UrmaManager logic to import segment and write payload, without memcopy.
      * @param[in] RemoteSegInfo  The remote destination address info of data.
      * @param[in] LocalSgeInfo   The local source address info of data.
-     * @param[in] readOffset Offset in the object to read.
-     * @param[in] blocking Whether to blocking wait for the urma_write to finish.
-     * @param[out] eventKeys The new request id to wait for if not blocking.
+     * @param[in] blocking Whether to wait for completion before returning.
+     * @param[in] sourceGuard Owns the source buffers until completion on a partial post.
+     * @param[out] eventKeys Pending events on success, unconfirmed events on post failure.
      * @return Status of the call.
      */
     Status UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos, bool blocking,
-                           std::vector<uint64_t> &eventKeys);
+                           std::vector<uint64_t> &eventKeys, const std::shared_ptr<void> &sourceGuard);
 
     /**
      * @brief Remove the connection-side state for a remote device.
@@ -591,6 +594,7 @@ private:
      * @return Status of the call.
      */
     Status CheckAndNotify();
+    Status WaitToFinish(uint64_t requestId, int64_t timeoutMs, bool retainOnTimeout);
 
     /**
      * @brief Gets event object of request id
@@ -639,6 +643,7 @@ private:
     Status RemoveRemoteResources(const std::string &connectionKey, bool removeLocalJfr);
 
     // Polling thread
+    bool jfcNeedsRearm_{ false };
     std::unique_ptr<Thread> serverEventThread_{ nullptr };
     std::unique_ptr<std::thread> perfThread_{ nullptr };
     UrmaAsyncEventHandler aeHandler_;
@@ -659,6 +664,9 @@ private:
     // Eid to segment maps mapping for remote jfr and segment.
     TbbUrmaConnectionMap urmaConnectionMap_;
     TbbEventMap tbbEventMap_;
+    std::mutex retainedDestinationsMutex_;
+    std::vector<std::shared_ptr<ShmUnit>> retainedDestinations_;
+    uint64_t retainedDestinationBytes_{ 0 };
     std::unordered_set<uint64_t> finishedRequests_;
     std::unordered_map<uint64_t, int> failedRequests_;
     std::atomic<bool> serverStop_{ false };

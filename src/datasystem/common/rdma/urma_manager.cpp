@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 
@@ -54,6 +55,7 @@
 DS_DECLARE_uint32(urma_poll_size);
 DS_DECLARE_uint32(urma_connection_size);
 DS_DECLARE_bool(urma_event_mode);
+DS_DECLARE_bool(enable_urma_perf);
 
 namespace datasystem {
 namespace {
@@ -160,11 +162,12 @@ UrmaManager::~UrmaManager()
         clientIdMapping_.clear();
     }
     localSegmentMap_.reset();
-    tbbEventMap_.clear();
     if (urmaResource_ != nullptr) {
         urmaResource_->Clear();
     }
     UrmaUninit();
+    tbbEventMap_.clear();
+    retainedDestinations_.clear();
     urma_dlopen::Cleanup();
     if (memoryBuffer_ != nullptr) {
         munmap(memoryBuffer_, ubTransportMemSize_.load());
@@ -238,6 +241,7 @@ Status UrmaManager::Init(const HostPort &hostport)
     OsXprtPipln::SetIsClientMode(clientMode_);
     RETURN_IF_NOT_OK(urmaResource_->Init(urmaDevice, eidIndex, isBondingDevice));
     RETURN_IF_NOT_OK(InitLocalUrmaInfo(hostport));
+    jfcNeedsRearm_ = false;
     serverStop_ = false;
     serverEventThread_ = std::make_unique<Thread>(&UrmaManager::ServerEventHandleThreadMain, this);
     serverEventThread_->set_name("UrmaPollJfc");
@@ -250,7 +254,9 @@ Status UrmaManager::Init(const HostPort &hostport)
         RETURN_IF_NOT_OK(InitMemoryBufferPool());
         RETURN_IF_NOT_OK(RpcStubCacheMgr::Instance().Init(MAX_STUB_CACHE_NUM, hostport));
     }
-    perfThread_ = std::make_unique<std::thread>(&UrmaManager::PerfThreadMain, this);
+    if (FLAGS_enable_urma_perf) {
+        perfThread_ = std::make_unique<std::thread>(&UrmaManager::PerfThreadMain, this);
+    }
     needRollback = false;
     return Status::OK();
 }
@@ -746,9 +752,9 @@ Status UrmaManager::CheckAndNotify()
     auto count = finishedRequests_.size();
     for (auto it = finishedRequests_.begin(); it != finishedRequests_.end();) {
         auto requestId = *it;
-        std::shared_ptr<UrmaEvent> event;
-        // Get the event for request Id
-        if (GetEvent(requestId, event).IsOk()) {
+        TbbEventMap::accessor record;
+        if (tbbEventMap_.find(record, requestId)) {
+            auto event = record->second;
             auto failedIt = failedRequests_.find(requestId);
             if (failedIt != failedRequests_.end()) {
                 event->SetFailed(failedIt->second);
@@ -756,6 +762,11 @@ Status UrmaManager::CheckAndNotify()
             }
             // Notify everyone who are waiting on the event
             event->NotifyAll();
+            if (event->HasRetainedGatherSource()) {
+                tbbEventMap_.erase(record);
+            } else {
+                record.release();
+            }
             // delete the event and
             VLOG(1) << "[UrmaEventHandler] Notifying the request id: " << requestId;
             // remove request id from finishedRequests_ set
@@ -826,6 +837,11 @@ Status UrmaManager::CreateEvent(uint64_t requestId, const std::shared_ptr<UrmaCo
 
 Status UrmaManager::WaitToFinish(uint64_t requestId, int64_t timeoutMs)
 {
+    return WaitToFinish(requestId, timeoutMs, false);
+}
+
+Status UrmaManager::WaitToFinish(uint64_t requestId, int64_t timeoutMs, bool retainOnTimeout)
+{
     PerfPoint point(PerfKey::URMA_WAIT_TO_FINISH);
     INJECT_POINT("UrmaManager.UrmaWaitError", []() { return Status(K_URMA_WAIT_TIMEOUT, "Inject urma wait error"); });
     std::shared_ptr<UrmaEvent> event;
@@ -833,7 +849,12 @@ Status UrmaManager::WaitToFinish(uint64_t requestId, int64_t timeoutMs)
     // use this unique request id as key to wait
     // wait until timeout
 
-    Raii deleteEvent([this, &requestId]() { DeleteEvent(requestId); });
+    bool reap = !retainOnTimeout;
+    Raii deleteEvent([&]() {
+        if (reap) {
+            DeleteEvent(requestId);
+        }
+    });
     if (timeoutMs < 0) {
         const auto requestIdStr = std::to_string(static_cast<uint64_t>(requestId));
         RETURN_STATUS_LOG_ERROR(
@@ -844,6 +865,7 @@ Status UrmaManager::WaitToFinish(uint64_t requestId, int64_t timeoutMs)
     PerfPoint waitPoint(PerfKey::URMA_WAIT_TIME);
     auto startWaitTimeUs = static_cast<uint64_t>(GetSteadyClockTimeStampUs());
     Status waitRc = event->WaitFor(std::chrono::milliseconds(timeoutMs));
+    reap = reap || waitRc.IsOk();
     auto endWaitTimeUs = static_cast<uint64_t>(GetSteadyClockTimeStampUs());
     constexpr double US_TO_MS = 1000.0;
     auto totalElapsedUs = endWaitTimeUs - event->GetCreateTimeUs();
@@ -994,61 +1016,53 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
                                 std::unordered_set<uint64_t> &successCompletedReqs,
                                 std::unordered_map<uint64_t, int> &failedCompletedReqs, const uint64_t numPollCRS)
 {
-    urma_cr_t completeRecords[numPollCRS];
-    urma_jfc_t *ev_jfc = nullptr;
+    constexpr uint32_t maxBatch = 16;
+    CHECK_FAIL_RETURN_STATUS(numPollCRS > 0 && numPollCRS <= maxBatch, K_INVALID,
+                             "URMA completion poll size must be between 1 and 16");
+    urma_cr_t completeRecords[maxBatch];
     int cnt;
-
     if (IsEventModeEnabled()) {
-        // wait for the event
-        cnt = ds_urma_wait_jfc(urmaResource_->GetJfce(), 1, RPC_POLL_TIME, &ev_jfc);
-        if (cnt < 0 || cnt > 1 || (cnt == 1 && urmaJfc != ev_jfc)) {
-            // This is error case
-            // cnt can be 0 or 1 and jfc should match
-            RETURN_STATUS_LOG_ERROR(K_URMA_ERROR, FormatString("Failed to wait jfc, ret = %d", cnt));
-        } else if (cnt == 0) {
-            // not found any event, just retry
-            return Status::OK();
+        urma_jfc_t *eventJfc = nullptr;
+        cnt = ds_urma_wait_jfc(urmaResource_->GetJfce(), 1, RPC_POLL_TIME, &eventJfc);
+        CHECK_FAIL_RETURN_STATUS(cnt == 0 || (cnt == 1 && eventJfc != nullptr), K_URMA_ERROR,
+                                 "Invalid URMA completion notification");
+        if (cnt != 0) {
+            uint32_t ack = 1;
+            ds_urma_ack_jfc(&eventJfc, &ack, 1);
+            CHECK_FAIL_RETURN_STATUS(eventJfc == urmaJfc, K_URMA_ERROR, "Unexpected URMA completion queue");
         }
-
-        // Got the event, now get CR for the event
-        // Event mode can poll one CR at a time
-        cnt = ds_urma_poll_jfc(urmaJfc, numPollCRS, &completeRecords[0]);
-        INJECT_POINT("UrmaManager.CheckCompletionRecordStatus", [&completeRecords]() {
-            completeRecords[0].status = URMA_CR_REM_ACCESS_ABORT_ERR;
-            return Status::OK();
-        });
-        if (cnt < 0) {
-            // this is error case
-            // cnt can be 0 or 1
-            RETURN_STATUS_LOG_ERROR(
-                K_URMA_ERROR,
-                FormatString("[URMA_POLL_JFC]: call urma_poll_jfc failed, ret:%d, CR.status:%d, suggest: %s", cnt,
-                             completeRecords[0].status, URMA_ERROR_SUGGEST));
-        } else if (cnt > 0) {
-            // Ack the event and rearm jfc to process next event
-            uint32_t ack_cnt = 1;
-            ds_urma_ack_jfc((urma_jfc_t **)&ev_jfc, &ack_cnt, 1);
-            auto status = ds_urma_rearm_jfc(urmaJfc, false);
-            if (status != URMA_SUCCESS) {
-                RETURN_STATUS_LOG_ERROR(K_URMA_ERROR, FormatString("Failed to rearm jfc, status = %d", status));
+        // After a timeout, retry a failed arm and drain any completions that missed a notification.
+        if (cnt != 0 || jfcNeedsRearm_) {
+            jfcNeedsRearm_ = ds_urma_rearm_jfc(urmaJfc, false) != URMA_SUCCESS;
+        }
+        Status status = jfcNeedsRearm_ ? Status(K_URMA_ERROR, "Failed to rearm URMA completion queue") : Status::OK();
+        do {
+            cnt = ds_urma_poll_jfc(urmaJfc, numPollCRS, completeRecords);
+            CHECK_FAIL_RETURN_STATUS(cnt >= 0 && static_cast<uint64_t>(cnt) <= numPollCRS, K_URMA_ERROR,
+                                     "Invalid URMA completion count");
+            if (cnt > 0) {
+                auto rc = CheckCompletionRecordStatus(completeRecords, cnt, successCompletedReqs, failedCompletedReqs);
+                if (rc.IsError() && status.IsOk()) {
+                    status = rc;
+                }
             }
-            return CheckCompletionRecordStatus(completeRecords, cnt, successCompletedReqs, failedCompletedReqs);
-        }
-        return Status::OK();
+        } while (cnt > 0 && !serverStop_.load());
+        return status;
     }
 
+    const bool tracePolling = FLAGS_enable_urma_perf || FLAGS_enable_perf_trace_log;
     // trys maxTryCount times to get an event
     for (uint64_t i = 0; i < maxTryCount; ++i) {
-        Timer timer;
+        const auto pollStart = tracePolling ? GetSteadyClockTimeStampUs() : 0;
         cnt = ds_urma_poll_jfc(urmaJfc, numPollCRS, completeRecords);
-        auto pollElapsedUs = timer.ElapsedMicroSecond();
+        const auto pollElapsedUs = tracePolling ? GetSteadyClockTimeStampUs() - pollStart : 0;
         LOG_IF(INFO, pollElapsedUs > URMA_LOG_LIMIT_US)
             << "[URMA_ELAPSED_POLL_JFC]: urma_poll_jfc cost " << pollElapsedUs << "us, cpuid: " << sched_getcpu()
             << ", suggest: " << URMA_ELAPSED_POLL_JFC_SUGGEST;
         if (cnt == 0) {
             // If there is nothing to poll, just sleep.
             // Note that it takes on average 50us to wake up with usleep(0), due to OS timerslack settings.
-            Timer sleepTimer;
+            const auto sleepStart = tracePolling ? GetSteadyClockTimeStampUs() : 0;
             const struct timespec ts {
                 0, 1000
             };
@@ -1058,7 +1072,7 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
             } else {
                 nanosleep(&ts, nullptr);
             }
-            auto sleepElapsedUs = sleepTimer.ElapsedMicroSecond();
+            const auto sleepElapsedUs = tracePolling ? GetSteadyClockTimeStampUs() - sleepStart : 0;
             LOG_IF(INFO, sleepElapsedUs > URMA_LOG_LIMIT_US)
                 << "[URMA_ELAPSED_THREAD_SHED]: urma_poll_jfc thread wake up after nanosleep(1us) cost "
                 << sleepElapsedUs << "us, cpuid: " << sched_getcpu()
@@ -1482,10 +1496,60 @@ Status UrmaManager::UrmaRead(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &l
     return Status::OK();
 }
 
+void UrmaManager::RetainGatherDestination(const std::shared_ptr<ShmUnit> &destination)
+{
+    if (destination != nullptr) {
+        std::lock_guard<std::mutex> lock(retainedDestinationsMutex_);
+        retainedDestinations_.emplace_back(destination);
+        retainedDestinationBytes_ += destination->size;
+        LOG_FIRST_AND_EVERY_N(WARNING, K_URMA_WARNING_LOG_EVERY_N)
+            << "URMA destinations retained until teardown: count=" << retainedDestinations_.size()
+            << ", logicalBytes=" << retainedDestinationBytes_;
+    }
+}
+
+Status UrmaManager::WaitGather(std::vector<uint64_t> &eventKeys, const std::shared_ptr<void> &sourceGuard)
+{
+    size_t outstanding = 0;
+    Status firstError;
+    for (auto key : eventKeys) {
+        const auto timeout = std::max<int64_t>(0, reqTimeoutDuration.CalcRemainingTime());
+        auto rc = WaitToFinish(key, timeout, true);
+        if (rc.IsOk() || rc.GetCode() == K_URMA_ERROR) {
+            if (firstError.IsOk() && rc.IsError()) {
+                firstError = rc;
+            }
+            continue;
+        }
+        // Serialize with the completion poller so a late CQE releases the pinned source exactly once.
+        TbbEventMap::accessor record;
+        if (tbbEventMap_.find(record, key)) {
+            auto event = record->second;
+            if (event->RetainGatherSource(sourceGuard)) {
+                eventKeys[outstanding++] = key;
+            } else {
+                if (firstError.IsOk() && event->IsFailed()) {
+                    firstError = HandleUrmaEvent(key, event);
+                }
+                tbbEventMap_.erase(record);
+            }
+        } else {
+            eventKeys[outstanding++] = key;
+        }
+    }
+    eventKeys.resize(outstanding);
+    CHECK_FAIL_RETURN_STATUS(outstanding == 0, K_URMA_WAIT_TIMEOUT,
+                             FormatString("Completion unconfirmed for %zu potentially submitted gather WRs", outstanding));
+    return firstError;
+}
+
 Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos,
-                                    bool blocking, std::vector<uint64_t> &eventKeys)
+                                    bool blocking, std::vector<uint64_t> &eventKeys,
+                                    const std::shared_ptr<void> &sourceGuard)
 {
     eventKeys.clear();
+    RETURN_OK_IF_TRUE(objInfos.empty());
+    RETURN_RUNTIME_ERROR_IF_NULL(sourceGuard);
     auto segVa = remoteInfo.segAddr;
     const HostPort requestAddress(remoteInfo.host, remoteInfo.port);
     const std::string remoteAddress = requestAddress.ToString();
@@ -1499,7 +1563,12 @@ Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::
     CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(connection != nullptr, K_RUNTIME_ERROR, "Urma connection is null");
     UrmaRemoteSegmentMap::const_accessor remoteSegAccessor;
     RETURN_IF_NOT_OK(connection->GetRemoteSeg(segVa, remoteSegAccessor));
-    auto sgeNum = objInfos.size();
+    const auto sgeNum = objInfos.size();
+    auto *dest = remoteSegAccessor->second->Raw();
+    CHECK_FAIL_RETURN_STATUS(dest != nullptr && dest->seg.len <= UINT64_MAX - segVa
+                                 && remoteInfo.segOffset <= dest->seg.len,
+                             K_INVALID, "Invalid gather destination range");
+    const auto destAvailable = dest->seg.len - remoteInfo.segOffset;
     urma_sge_t srcSgeList[sgeNum];
     const auto wrSgeMaxNum = 13U;
     auto dstSgeNum = sgeNum % wrSgeMaxNum == 0 ? sgeNum / wrSgeMaxNum : sgeNum / wrSgeMaxNum + 1;
@@ -1508,41 +1577,60 @@ Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::
     urma_jfs_wr_flag_t flag = { .value = 0 };
     flag.bs.complete_enable = 1;
     flag.bs.inline_flag = 0;
-    auto totalWriteSize = 0U;
+    uint64_t totalWriteSize = 0;
     std::shared_ptr<UrmaJetty> jetty;
     RETURN_IF_NOT_OK(GetJettyFromConnection(connection, jetty));
     INJECT_POINT("UrmaManager.GatherWriteError", []() { return Status(K_RUNTIME_ERROR, "Injcect urma wait error"); });
-    for (auto dstSgeIdx = 0U, srcSgeIdx = 0U; dstSgeIdx < dstSgeNum; dstSgeIdx++) {
-        auto singleDstWriteSize = 0;
-        urma_sg_t srcSg = { .sge = &srcSgeList[srcSgeIdx], .num_sge = static_cast<uint32_t>(srcSgeIdx) };
-        while (srcSgeIdx < sgeNum) {
-            auto &ele = objInfos[srcSgeIdx];
-            UrmaLocalSegmentMap::const_accessor localSegAccessor;
-            RETURN_IF_NOT_OK(GetOrRegisterSegment(ele.segAddr, ele.segSize, localSegAccessor));
-            CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(localSegAccessor->second != nullptr, K_RUNTIME_ERROR,
-                                                 "Local segment is null");
-            srcSgeList[srcSgeIdx] = urma_sge_t{ .addr = ele.sgeAddr + ele.metaDataSize + ele.readOffset,
-                                                .len = static_cast<uint32_t>(ele.writeSize),
-                                                .tseg = localSegAccessor->second->Raw(),
-                                                .user_tseg = NULL };
-            singleDstWriteSize += srcSgeList[srcSgeIdx].len;
-            srcSgeIdx++;
-            if (srcSgeIdx % wrSgeMaxNum == 0) {
-                break;
+    auto *targetJetty = connection->GetTargetJetty();
+    CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(targetJetty != nullptr, K_RUNTIME_ERROR, "Gather write got empty remote jetty.");
+    UrmaLocalSegmentMap::const_accessor segment;
+    uint64_t lastBase = 0;
+    uint64_t lastSize = 0;
+    for (size_t dstSgeIdx = 0, input = 0, output = 0; dstSgeIdx < dstSgeNum; ++dstSgeIdx) {
+        uint64_t singleDstWriteSize = 0;
+        const size_t firstOutput = output;
+        const size_t endInput = std::min(sgeNum, input + wrSgeMaxNum);
+        for (; input < endInput; ++input) {
+            const auto &ele = objInfos[input];
+            if (segment.empty() || ele.segAddr != lastBase || ele.segSize != lastSize) {
+                segment.release();
+                RETURN_IF_NOT_OK(GetOrRegisterSegment(ele.segAddr, ele.segSize, segment));
+                CHECK_FAIL_RETURN_STATUS(segment->second != nullptr, K_RUNTIME_ERROR, "Local segment is null");
+                lastBase = ele.segAddr;
+                lastSize = ele.segSize;
             }
+            CHECK_FAIL_RETURN_STATUS(ele.writeSize <= std::numeric_limits<uint32_t>::max() - singleDstWriteSize,
+                                     K_INVALID, "Gather write exceeds the destination SGE length limit");
+            CHECK_FAIL_RETURN_STATUS(ele.segSize <= UINT64_MAX - ele.segAddr
+                                         && ele.sgeAddr >= ele.segAddr && ele.sgeAddr - ele.segAddr <= ele.segSize,
+                                     K_INVALID, "Gather source is outside its registered segment");
+            const auto available = ele.segSize - (ele.sgeAddr - ele.segAddr);
+            CHECK_FAIL_RETURN_STATUS(ele.metaDataSize <= available && ele.readOffset <= available - ele.metaDataSize
+                                         && ele.writeSize <= available - ele.metaDataSize - ele.readOffset,
+                                     K_INVALID, "Gather range is outside its registered segment");
+            const auto addr = ele.sgeAddr + ele.metaDataSize + ele.readOffset;
+            const auto len = static_cast<uint32_t>(ele.writeSize);
+            auto *registered = segment->second->Raw();
+            auto *previous = output == firstOutput ? nullptr : &srcSgeList[output - 1];
+            if (previous != nullptr && previous->tseg == registered && addr >= previous->addr
+                && addr - previous->addr == previous->len) {
+                previous->len += len;
+            } else {
+                srcSgeList[output++] = { .addr = addr, .len = len, .tseg = registered, .user_tseg = nullptr };
+            }
+            singleDstWriteSize += len;
         }
-        srcSg.num_sge = srcSgeIdx - srcSg.num_sge;
+        urma_sg_t srcSg = { .sge = &srcSgeList[firstOutput], .num_sge = static_cast<uint32_t>(output - firstOutput) };
+        CHECK_FAIL_RETURN_STATUS(singleDstWriteSize <= destAvailable - totalWriteSize, K_INVALID,
+                                 "Gather range is outside its destination segment");
         dstSgeList[dstSgeIdx] = { .addr = segVa + remoteInfo.segOffset + totalWriteSize,
                                   .len = static_cast<uint32_t>(singleDstWriteSize),
-                                  .tseg = remoteSegAccessor->second->Raw(),
+                                  .tseg = dest,
                                   .user_tseg = nullptr };
         totalWriteSize += singleDstWriteSize;
         urma_sg_t dstSg = { .sge = &dstSgeList[dstSgeIdx], .num_sge = 1 };
         urma_rw_wr_t rw = { .src = srcSg, .dst = dstSg, .target_hint = 0, .notify_data = 0 };
         const uint64_t key = GenerateReqId();
-        auto *targetJetty = connection->GetTargetJetty();
-        CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(targetJetty != nullptr, K_RUNTIME_ERROR,
-                                             "Gather write got empty remote jetty.");
         auto &wr = wrList[dstSgeIdx];
         wr.opcode = URMA_OPC_WRITE;
         wr.flag = flag;
@@ -1550,31 +1638,46 @@ Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::
         wr.user_ctx = key;
         wr.rw = rw;
         wr.next = NULL;
-        RETURN_IF_NOT_OK(
-            CreateEvent(key, connection, jetty, remoteAddress, singleDstWriteSize, UrmaEvent::OperationType::WRITE));
-        eventKeys.emplace_back(key);
         if (dstSgeIdx > 0) {
             wrList[dstSgeIdx - 1].next = &wrList[dstSgeIdx];
         }
+    }
+    segment.release();
+    eventKeys.reserve(dstSgeNum);
+    for (size_t i = 0; i < dstSgeNum; ++i) {
+        auto key = wrList[i].user_ctx;
+        auto rc = CreateEvent(key, connection, jetty, remoteAddress, dstSgeList[i].len, UrmaEvent::OperationType::WRITE);
+        if (rc.IsError()) {
+            for (auto prepared : eventKeys) {
+                DeleteEvent(prepared);
+            }
+            eventKeys.clear();
+            return rc;
+        }
+        eventKeys.emplace_back(key);
     }
     urma_jfs_wr_t *bad_wr = NULL;
     Timer timer;
     auto ret = ds_urma_post_jetty_send_wr(jetty->Raw(), &wrList[0], &bad_wr);
     GetWorkerTimeCost().Append("Urma gather write.", timer.ElapsedMilliSecond());
-    if (ret != URMA_SUCCESS) {
-        for (auto key : eventKeys) {
-            DeleteEvent(key);
+    if (ret != URMA_SUCCESS || bad_wr != nullptr) {
+        // The provider identifies the first rejected WR. A missing or foreign pointer leaves every WR uncertain.
+        size_t accepted = 0;
+        while (accepted < dstSgeNum && (ret == URMA_SUCCESS || bad_wr != &wrList[accepted])) {
+            ++accepted;
         }
+        for (size_t i = accepted; i < dstSgeNum; ++i) {
+            DeleteEvent(eventKeys[i]);
+        }
+        eventKeys.resize(accepted);
+        RETURN_IF_NOT_OK(WaitGather(eventKeys, sourceGuard));
         RETURN_STATUS_LOG_ERROR(K_URMA_ERROR,
                                 FormatString("[URMA_WRITE]: call urma_post_jetty_send_wr failed, ret: %d, "
                                              "suggest: %s",
                                              ret, URMA_ERROR_SUGGEST));
     }
     if (blocking) {
-        auto remainingTime = []() { return reqTimeoutDuration.CalcRemainingTime(); };
-        auto errorHandler = [](Status &status) { return status; };
-        RETURN_IF_NOT_OK(WaitFastTransportEvent(eventKeys, remainingTime, errorHandler));
-        eventKeys.clear();
+        return WaitGather(eventKeys, sourceGuard);
     }
     return Status::OK();
 }

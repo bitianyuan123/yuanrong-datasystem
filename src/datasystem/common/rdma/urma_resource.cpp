@@ -140,7 +140,7 @@ UrmaJfc::~UrmaJfc()
 }
 
 Status UrmaJfc::Create(urma_context_t *context, const urma_device_attr_t &deviceAttr,
-                       std::unique_ptr<UrmaJfc> &jfc)
+                       std::unique_ptr<UrmaJfc> &jfc, urma_jfce_t *jfce)
 {
     LOG(INFO) << "urma create jfc";
     CHECK_FAIL_RETURN_STATUS(context != nullptr, K_INVALID, "URMA context is null");
@@ -148,7 +148,7 @@ Status UrmaJfc::Create(urma_context_t *context, const urma_device_attr_t &device
     urma_jfc_cfg_t jfcConfig{};
     jfcConfig.depth = deviceAttr.dev_cap.max_jfc_depth;
     jfcConfig.flag.value = 0;
-    jfcConfig.jfce = nullptr;
+    jfcConfig.jfce = jfce;
     jfcConfig.user_ctx = 0;
     jfcConfig.ceqn = 0;
 
@@ -572,7 +572,8 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
         LOG_IF_ERROR(context_->ChangeBondingBalanceMode(), "Failed to change bonding balance mode");
     }
     RETURN_IF_NOT_OK(UrmaJfce::Create(context_->Raw(), jfce_));
-    RETURN_IF_NOT_OK(UrmaJfc::Create(context_->Raw(), urmaDeviceAttribute_, jfc_));
+    RETURN_IF_NOT_OK(UrmaJfc::Create(context_->Raw(), urmaDeviceAttribute_, jfc_,
+                                     FLAGS_urma_event_mode ? jfce_->Raw() : nullptr));
     if (FLAGS_urma_event_mode) {
         RETURN_IF_NOT_OK(jfc_->Rearm());
     }
