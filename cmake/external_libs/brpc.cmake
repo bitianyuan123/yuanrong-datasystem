@@ -50,6 +50,15 @@ else()
     set(_BRPC_PROTOBUF_LIB ${Protobuf_ROOT}/lib/libprotobuf.so)
 endif()
 
+find_path(BRPC_SNAPPY_INCLUDE NAMES snappy.h)
+find_library(BRPC_SNAPPY_LIBRARY NAMES snappy)
+set(_BRPC_SNAPPY_OPTIONS -DWITH_SNAPPY:BOOL=OFF)
+if (BRPC_SNAPPY_INCLUDE AND BRPC_SNAPPY_LIBRARY)
+    set(_BRPC_SNAPPY_OPTIONS -DWITH_SNAPPY:BOOL=ON
+        -DSNAPPY_INCLUDE_PATH:PATH=${BRPC_SNAPPY_INCLUDE}
+        -DSNAPPY_LIB:FILEPATH=${BRPC_SNAPPY_LIBRARY})
+endif()
+
 set(brpc_CMAKE_OPTIONS
     -DCMAKE_BUILD_TYPE:STRING=Release
     -DCMAKE_POSITION_INDEPENDENT_CODE:BOOL=ON
@@ -61,11 +70,7 @@ set(brpc_CMAKE_OPTIONS
     -DBUILD_BRPC_TOOLS:BOOL=OFF
     -DDOWNLOAD_GTEST:BOOL=OFF
     -DWITH_DEBUG_SYMBOL:BOOL=OFF
-    # The mcpack-enabled brpc sources call the system snappy namespace
-    # (snappy::RawCompress etc.) while the bundled copy lives in
-    # butil::snappy, so tools like protoc-gen-mcpack fail to link without
-    # the system snappy being linked in.
-    -DWITH_SNAPPY:BOOL=ON
+    ${_BRPC_SNAPPY_OPTIONS}
     # brpc's CMakeLists.txt uses bare find_path/find_library (no PATHS arg) for
     # GFLAGS (FindGFLAGS.cmake:20-25), LEVELDB (CMakeLists.txt:226-227),
     # and PROTOC_LIB (CMakeLists.txt:270). On clean CI (no system packages),
