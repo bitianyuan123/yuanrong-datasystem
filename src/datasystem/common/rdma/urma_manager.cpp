@@ -54,7 +54,6 @@
 DS_DECLARE_uint32(urma_poll_size);
 DS_DECLARE_uint32(urma_connection_size);
 DS_DECLARE_bool(urma_event_mode);
-DS_DECLARE_bool(urma_gather_nocomp);
 
 namespace datasystem {
 namespace {
@@ -1506,6 +1505,9 @@ Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::
     auto dstSgeNum = sgeNum % wrSgeMaxNum == 0 ? sgeNum / wrSgeMaxNum : sgeNum / wrSgeMaxNum + 1;
     urma_sge_t dstSgeList[dstSgeNum];
     urma_jfs_wr_t wrList[dstSgeNum];
+    urma_jfs_wr_flag_t flag = { .value = 0 };
+    flag.bs.complete_enable = 1;
+    flag.bs.inline_flag = 0;
     auto totalWriteSize = 0U;
     std::shared_ptr<UrmaJetty> jetty;
     RETURN_IF_NOT_OK(GetJettyFromConnection(connection, jetty));
@@ -1542,25 +1544,12 @@ Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::
         CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(targetJetty != nullptr, K_RUNTIME_ERROR,
                                              "Gather write got empty remote jetty.");
         auto &wr = wrList[dstSgeIdx];
-        // With urma_gather_nocomp only the chain tail requests a CQE; WRs on one
-        // jetty complete in order, so the tail completion covers the whole chain.
-        const bool tailCqeOnly = FLAGS_urma_gather_nocomp && dstSgeNum > 1;
-        const bool wantCompletion = !tailCqeOnly || dstSgeIdx == dstSgeNum - 1;
-        urma_jfs_wr_flag_t wrFlag = { .value = 0 };
-        wrFlag.bs.complete_enable = wantCompletion ? 1U : 0U;
-        wrFlag.bs.inline_flag = 0;
         wr.opcode = URMA_OPC_WRITE;
-        wr.flag = wrFlag;
+        wr.flag = flag;
         wr.tjetty = targetJetty;
         wr.user_ctx = key;
         wr.rw = rw;
         wr.next = NULL;
-        if (!wantCompletion) {
-            if (dstSgeIdx > 0) {
-                wrList[dstSgeIdx - 1].next = &wr;
-            }
-            continue;
-        }
         RETURN_IF_NOT_OK(
             CreateEvent(key, connection, jetty, remoteAddress, singleDstWriteSize, UrmaEvent::OperationType::WRITE));
         eventKeys.emplace_back(key);
