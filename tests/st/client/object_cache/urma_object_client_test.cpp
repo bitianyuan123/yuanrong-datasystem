@@ -1147,6 +1147,31 @@ public:
     }
 };
 
+#ifdef USE_URMA
+TEST_F(UrmaObjectClientTestEventMode, DISABLED_ColdBatchesAfterIdle)
+{
+    std::shared_ptr<KVClient> reader;
+    std::shared_ptr<KVClient> owner;
+    InitTestKVClient(0, reader);
+    InitTestKVClient(1, owner);
+    constexpr size_t keysPerBatch = 256;
+    constexpr size_t valueSize = 8192;
+    for (size_t round = 0; round < 3; ++round) {
+        std::vector<std::string> keys;
+        std::vector<std::string> expected;
+        std::vector<StringView> values;
+        BuildParallelMSetInput(keys, expected, values, keysPerBatch, valueSize);
+        std::vector<std::string> failedKeys;
+        DS_ASSERT_OK(owner->MSet(keys, values, failedKeys));
+        ASSERT_TRUE(failedKeys.empty());
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::vector<std::string> actual;
+        DS_ASSERT_OK(reader->Get(keys, actual));
+        ASSERT_EQ(actual, expected);
+    }
+}
+#endif
+
 TEST_F(UrmaObjectClientTestEventMode, DISABLED_UrmaRemoteGetSmallWithError)
 {
     DS_ASSERT_OK(cluster_->SetInjectAction(WORKER, 1, "UrmaManager.CheckCompletionRecordStatus", "1*call(0, 9)"));

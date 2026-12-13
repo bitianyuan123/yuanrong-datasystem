@@ -411,6 +411,7 @@ Status UrmaManager::Init(const HostPort &hostport)
     }
     RETURN_IF_NOT_OK(lastErr);
     RETURN_IF_NOT_OK(InitLocalUrmaInfo(hostport));
+    jfcNeedsRearm_ = false;
     serverStop_ = false;
     serverEventThread_ = std::make_unique<Thread>(&UrmaManager::ServerEventHandleThreadMain, this);
     serverEventThread_->set_name("UrmaPollJfc");
@@ -2180,36 +2181,23 @@ Status UrmaManager::PollJfcEvent(urma_jfc_t *jfc, std::unordered_set<uint64_t> &
     pollTrace.sleepEndUs = waitTimer.GetEndTimeStampUs();
     CHECK_FAIL_RETURN_STATUS(eventCount >= 0 && eventCount <= maxEvents, K_URMA_ERROR,
                              "Failed to wait for URMA completion notification");
-    if (eventCount == 0) {
+    if (eventCount != 0) {
+        auto *eventJfc = eventJfcs.front();
+        CHECK_FAIL_RETURN_STATUS(eventJfc != nullptr, K_URMA_ERROR, "URMA returned a null completion queue");
+        uint32_t ack = 1;
+        ds_urma_ack_jfc(&eventJfc, &ack, 1);
+        CHECK_FAIL_RETURN_STATUS(eventJfc == jfc, K_URMA_ERROR, "Unexpected URMA completion queue");
+    }
+    if (serverStop_.load()) {
         return Status::OK();
     }
-    urma_jfc_t *eventJfc = eventJfcs[0];
-    Status pollStatus = Status::OK();
-    {
-        // A notification must be acknowledged even when shutdown or a poll error exits this scope.
-        Raii ackGuard([&eventJfc]() {
-            if (eventJfc != nullptr) {
-                uint32_t ackCount = 1;
-                ds_urma_ack_jfc(&eventJfc, &ackCount, 1);
-            }
-        });
-        CHECK_FAIL_RETURN_STATUS(eventJfc != nullptr && eventJfc == jfc, K_URMA_ERROR,
-                                 "URMA completion notification returned a null or unexpected JFC");
-        if (serverStop_.load()) {
-            return Status::OK();
-        }
-        pollStatus = DrainJfcCompletions(eventJfc, successCompletedReqs, failedCompletedReqs, pollTrace);
+    if (eventCount != 0 || jfcNeedsRearm_) {
+        jfcNeedsRearm_ = ds_urma_rearm_jfc(jfc, false) != URMA_SUCCESS;
     }
-
-    const auto rearmStatus = ds_urma_rearm_jfc(eventJfc, false);
-    if (rearmStatus != URMA_SUCCESS) {
-        LOG_EVERY_N(ERROR, K_URMA_ERROR_LOG_EVERY_N)
-            << "Failed to rearm URMA completion notifications, ret=" << rearmStatus;
-        if (pollStatus.IsOk()) {
-            pollStatus = Status(K_URMA_ERROR, "Failed to rearm URMA completion notifications");
-        }
-    }
-    return pollStatus;
+    // Arm before draining so a completion racing the last empty poll triggers the next wakeup.
+    auto rc = DrainJfcCompletions(jfc, successCompletedReqs, failedCompletedReqs, pollTrace);
+    CHECK_FAIL_RETURN_STATUS(!jfcNeedsRearm_, K_URMA_ERROR, "Failed to rearm URMA completion queue");
+    return rc;
 }
 
 Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,

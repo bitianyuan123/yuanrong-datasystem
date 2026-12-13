@@ -1011,6 +1011,7 @@ private:
     uint64_t pollLastEndUs_{ 0 };
 
     // Polling thread
+    bool jfcNeedsRearm_{ false };
     std::unique_ptr<Thread> serverEventThread_{ nullptr };
     std::unique_ptr<std::thread> perfThread_{ nullptr };
     std::unique_ptr<std::thread> orphanSweepThread_{ nullptr };
