@@ -18,6 +18,7 @@ from yr.datasystem.hisparse import (
     IncompleteRelease,
     ObjectRef,
     PrefixUnavailableError,
+    ReadWindowFull,
 )
 
 
@@ -141,6 +142,99 @@ class HiSparseTest(unittest.TestCase):
         self.assertTrue(self.kv.exist([ref.key])[0])
         self.assertEqual(second.window_used, 0)
         self.assertEqual(second.peak_window_bytes, 8)
+
+    def test_batch_reads_share_budget_and_keep_input_order(self):
+        store = HiSparseStore(self.kv, 8, profile=True)
+        a, b, c = [store.put(k, bytes(k, "ascii") * 3) for k in "abc"]
+        get = self.kv.get_read_only_buffers
+        with patch.object(self.kv, "get_read_only_buffers", wraps=get) as calls:
+            held = store.acquire_read(a)
+            with self.assertRaises(ReadWindowFull) as rejected:
+                store.acquire_reads([a, c, b])
+            self.assertTrue(rejected.exception.window_reservation_failed)
+            self.assertEqual(store.window_used, 3)
+            self.assertEqual(calls.call_count, 1)
+            self.assertEqual(store.acquire_reads([]), [])
+            leases = store.acquire_reads(iter([b, a, b]))
+            self.assertEqual([bytes(lease.view) for lease in leases], [b"bbb", b"aaa", b"bbb"])
+            self.assertEqual([call.args[0] for call in calls.call_args_list], [[a.key], [b.key]])
+            self.assertEqual(store.window_used, 6)
+            held.release()
+            leases[0].release()
+            self.assertEqual(store.window_used, 6)
+            for lease in leases:
+                lease.release()
+            self.assertEqual(store.window_used, 0)
+        self.assertEqual(store.profile_snapshot()["read_native_calls"], 2)
+        self.assertEqual(store.profile_snapshot()["read_batch_reads"], 1)
+
+    def test_batch_chunks_fit_native_get_limit(self):
+        store = HiSparseStore(self.kv, 8, profile=True)
+        shards = [store.put(str(n), bytes([n])) for n in range(5)]
+        with patch("yr.datasystem.hisparse._NATIVE_GET_LIMIT", 2):
+            leases = store.acquire_reads(shards)
+        self.assertEqual([bytes(lease.view) for lease in leases], [bytes([n]) for n in range(5)])
+        for lease in leases:
+            lease.release()
+        stats = store.profile_snapshot()
+        self.assertEqual((stats["read_batches"], stats["read_native_keys"], stats["read_native_calls"]), (3, 5, 3))
+
+    def test_private_failed_batch_preserves_concurrent_single_subscriber(self):
+        private = self.store.private_request()
+        valid = private.put("good", b"AB")
+        missing = private.put("bad", b"CD")
+        del self.kv.values[missing.key]
+        started, resume = threading.Event(), threading.Event()
+        self.kv.delay_reads = started, resume
+        with ThreadPoolExecutor(2) as executor:
+            failed = executor.submit(private.store.acquire_reads, [valid, missing, valid])
+            self.assertTrue(started.wait(2))
+            other = private.store.prefetch(valid, executor=executor)
+            try:
+                with self.assertRaises(BufferError):
+                    private.close()
+            finally:
+                resume.set()
+            with self.assertRaises(KeyError):
+                failed.result(timeout=2)
+            with other.result(timeout=2) as lease:
+                self.assertEqual(bytes(lease.view), b"AB")
+                self.assertEqual(self.store.window_used, valid.size)
+                with self.assertRaises(BufferError):
+                    private.discard(valid)
+        self.assertEqual(self.kv.reads, [valid.key, missing.key])
+        self.assertEqual(self.store.window_used, 0)
+        private.close()
+
+    def test_batch_integrity_and_incomplete_rpc_release_all_pins(self):
+        private = self.store.private_request()
+        a, b = private.put("a", b"one"), private.put("b", b"two")
+        for result, kind in (([Buffer(b"one"), Buffer(b"bad")], ValueError),
+                             ([Buffer(b"one")], RuntimeError), ([Buffer(b"one"), object()], AttributeError)):
+            with self.subTest(kind), patch.object(self.kv, "get_read_only_buffers", return_value=result):
+                with self.assertRaises(kind):
+                    private.store.acquire_reads([a, b])
+                self.assertEqual(private.store.window_used, 0)
+        with self.assertRaises(ValueError):
+            self.store.acquire_reads([a, b])
+        private.close()
+
+    def test_snapshot_batch_checks_all_shards_before_read(self):
+        source = self.store.private_request()
+        a, b = source.put("snapshot", b"one"), source.put("outside", b"two")
+        source.seal_handoff("room-batch", {"kv": a}, {})
+        claim = HiSparseStore(self.kv, 8).claim_handoff("room-batch", "consumer")
+        with self.assertRaises(ValueError):
+            claim.store.acquire_reads([a, b])
+        self.assertEqual(self.kv.reads, [])
+        leases = claim.store.acquire_reads([a, a])
+        leases[0].release()
+        with self.assertRaises(BufferError):
+            claim.ack()
+        self.assertEqual(bytes(leases[1].view), b"one")
+        leases[1].release()
+        claim.ack()
+        source.finish_handoff("room-batch")
 
     def test_commit_replay_lost_acks_and_immutability(self):
         self.kv.fail_write = ".data."
