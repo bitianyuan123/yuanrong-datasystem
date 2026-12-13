@@ -448,6 +448,30 @@ TEST_F(UrmaObjectClientTest, TestBatchRemoteGet1)
     }
 }
 
+#ifdef USE_URMA
+TEST_F(UrmaObjectClientTest, DISABLED_LostHostGatherResponseRetainsDestinations)
+{
+    std::shared_ptr<KVClient> reader, owner;
+    InitTestKVClient(0, reader);
+    InitTestKVClient(1, owner);
+    std::vector<std::string> keys{ NewObjectKey(), NewObjectKey() };
+    std::vector<std::string> expected{ std::string(4096, 'a'), std::string(4096, 'b') };
+    for (size_t i = 0; i < keys.size(); ++i) {
+        DS_ASSERT_OK(owner->Set(keys[i], expected[i]));
+    }
+    DS_ASSERT_OK(cluster_->SetInjectAction(WORKER, 0, "worker.batch_get_quarantined_destination", "sleep(0)"));
+    DS_ASSERT_OK(cluster_->SetInjectAction(WORKER, 0, "worker.batch_get_lose_response", "1*call()"));
+    std::vector<std::string> results;
+    DS_ASSERT_NOT_OK(reader->Get(keys, results));
+    uint64_t quarantined = 0;
+    DS_ASSERT_OK(cluster_->GetInjectActionExecuteCount(WORKER, 0, "worker.batch_get_quarantined_destination",
+                                                       quarantined));
+    ASSERT_EQ(quarantined, keys.size());
+    DS_ASSERT_OK(reader->Get(keys, results));
+    ASSERT_EQ(results, expected);
+}
+#endif
+
 TEST_F(UrmaObjectClientTest, TestBatchRemoteGet2)
 {
     // Test specifically batch get for 8KB * 1024, so it needs multiple batches when allocating in URMA case.

@@ -794,7 +794,7 @@ private:
                                 BatchGetObjectRemoteRspPb &rspPb, std::vector<RpcMessage> &payloads,
                                 std::vector<std::string> &successIds, std::vector<ReadKey> &needRetryIds,
                                 std::unordered_set<std::string> &failedIds, std::list<GetObjectInfo> &failedInfos,
-                                bool &dataSizeChange);
+                                bool &dataSizeChange, const BatchGetObjectRemoteReqPb *sentRequest);
 
     /**
      * @brief Try to get object from L2 cache when object not found in other worker.

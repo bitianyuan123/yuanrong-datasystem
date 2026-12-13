@@ -86,6 +86,29 @@ size_t RemoteH2DBatchGetChunkSize()
 
 namespace {
 
+bool IsHostGatherTarget(const GetObjectRemoteReqPb &request)
+{
+    return request.has_urma_info() && !request.urma_info().has_pipeline_rh2d_req_id();
+}
+
+bool RetainExposedHostDestination(const BatchGetObjectRemoteReqPb *sentRequest, int index, ReadObjectKV &object)
+{
+#ifdef USE_URMA
+    if (sentRequest != nullptr && IsHostGatherTarget(sentRequest->requests(index))) {
+        auto &target = object.GetObjEntry();
+        UrmaManager::Instance().RetainGatherDestination(target->GetShmUnit());
+        target->SetShmUnit(nullptr);
+        INJECT_POINT_NO_RETURN("worker.batch_get_quarantined_destination");
+        return true;
+    }
+#else
+    (void)sentRequest;
+    (void)index;
+    (void)object;
+#endif
+    return false;
+}
+
 bool NeedCleanupWorkerWorkerOcRpcChannel(const Status &rc)
 {
     if (rc.IsOk()) {
@@ -579,7 +602,8 @@ Status WorkerOcServiceGetImpl::ProcessBatchResponse(
     const std::string &address, Status &checkConnectStatus, std::list<GetObjectInfo> &infos,
     const std::shared_ptr<GetRequest> &request, const Status &status, BatchGetObjectRemoteRspPb &rspPb,
     std::vector<RpcMessage> &payloads, std::vector<std::string> &successIds, std::vector<ReadKey> &needRetryIds,
-    std::unordered_set<std::string> &failedIds, std::list<GetObjectInfo> &failedInfos, bool &dataSizeChange)
+    std::unordered_set<std::string> &failedIds, std::list<GetObjectInfo> &failedInfos, bool &dataSizeChange,
+    const BatchGetObjectRemoteReqPb *sentRequest)
 {
     PerfPoint all(PerfKey::WORKER_HANDLE_BATCH_GET_RESPONSE);
     Status lastRc = status;
@@ -617,11 +641,16 @@ Status WorkerOcServiceGetImpl::ProcessBatchResponse(
                 OsXprtPipln::MarkPipelineStep1Ok(request->GetH2DChunkManager(), objectKV.GetObjKey());
             }
         }
-        if (tryGetFromElsewhere) {
-            point.RecordAndReset(PerfKey::WORKER_HANDLE_BATCH_SUB_RESP_PT_2);
+        if ((status.IsError() || subRc.GetCode() == K_URMA_WAIT_TIMEOUT)
+            && RetainExposedHostDestination(sentRequest, i, objectKV)) {
+            tryGetFromElsewhere = false;
+        } else {
+            if (tryGetFromElsewhere) {
+                point.RecordAndReset(PerfKey::WORKER_HANDLE_BATCH_SUB_RESP_PT_2);
+            }
+            HandleBatchSubResponsePart2(subRc, address, metaIter, objectKV, checkConnectStatus, tryGetFromElsewhere,
+                                        needEvictObjs);
         }
-        HandleBatchSubResponsePart2(subRc, address, metaIter, objectKV, checkConnectStatus, tryGetFromElsewhere,
-                                    needEvictObjs);
         if (subRc.IsError() && tryGetFromElsewhere) {
             point.RecordAndReset(PerfKey::WORKER_HANDLE_BATCH_SUB_FOR_L2);
             Timer timer;
@@ -676,6 +705,10 @@ Status WorkerOcServiceGetImpl::ProcessBatchResponse(
                 && NeedCleanupWorkerWorkerOcRpcChannel(ret)) {                                        \
                 CleanupWorkerWorkerOcRpcChannel(hostAddr, address, clientApi, workerStub, ret, hint); \
             }                                                                                         \
+            if (writeAttempted && std::any_of(reqPb.requests().begin(), reqPb.requests().end(),       \
+                                               IsHostGatherTarget)) {                                 \
+                return Status(K_URMA_ERROR, "Unconfirmed host gather after " hint ": " + ret.ToString()); \
+            }                                                                                         \
             return ret;                                                                               \
         }                                                                                             \
     } while (0)
@@ -699,6 +732,7 @@ Status WorkerOcServiceGetImpl::BatchGetObjectFromRemoteWorker(
         dataSizeChange = false;
         BatchGetObjectRemoteReqPb reqPb;
         BatchGetObjectRemoteRspPb rspPb;
+        bool writeAttempted = false;
         std::vector<RpcMessage> payloads;
         if (!infos.empty()) {
             reqPb.mutable_requests()->Reserve(static_cast<int>(infos.size()));
@@ -742,7 +776,8 @@ Status WorkerOcServiceGetImpl::BatchGetObjectFromRemoteWorker(
             Timer timer;
             auto rc = RetryOnErrorRepent(
                 timeoutMs,
-                [this, &workerStub, &reqPb, &rspPb, &clientApi, &address, &payloads, &hostAddr, &request](int32_t) {
+                [this, &workerStub, &reqPb, &rspPb, &clientApi, &address, &payloads, &hostAddr, &request,
+                 &writeAttempted](int32_t) {
                     PerfPoint point(PerfKey::WORKER_BATCH_REMOTE_GET_RPC);
                     if (workerStub == nullptr) {
                         RETURN_IF_NOT_OK_PRINT_ERROR_MSG(
@@ -751,9 +786,18 @@ Status WorkerOcServiceGetImpl::BatchGetObjectFromRemoteWorker(
                     }
 
                     CLEAN_RPC_AND_RETURN_WHEN_ERROR(workerStub->BatchGetObjectRemote(&clientApi), "open stream");
-                    CLEAN_RPC_AND_RETURN_WHEN_ERROR(workerStub->BatchGetObjectRemoteWrite(clientApi, reqPb),
-                                                    "write request");
+                    CLEAN_RPC_AND_RETURN_WHEN_ERROR(
+                        workerStub->BatchGetObjectRemoteWrite(clientApi, reqPb, writeAttempted), "write request");
                     auto rc = clientApi->Read(rspPb);
+                    INJECT_POINT_NO_RETURN("worker.batch_get_lose_response", [&rc] {
+                        if (rc.IsOk()) {
+                            rc = Status(K_RPC_DEADLINE_EXCEEDED, "Injected lost batch response");
+                        }
+                    });
+                    if (rc.GetCode() == K_URMA_NEED_CONNECT) {
+                        // The remote batch preflight rejected the connection before dispatching any writes.
+                        writeAttempted = false;
+                    }
                     CLEAN_RPC_AND_RETURN_WHEN_ERROR(TryReconnectRemoteWorker(address, rc), "read response/reconnect");
                     // Fallback to downlevel client as multiple objects can be contained in the payload.
                     // Only spill case would actually send payload via RPC, so performance-wise it would be acceptable.
@@ -776,10 +820,14 @@ Status WorkerOcServiceGetImpl::BatchGetObjectFromRemoteWorker(
         };
         PerfPoint point(PerfKey::WORKER_BATCH_GET_CONSTRUCT_AND_SEND);
         Status rc = constructAndSend();
+        if (rc.IsOk() && rspPb.responses_size() != reqPb.requests_size()) {
+            rc = Status(K_RUNTIME_ERROR, "Incomplete worker batch get response");
+        }
         point.Record();
         point.RecordAndReset(PerfKey::WORKER_BATCH_GET_HANDLE_RESPONSE);
         lastRc = ProcessBatchResponse(address, checkConnectStatus, infos, request, rc, rspPb, payloads, successIds,
-                                      needRetryIds, failedIds, failedMetas, dataSizeChange);
+                                      needRetryIds, failedIds, failedMetas, dataSizeChange,
+                                      writeAttempted ? &reqPb : nullptr);
     } while (dataSizeChange);
     return lastRc;
 }

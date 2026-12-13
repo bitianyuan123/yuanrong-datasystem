@@ -179,7 +179,7 @@ public:
 
     Status BatchGetObjectRemoteWrite(
         std::unique_ptr<ClientUnaryWriterReader<BatchGetObjectRemoteReqPb, BatchGetObjectRemoteRspPb>> &clientApi,
-        BatchGetObjectRemoteReqPb &req);
+        BatchGetObjectRemoteReqPb &req, bool &writeAttempted);
 
     Status CheckCoordinatorStateAsyncWrite(CheckCoordinatorStateReqPb &req, int64_t &tag);
 

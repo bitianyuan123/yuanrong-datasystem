@@ -169,9 +169,11 @@ Status WorkerRemoteWorkerOCApi::BatchGetObjectRemote(
 
 Status WorkerRemoteWorkerOCApi::BatchGetObjectRemoteWrite(
     std::unique_ptr<ClientUnaryWriterReader<BatchGetObjectRemoteReqPb, BatchGetObjectRemoteRspPb>> &clientApi,
-    BatchGetObjectRemoteReqPb &req)
+    BatchGetObjectRemoteReqPb &req, bool &writeAttempted)
 {
+    writeAttempted = false;
     RETURN_IF_NOT_OK(akSkManager_->GenerateSignature(req));
+    writeAttempted = true;
     auto rc = clientApi->Write(req);
     return WithRpcDiag(rc, "BatchGetObjectRemote", localHostPort_, hostPort_);
 }
