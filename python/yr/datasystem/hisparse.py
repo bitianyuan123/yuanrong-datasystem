@@ -132,6 +132,23 @@ class _Fetch:
     view: memoryview = None
 
 
+def _collect_leases(tickets):
+    """Wait for every ticket; on failure release all leases obtained so far."""
+    leases = []
+    failure = None
+    for ticket in tickets:
+        try:
+            leases.append(ticket.result())
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+    if failure is not None:
+        for lease in leases:
+            lease.release()
+        raise failure
+    return leases
+
+
 class _ReadPool:
     def __init__(self, window):
         self._window = window
@@ -199,6 +216,117 @@ class _ReadPool:
                             group.ready.set_exception(CancelledError())
                     job.add_done_callback(cancelled)
         return ticket
+
+    def subscribe_batch(self, refs, load_batch, executor=None, on_release=None):
+        """Subscribe several references that share one batched load call.
+
+        Returns one ticket per input ref, in input order. Duplicate refs share a
+        single fetch group. A per-ref failure only fails that ref's ticket.
+        on_release(ref) runs once per released ticket, matching subscribe().
+        """
+        entries = []
+        with self._lock:
+            # Validate and reserve the whole batch atomically so a mid-loop
+            # failure can never leave reserved-but-unfetched groups behind.
+            total = 0
+            fresh = []
+            for ref in refs:
+                if ref in self._pending or ref in fresh:
+                    continue
+                size = ref.size
+                if type(size) is not int or size <= 0:
+                    raise ValueError("empty or invalid KV object")
+                fresh.append(ref)
+                total += size
+            if total:
+                self._window.reserve(total)
+            try:
+                for ref in refs:
+                    group = self._pending.get(ref)
+                    first = group is None
+                    if first:
+                        group = self._pending[ref] = _Fetch()
+                    group.users += 1
+                    entries.append((ref, group, first))
+            except BaseException:
+                for ref, group, _ in entries:
+                    group.users -= 1
+                    if not group.users:
+                        del self._pending[ref]
+                        group.ready = None
+                if total:
+                    self._window.release(total)
+                raise
+
+        tickets = []
+        for ref, group, first in entries:
+            def drop(ref=ref, group=group):
+                with self._lock:
+                    group.users -= 1
+                    if not group.users:
+                        del self._pending[ref]
+                        group.ready = None
+                        if group.view is not None:
+                            group.view.release()
+                            group.view = None
+                            group.buffer = None
+                        self._window.release(ref.size)
+                if on_release is not None:
+                    on_release(ref)
+
+            ticket = Future()
+
+            def deliver(ready, ticket=ticket, group=group, drop=drop):
+                if not ticket.set_running_or_notify_cancel():
+                    drop()
+                    return
+                try:
+                    ready.result()
+                    lease = ReadLease(group.view[:], drop)
+                except BaseException as exc:
+                    drop()
+                    ticket.set_exception(exc)
+                else:
+                    ticket.set_result(lease)
+
+            group.ready.add_done_callback(deliver)
+            tickets.append(ticket)
+
+        todo = [(ref, group) for ref, group, first in entries if first]
+        if todo:
+
+            def fetch():
+                try:
+                    loaded, failures = load_batch([ref for ref, _ in todo])
+                except BaseException as exc:
+                    for _, group in todo:
+                        group.ready.set_exception(exc)
+                    return
+                for ref, group in todo:
+                    failure = failures.get(ref)
+                    if failure is not None:
+                        group.ready.set_exception(failure)
+                        continue
+                    buffer, view = loaded[ref]
+                    group.buffer = buffer
+                    group.view = view
+                    group.ready.set_result(None)
+
+            if executor is None:
+                fetch()
+            else:
+                try:
+                    job = executor.submit(fetch)
+                except BaseException as exc:
+                    for _, group in todo:
+                        group.ready.set_exception(exc)
+                else:
+                    def cancelled(future):
+                        if future.cancelled():
+                            for _, group in todo:
+                                group.ready.set_exception(CancelledError())
+                    job.add_done_callback(cancelled)
+        return tickets
 
 
 class WriteLease:
@@ -794,6 +922,61 @@ class HiSparseStore:
             view.release()
             raise
 
+    def _load_read_batch(self, refs):
+        """One native read for all refs; per-ref failures are reported, not raised."""
+        profile = self._profile
+        start = perf_counter_ns() if profile else 0
+        buffers = self._reader.get_read_only_buffers([ref.key for ref in refs])
+        if len(buffers) != len(refs):
+            raise RuntimeError("incomplete batch read response")
+        fetched = perf_counter_ns() if profile else 0
+        loaded = {}
+        failures = {}
+        checksum_ns = 0
+        for ref, buffer in zip(refs, buffers):
+            if buffer is None:
+                failures[ref] = KeyError(ref.key)
+                continue
+            view = buffer.immutable_data().cast("B").toreadonly()
+            if profile:
+                checksum_started = perf_counter_ns()
+            try:
+                if view.nbytes != ref.size or _digest(view) != ref.digest:
+                    raise ValueError("KV content length or checksum mismatch")
+            except BaseException as exc:
+                view.release()
+                failures[ref] = exc
+                continue
+            finally:
+                if profile:
+                    checksum_ns += perf_counter_ns() - checksum_started
+            loaded[ref] = (buffer, view)
+        if profile:
+            profile.add(materializations=len(loaded),
+                        materialized_bytes=sum(ref.size for ref in loaded),
+                        read_native_ns=fetched - start, read_checksum_ns=checksum_ns,
+                        read_batches=1, read_batch_reads=len(refs))
+        return loaded, failures
+
+    def acquire_reads(self, refs):
+        """Acquire several references with one shared native read call.
+
+        Returns one ReadLease per input ref, in input order. A missing or
+        corrupt object fails only its own lease, matching acquire_read.
+        """
+        refs = list(refs)
+        for ref in refs:
+            self._check_ref(ref)
+        return self._subscribe_batch(refs)
+
+    def _subscribe_batch(self, refs):
+        tickets = self._reads.subscribe_batch(refs, self._load_read_batch)
+        return _collect_leases(tickets)
+
+    def _subscribe(self, ref, executor, on_release=None):
+        self._check_ref(ref)
+        return self._reads.subscribe(ref, self._load_read, executor, on_release)
+
     def _subscribe(self, ref, executor, on_release=None):
         self._check_ref(ref)
         return self._reads.subscribe(ref, self._load_read, executor, on_release)
@@ -963,6 +1146,19 @@ class _PrivateStore(HiSparseStore):
         except BaseException:
             self._leave_op(ref.op_id)
             raise
+
+    def _subscribe_batch(self, refs):
+        for ref in refs:
+            self._enter_op(ref.op_id, writing=False)
+        try:
+            tickets = self._reads.subscribe_batch(
+                refs, self._load_read_batch, on_release=lambda ref: self._leave_op(ref.op_id)
+            )
+        except BaseException:
+            for ref in refs:
+                self._leave_op(ref.op_id)
+            raise
+        return _collect_leases(tickets)
 
     def publish_manifest(self, page_key, shards, *, op_id, required_roles=None):
         raise ValueError("request-private shards cannot be published")
