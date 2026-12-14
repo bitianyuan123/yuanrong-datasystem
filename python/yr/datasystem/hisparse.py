@@ -12,6 +12,7 @@ import stat
 import tempfile
 import threading
 import uuid
+import weakref
 from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import CancelledError, Future
@@ -130,6 +131,32 @@ class ReadLease:
 
     def __exit__(self, *exc):
         self.release()
+
+
+class _CachedReadVersion:
+    __slots__ = ("__weakref__",)
+
+
+class _CachedReadGuard:
+    def __init__(self, on_release=None):
+        self._release = on_release
+        self._lock = threading.Lock() if on_release is not None else None
+
+    def release(self):
+        if self._lock is not None:
+            with self._lock:
+                if self._release is not None:
+                    self._release()
+                    self._release = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+_PUBLIC_READ_GUARD = _CachedReadGuard()
 
 
 class _PrivateDeviceReadLease:
@@ -564,6 +591,7 @@ class HiSparseStore:
         self._window = _Window(window_bytes)
         self._profile = _Profile() if profile else None
         self._reads = _ReadPool(self._window)
+        self._cached_read_epoch = 0
         if type(durable) is not bool:
             raise TypeError("durable must be bool")
         self.durable = durable
@@ -588,6 +616,14 @@ class HiSparseStore:
 
     def profile_snapshot(self):
         return self._profile.snapshot() if self._profile is not None else {}
+
+    def cached_read_version(self, ref):
+        return self._cached_read_epoch
+
+    def acquire_cached_read_guard(self, ref):
+        """Validate the scope before reusing previously verified immutable bytes."""
+        self._check_ref(ref)
+        return _PUBLIC_READ_GUARD
 
     def _key(self, kind, identifier):
         return self._scope + "." + kind + "." + _identifier(identifier)
@@ -652,6 +688,7 @@ class HiSparseStore:
         if isinstance(op_ids, (str, bytes)):
             raise TypeError("supply a collection of operation IDs")
         ops = list(dict.fromkeys(op_ids))
+        self._cached_read_epoch += 1
         for kind in ("manifest", "object"):
             for start in range(0, len(ops), 1000):
                 batch = ops[start:start + 1000]
@@ -1072,6 +1109,7 @@ class _PrivateStore(HiSparseStore):
         self._parent = parent
         self._source_scope = scope
         self._sealed_ticket = None
+        self._cached_versions = None
         self._retired = False
         self._ops = set()
         self._active = {}
@@ -1153,6 +1191,21 @@ class _PrivateStore(HiSparseStore):
             self._leave_op(ref.op_id)
             raise
 
+    def cached_read_version(self, ref):
+        with self._lock:
+            if self._cached_versions is None:
+                self._cached_versions = weakref.WeakValueDictionary()
+            token = self._cached_versions.get(ref.op_id)
+            if token is None:
+                token = self._cached_versions[ref.op_id] = _CachedReadVersion()
+            return self._cached_read_epoch, token
+
+    def acquire_cached_read_guard(self, ref):
+        self._check_ref(ref)
+        guard = _CachedReadGuard(lambda: self._leave_op(ref.op_id))
+        self._enter_op(ref.op_id, writing=False)
+        return guard
+
     def _open_device_read(self, ref):
         self._enter_op(ref.op_id, writing=False)
         try:
@@ -1171,6 +1224,8 @@ class _PrivateStore(HiSparseStore):
     def _discard(self, op_id, expected=None):
         if op_id in self._active:
             raise BufferError("private object still has active accesses")
+        if self._cached_versions is not None:
+            self._cached_versions.pop(op_id, None)
         intent = self._key("intent", op_id)
         record, = self._read_records([intent])
         if record is not None:
@@ -1327,6 +1382,16 @@ class _SnapshotReader:
     def __init__(self, store, refs):
         self._store = store
         self._allowed = frozenset(refs)
+
+    def cached_read_version(self, ref):
+        if ref not in self._allowed:
+            raise ValueError("shard outside claimed snapshot")
+        return self._store.cached_read_version(ref)
+
+    def acquire_cached_read_guard(self, ref):
+        if ref not in self._allowed:
+            raise ValueError("shard outside claimed snapshot")
+        return self._store.acquire_cached_read_guard(ref)
 
     def acquire_reads(self, refs):
         refs = list(refs)
