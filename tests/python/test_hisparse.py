@@ -143,6 +143,42 @@ class HiSparseTest(unittest.TestCase):
         self.assertEqual(second.window_used, 0)
         self.assertEqual(second.peak_window_bytes, 8)
 
+    def test_cached_read_scope_and_lifetime_without_payload_reads(self):
+        parent = self.store
+        public = parent.put("prefix", b"logical")
+        with parent.acquire_cached_read_guard(public):
+            self.assertEqual(parent.window_used, 0)
+        source = parent.private_request()
+        ref = source.put("kv", b"KV")
+        other = source.put("other", b"V")
+        with self.assertRaises(ValueError):
+            parent.acquire_cached_read_guard(ref)
+        guard = source.store.acquire_cached_read_guard(ref)
+        with self.assertRaises(BufferError):
+            source.close()
+        with self.assertRaises(BufferError):
+            source.discard(ref)
+        guard.release()
+        guard.release()
+        history_version = source.store.cached_read_version(ref)
+        tail_version = source.store.cached_read_version(other)
+        source.discard(other)
+        self.assertNotEqual(source.store.cached_read_version(other), tail_version)
+        self.assertEqual(source.store.cached_read_version(ref), history_version)
+        source.seal_handoff("transfer", {"kv": ref}, {})
+        with self.assertRaises(RuntimeError):
+            source.store.acquire_cached_read_guard(ref)
+        claim = parent.claim_handoff("transfer", "decode")
+        with self.assertRaises(ValueError):
+            claim.store.acquire_cached_read_guard(other)
+        with claim.store.acquire_cached_read_guard(ref):
+            with self.assertRaises(BufferError):
+                claim.ack()
+        claim.ack()
+        with self.assertRaises(ValueError):
+            claim.store.acquire_cached_read_guard(ref)
+        self.assertEqual(self.kv.reads, [])
+
     def test_batch_reads_share_budget_and_keep_input_order(self):
         store = HiSparseStore(self.kv, 8, profile=True)
         a, b, c = [store.put(k, bytes(k, "ascii") * 3) for k in "abc"]
