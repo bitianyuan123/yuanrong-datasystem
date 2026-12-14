@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 from yr.datasystem.hisparse import (
     CommitConflict,
     HiSparseStore,
+    HostCacheDrainError,
     IncompletePublication,
     IncompleteRelease,
     ObjectRef,
@@ -103,10 +104,157 @@ class MemoryKV:
             return []
 
 
+class HostCacheProvider:
+    def __init__(self, kv):
+        self.kv = kv
+
+    def register_host_cache(self, slab):
+        self.slab = slab
+        self.handle = Mock(fill=self.fill, close=Mock(return_value=None))
+        return self.handle
+
+    def fill(self, key, size, digest, offset):
+        memoryview(self.slab)[offset:offset + size] = self.kv.values[key]
+        return size
+
+
 class HiSparseTest(unittest.TestCase):
     def setUp(self):
         self.kv = MemoryKV()
         self.store = HiSparseStore(self.kv, 8)
+
+    def test_registered_host_fill_uses_existing_slab_and_scoped_ref(self):
+        provider = HostCacheProvider(self.kv)
+        store = HiSparseStore(self.kv, 8, host_cache_provider=provider, profile=True)
+        slab = bytearray(b"........")
+        registration = store.register_host_cache(slab)
+        self.assertIs(provider.slab, slab)
+        self.assertEqual(registration.capacity_bytes, len(slab))
+        req = store.private_request()
+        ref = req.put("tail", b"KV")
+        with self.assertRaises(ValueError):
+            store.read_into_host_cache(ref, registration, 2)
+        other_store = HiSparseStore(self.kv, 8, host_cache_provider=provider)
+        with self.assertRaisesRegex(ValueError, "another session"):
+            other_store.read_into_host_cache(ref, registration, 2)
+        self.assertEqual(req.store.read_into_host_cache(ref, registration, 2), 2)
+        self.assertEqual(slab, b"..KV....")
+        self.assertEqual(store.profile_snapshot()["host_cache_registered_bytes"], 2)
+        self.assertNotIn("materializations", store.profile_snapshot())
+        self.assertEqual(self.kv.reads, [])
+        self.assertEqual(store.window_used, 0)
+        registration.close()
+        registration.close()
+        provider.handle.close.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            req.store.read_into_host_cache(ref, registration, 2)
+        req.close()
+
+    def test_registered_host_stats_are_sanitized_and_closed_registration_is_acknowledged(self):
+        provider = HostCacheProvider(self.kv)
+        store = HiSparseStore(self.kv, 8, host_cache_provider=provider)
+        reg = store.register_host_cache(bytearray(8))
+        raw = dict(registered_rails=2, registered_segments=1, unexpected_descriptor=b"x", registrations=1, unregisters=1,
+                   quarantined=False, rail_profile={"rail_0": {"posted_wrs": 2, "cookie": 123}, "eth0": {}})
+        provider.handle.stats = Mock(return_value=raw)
+        reg.close()
+        observed = reg.stats()
+        self.assertEqual(observed, dict(registered_rails=2, registered_segments=1, registrations=1, unregisters=1, quarantined=False,
+                                        rail_profile={"rail_0": {"posted_wrs": 2}}))
+        observed["rail_profile"]["rail_0"].clear()
+        self.assertEqual(reg.stats()["rail_profile"]["rail_0"]["posted_wrs"], 2)
+        reg = store.register_host_cache(bytearray(8))
+        provider.handle.close.return_value = False
+        with self.assertRaises(HostCacheDrainError):
+            reg.close()
+        with self.assertRaises(HostCacheDrainError):
+            reg.close()
+        provider.handle.close.assert_called_once()
+
+    def test_registered_host_slot_rejects_unverified_results_and_releases_budget(self):
+        provider = HostCacheProvider(self.kv)
+        store = HiSparseStore(self.kv, 4, host_cache_provider=provider, profile=True)
+        with self.assertRaises(NotImplementedError):
+            self.store.register_host_cache(bytearray(4))
+        for bad_slab in (b"1234", bytearray()):
+            with self.assertRaises(ValueError):
+                store.register_host_cache(bad_slab)
+        ref = store.put("a", b"abc")
+        reg = store.register_host_cache(bytearray(9))
+        with self.assertRaises(ValueError):
+            store.read_into_host_cache(ref, reg, -1)
+        with self.assertRaises(ValueError):
+            store.read_into_host_cache(ref, reg, 7)
+        for visible in (1, 3):
+            with self.subTest(visible=visible), patch.object(provider.handle, "fill", return_value=visible):
+                with self.assertRaisesRegex(ValueError, "length or checksum"):
+                    store.read_into_host_cache(ref, reg, 3)
+            self.assertEqual(store.window_used, 0)
+        with patch.object(provider.handle, "fill", side_effect=KeyError("verified source unavailable")):
+            with self.assertRaises(KeyError):
+                store.read_into_host_cache(ref, reg, 3)
+        self.assertEqual(store.read_into_host_cache(ref, reg, 6), 3)
+        self.assertEqual(store.profile_snapshot()["host_cache_registered_failures"], 3)
+        reg.close()
+
+    def test_registered_host_fill_holds_slot_window_and_snapshot(self):
+        provider = HostCacheProvider(self.kv)
+        store = HiSparseStore(self.kv, 4, host_cache_provider=provider)
+        req = store.private_request()
+        allowed, other = req.put("keep", b"KV"), req.put("outside", b"no")
+        req.seal_handoff("testreg", {"kv": allowed}, {})
+        claim = store.claim_handoff("testreg", "local")
+        registration = store.register_host_cache(bytearray(8))
+        with self.assertRaisesRegex(ValueError, "outside claimed"):
+            claim.store.read_into_host_cache(other, registration, 0)
+        started, resume = threading.Event(), threading.Event()
+        def delayed(*args):
+            started.set()
+            if not resume.wait(5):
+                raise TimeoutError("registered mock did not resume")
+            return provider.fill(*args)
+        with patch.object(provider.handle, "fill", side_effect=delayed), ThreadPoolExecutor(1) as pool:
+            result = pool.submit(claim.store.read_into_host_cache, allowed, registration, 1)
+            try:
+                self.assertTrue(started.wait(2))
+                with self.assertRaisesRegex(BufferError, "overlapping"):
+                    claim.store.read_into_host_cache(allowed, registration, 2)
+                with self.assertRaises(BufferError):
+                    registration.close()
+                with self.assertRaises(BufferError):
+                    claim.ack()
+                with claim.store.acquire_read(allowed):
+                    self.assertEqual(store.window_used, 4)
+                    with self.assertRaises(ReadWindowFull):
+                        claim.store.read_into_host_cache(allowed, registration, 5)
+            finally:
+                resume.set()
+            self.assertEqual(result.result(2), 2)
+        self.assertEqual(store.window_used, 0)
+        claim.ack()
+        with self.assertRaises(ValueError):
+            claim.store.read_into_host_cache(allowed, registration, 0)
+        registration.close()
+        req.finish_handoff("testreg")
+
+    def test_uncertain_registered_write_retains_guard_slot_and_registration(self):
+        provider = HostCacheProvider(self.kv)
+        store = HiSparseStore(self.kv, 8, host_cache_provider=provider, profile=True)
+        req = store.private_request()
+        ref = req.put("a", b"abcd")
+        reg = store.register_host_cache(bytearray(8))
+        with patch.object(provider.handle, "fill", side_effect=HostCacheDrainError("missing terminal CQE")):
+            with self.assertRaises(HostCacheDrainError):
+                req.store.read_into_host_cache(ref, reg, 0)
+        self.assertEqual(store.window_used, ref.size)
+        self.assertEqual(store.profile_snapshot()["host_cache_registered_uncertain"], 1)
+        with self.assertRaises(BufferError):
+            req.close()
+        with self.assertRaises(HostCacheDrainError):
+            reg.close()
+        with self.assertRaisesRegex(RuntimeError, "quarantined"):
+            req.store.read_into_host_cache(ref, reg, 4)
+        provider.handle.close.assert_not_called()
 
     def test_prefill_prefix_and_private_decode(self):
         first = self.store

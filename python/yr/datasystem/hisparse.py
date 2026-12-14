@@ -133,6 +133,165 @@ class ReadLease:
         self.release()
 
 
+class HostCacheDrainError(RuntimeError):
+    """The registered target or its access permissions must remain live until process recovery."""
+
+    host_cache_drain_unknown = True
+
+
+_host_cache_quarantine = []
+_live_host_registrations = set()
+_host_registration_lock = threading.Lock()
+
+
+class _RegisteredHostCache:
+    _counters = ("registered_rails", "registered_segments", "capacity_bytes", "registrations", "unregisters", "confirmed_fills",
+                 "confirmed_bytes", "slot_exports")
+    _rail_counters = ("posted_wrs", "posted_sges", "posted_bytes", "completed_wrs", "completed_bytes", "cq_errors",
+                      "cq_batches", "finish_cq_calls", "source_acquire_ns", "export_and_bind_ns", "release_ns",
+                      "post_ack_ns", "cq_wait_ns", "visibility_ns")
+
+    def __init__(self, provider, slab, window):
+        try:
+            view = memoryview(slab)
+        except TypeError:
+            array = slab.numpy()
+            if array.__array_interface__["data"][0] != slab.data_ptr():
+                raise ValueError("host cache registration requires a zero-copy CPU view")
+            view = memoryview(array)
+        self._view = view.cast("B")
+        if self._view.readonly or not self._view.nbytes:
+            raise ValueError("host cache requires a nonempty writable contiguous allocation")
+        self._window = window
+        self._slab = slab
+        self._lock = threading.Lock()
+        self._active = {}
+        self._poisoned = False
+        self._capacity_bytes = self._view.nbytes
+        self._closed_stats = {}
+        try:
+            self._handle = provider.register_host_cache(slab)
+        except BaseException as exc:
+            if getattr(exc, "host_cache_drain_unknown", False) is True or not isinstance(exc, Exception):
+                _host_cache_quarantine.append((self, provider))
+                raise HostCacheDrainError("host cache registration did not confirm rollback") from exc
+            raise
+        if not all(callable(getattr(self._handle, name, None)) for name in ("fill", "close")):
+            _host_cache_quarantine.append((self, provider))
+            raise HostCacheDrainError("provider returned a registration without a valid fill and close contract")
+        with _host_registration_lock:
+            _live_host_registrations.add(self)
+
+    @property
+    def capacity_bytes(self):
+        return self._capacity_bytes
+
+    @staticmethod
+    def _counters_from(raw, fields):
+        return {k: raw[k] for k in fields if type(raw.get(k)) is int and raw[k] >= 0}
+
+    def _stats(self):
+        if self._handle is None:
+            raw = self._closed_stats
+        else:
+            get_stats = getattr(self._handle, "stats", None)
+            raw = get_stats() if callable(get_stats) else {}
+        if not isinstance(raw, Mapping):
+            return {}
+        result = self._counters_from(raw, self._counters)
+        if type(raw.get("quarantined")) is bool:
+            result["quarantined"] = raw["quarantined"]
+        if isinstance(raw.get("rail_profile"), Mapping):
+            result["rail_profile"] = {
+                k: self._counters_from(v, self._rail_counters) for k, v in raw["rail_profile"].items()
+                if isinstance(k, str) and re.fullmatch(r"rail_[0-9]+", k) and isinstance(v, Mapping)
+            }
+        return result
+
+    def stats(self):
+        with self._lock:
+            return self._stats()
+
+    def _begin(self, offset, size):
+        if type(offset) is not int or not 0 <= offset <= self.capacity_bytes - size:
+            raise ValueError("host cache fill outside registered allocation")
+        end = offset + size
+        with self._lock:
+            if self._handle is None or self._poisoned:
+                raise RuntimeError("host cache registration closed or quarantined")
+            if any(offset < hi and lo < end for lo, hi in self._active.items()):
+                raise BufferError("overlapping in-flight host cache fills")
+            self._window.reserve(size)
+            self._active[offset] = end
+
+    def _fill(self, store, ref, offset):
+        guard = store.acquire_cached_read_guard(ref)
+        try:
+            self._begin(offset, ref.size)
+        except BaseException:
+            guard.release()
+            raise
+        profile = store._profile
+        started = perf_counter_ns() if profile else 0
+        uncertain = False
+        try:
+            try:
+                visible = self._handle.fill(ref.key, ref.size, ref.digest, offset)
+                if type(visible) is not int or not 0 <= visible <= ref.size:
+                    raise HostCacheDrainError("invalid provider completion for registered host fill")
+            except BaseException as exc:
+                if getattr(exc, "host_cache_drain_unknown", False) is True or not isinstance(exc, Exception):
+                    uncertain = True
+                    with self._lock:
+                        self._poisoned = True
+                        _host_cache_quarantine.append((self, guard))
+                    if profile:
+                        profile.add(host_cache_registered_uncertain=1)
+                    raise HostCacheDrainError("registered host fill has unknown completion") from exc
+                raise
+            filled = perf_counter_ns() if profile else 0
+            if visible != ref.size or _digest(self._view[offset:offset + ref.size]) != ref.digest:
+                raise ValueError("registered host cache fill length or checksum mismatch")
+            if profile:
+                profile.add(host_cache_registered_fills=1, host_cache_registered_bytes=visible,
+                            host_cache_registered_fill_ns=filled - started,
+                            host_cache_registered_checksum_ns=perf_counter_ns() - filled)
+            return visible
+        except BaseException:
+            if profile:
+                profile.add(host_cache_registered_failures=1)
+            raise
+        finally:
+            if not uncertain:
+                with self._lock:
+                    del self._active[offset]
+                    self._window.release(ref.size)
+                guard.release()
+
+    def close(self):
+        with self._lock:
+            if self._handle is None:
+                return
+            if self._poisoned:
+                raise HostCacheDrainError("registered host cache requires process recovery")
+            if self._active:
+                raise BufferError("registered host cache has in-flight fills")
+            try:
+                if self._handle.close() is not None:
+                    raise HostCacheDrainError("provider did not confirm deregistration")
+            except BaseException as exc:
+                self._poisoned = True
+                _host_cache_quarantine.append(self)
+                raise HostCacheDrainError("host cache deregistration did not complete") from exc
+            try:
+                self._closed_stats = self._stats()
+            finally:
+                self._handle = self._slab = None
+                self._view.release()
+                with _host_registration_lock:
+                    _live_host_registrations.discard(self)
+
+
 class _CachedReadVersion:
     __slots__ = ("__weakref__",)
 
@@ -578,7 +737,7 @@ class HiSparseStore:
     """One fixed write owner and one local reader, using the same authenticated tenant."""
 
     def __init__(self, client, window_bytes, *, owner_client=None, namespace="hisparse", durable=False, profile=False,
-                 candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None):
+                 candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None, host_cache_provider=None):
         self._reader = client
         self._writer = client if owner_client is None else owner_client
         if rh2d_mode not in ("staged", "auto", "required"):
@@ -586,6 +745,9 @@ class HiSparseStore:
         if device_read_provider is not None and not callable(
                 getattr(device_read_provider, "acquire_verified_device_read", None)):
             raise TypeError("device_read_provider must support acquire_verified_device_read")
+        if host_cache_provider is not None and not callable(getattr(host_cache_provider, "register_host_cache", None)):
+            raise TypeError("host_cache_provider must support register_host_cache")
+        self._host_cache_provider = host_cache_provider
         self.rh2d_mode = rh2d_mode
         self._device_read_provider = device_read_provider
         self._window = _Window(window_bytes)
@@ -616,6 +778,19 @@ class HiSparseStore:
 
     def profile_snapshot(self):
         return self._profile.snapshot() if self._profile is not None else {}
+
+    def register_host_cache(self, slab):
+        """Register an exclusively owned host allocation. Close the returned handle after all consumers drain."""
+        provider = self._host_cache_provider if self._host_cache_provider is not None else self._reader
+        if not callable(getattr(provider, "register_host_cache", None)):
+            raise NotImplementedError("registered host cache fills are unavailable for this session")
+        return _RegisteredHostCache(provider, slab, self._window)
+
+    def read_into_host_cache(self, ref, registration, offset):
+        """Fill one exclusive slot and verify the visible immutable bytes before they can feed H2D."""
+        if not isinstance(registration, _RegisteredHostCache) or registration._window is not self._window:
+            raise ValueError("host cache registration belongs to another session")
+        return registration._fill(self, ref, offset)
 
     def cached_read_version(self, ref):
         return self._cached_read_epoch
@@ -1102,7 +1277,8 @@ class _PrivateStore(HiSparseStore):
     def __init__(self, parent, scope):
         super().__init__(parent._reader, parent.window_bytes, owner_client=parent._writer,
                          namespace=scope, durable=parent.durable, rh2d_mode=parent.rh2d_mode,
-                         device_read_provider=parent._device_read_provider)
+                         device_read_provider=parent._device_read_provider,
+                         host_cache_provider=parent._host_cache_provider)
         self._window = parent._window
         self._reads = parent._reads
         self._profile = parent._profile
@@ -1392,6 +1568,11 @@ class _SnapshotReader:
         if ref not in self._allowed:
             raise ValueError("shard outside claimed snapshot")
         return self._store.acquire_cached_read_guard(ref)
+
+    def read_into_host_cache(self, ref, registration, offset):
+        if ref not in self._allowed:
+            raise ValueError("shard outside claimed snapshot")
+        return self._store.read_into_host_cache(ref, registration, offset)
 
     def acquire_reads(self, refs):
         refs = list(refs)
