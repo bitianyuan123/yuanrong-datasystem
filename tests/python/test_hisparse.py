@@ -982,6 +982,45 @@ class HiSparseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             req.put_batch(records)
 
+    def test_private_batch_reuses_resizable_input_and_retires_on_owner(self):
+        for batch_size in (1, 2):
+            with self.subTest(batch_size=batch_size):
+                owner = MemoryKV()
+                req = HiSparseStore(self.kv, 8, owner_client=owner).private_request()
+
+                def items():
+                    buf = bytearray(b"ab")
+                    yield "a", buf
+                    buf.extend(b"cd")
+                    yield "b", buf
+                    buf.clear()
+
+                refs = req.put_batch(items())
+                self.assertEqual([owner.values[r.key] for r in refs], [b"ab", b"abcd"])
+                self.assertEqual(len(owner.values), 6)
+                self.assertFalse(self.kv.values)
+                req.close(batch_size=batch_size)
+                self.assertFalse(owner.values)
+
+    def test_discard_rejects_wrong_private_intent_before_deleting(self):
+        owner = MemoryKV()
+        req = HiSparseStore(self.kv, 8, owner_client=owner).private_request()
+        a, b = req.put_batch([("a", b"one"), ("b", b"two")])
+        key = req.store._key("intent", "a")
+        original = owner.values[key]
+        for record in ({"type": "manifest"}, {"type": "object", "ref": b.to_dict()}):
+            owner.values[key] = json.dumps(record).encode()
+            for close in (lambda: req.discard(a), lambda: req.close(batch_size=2)):
+                with self.assertRaises(CommitConflict):
+                    close()
+                self.assertEqual(len(owner.values), 6)
+        owner.values[key] = original
+        req.discard(a)
+        self.assertNotIn(a.key, owner.values)
+        self.assertIn(b.key, owner.values)
+        req.close()
+        self.assertFalse(owner.values)
+
     def test_close_groups_reconcile_partial_intent_deletion_on_owner(self):
         owner = MemoryKV()
         req = HiSparseStore(self.kv, 8, owner_client=owner).private_request()

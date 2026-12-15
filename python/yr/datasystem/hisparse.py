@@ -1013,6 +1013,7 @@ class HiSparseStore:
                     self._window.reserve(view.nbytes)
                 held += view.nbytes
                 pending[op_id] = view if isinstance(view.obj, bytes) else memoryview(bytes(view))
+                del view
                 if len(pending) >= min(256, _NATIVE_GET_LIMIT) or held == self.window_bytes:
                     flush()
             flush()
@@ -1496,16 +1497,24 @@ class _PrivateStore(HiSparseStore):
     def prefix_candidate(self, page_key, *, roles=None, attempt_id=None):
         raise ValueError("request-private shards cannot be published")
 
+    def _private_intent_ref(self, op_id, record):
+        if not isinstance(record, dict) or record.get("type") != "object":
+            raise CommitConflict("intent does not match the private operation")
+        ref = ObjectRef.from_dict(record["ref"])
+        self._check_ref(ref)
+        if ref.op_id != op_id:
+            raise CommitConflict("intent does not match the private operation")
+        return ref
+
     def _discard(self, op_id, expected=None):
         if op_id in self._active:
             raise BufferError("private object still has active accesses")
         if self._cached_versions is not None:
             self._cached_versions.pop(op_id, None)
         intent = self._key("intent", op_id)
-        record, = self._read_records([intent])
+        record, = self._owner_records(intent)
         if record is not None:
-            ref = ObjectRef.from_dict(record["ref"])
-            self._check_ref(ref)
+            ref = self._private_intent_ref(op_id, record)
             if expected is not None and ref != expected:
                 raise CommitConflict("ref does not match the private operation")
             self._delete_existing([ref.key, self._key("receipt", op_id)])
@@ -1525,10 +1534,7 @@ class _PrivateStore(HiSparseStore):
         for op_id, intent, record in zip(op_ids, intents, records):
             if record is None:
                 continue
-            ref = ObjectRef.from_dict(record["ref"])
-            self._check_ref(ref)
-            if record["type"] != "object" or ref.op_id != op_id:
-                raise CommitConflict("intent does not match the private operation")
+            ref = self._private_intent_ref(op_id, record)
             targets.extend((ref.key, self._key("receipt", op_id)))
             live_intents.append(intent)
         # Keep intents available to a retry until every payload and receipt has been removed.
