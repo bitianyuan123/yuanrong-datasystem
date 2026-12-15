@@ -16,6 +16,7 @@ import weakref
 from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import CancelledError, Future
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path
@@ -145,8 +146,10 @@ _host_registration_lock = threading.Lock()
 
 
 class _RegisteredHostCache:
-    _counters = ("registered_rails", "registered_segments", "capacity_bytes", "registrations", "unregisters", "confirmed_fills",
-                 "confirmed_bytes", "slot_exports")
+    _counters = ("registered_rails", "registered_segments", "capacity_bytes", "registrations", "unregisters",
+                 "confirmed_fills", "confirmed_bytes", "slot_exports", "owner_fill_calls", "owner_fill_rpc_ns",
+                 "owner_zero_length_cqes", "owner_acquire_ns", "owner_bind_ns", "owner_queue_ns", "owner_transfer_ns",
+                 "owner_release_ns")
     _rail_counters = ("posted_wrs", "posted_sges", "posted_bytes", "completed_wrs", "completed_bytes", "cq_errors",
                       "cq_batches", "finish_cq_calls", "source_acquire_ns", "export_and_bind_ns", "release_ns",
                       "post_ack_ns", "cq_wait_ns", "visibility_ns")
@@ -937,6 +940,87 @@ class HiSparseStore:
         finally:
             self._window.release(view.nbytes)
 
+    def _write_group(self, entries, executor, *, verify):
+        write = self._writer.set_immutable
+        if executor is None or len(entries) == 1:
+            for key, data in entries:
+                write(key, data, durable=self.durable)
+        else:
+            # Drain every submitted operation before releasing the window, even on partial submission.
+            with ExitStack() as drain:
+                for key, data in entries:
+                    future = executor.submit(write, key, data, durable=self.durable)
+                    drain.callback(future.result)
+        if verify:
+            values = self._writer.get([key for key, _ in entries])
+            if len(values) != len(entries):
+                raise RuntimeError("incomplete immutable record read-back")
+            for (key, expected), actual in zip(entries, values):
+                if actual is None:
+                    raise RuntimeError("immutable record disappeared after write")
+                if actual != expected:
+                    raise CommitConflict(f"immutable record conflict: {key}")
+
+    def _commit_group(self, pending, executor):
+        profile = self._profile
+        start = perf_counter_ns() if profile else 0
+        refs = [self._ref(op_id, _digest(data), data.nbytes) for op_id, data in pending.items()]
+        hashed = perf_counter_ns() if profile else 0
+        records = [_encode({"type": "object", "ref": ref.to_dict()}) for ref in refs]
+        intents = [(self._key("intent", op_id), record) for op_id, record in zip(pending, records)]
+        self._write_group(intents, executor, verify=True)
+        sending = perf_counter_ns() if profile else 0
+        self._write_group([(ref.key, pending[ref.op_id]) for ref in refs], executor, verify=False)
+        received = perf_counter_ns() if profile else 0
+        receipts = [(self._key("receipt", op_id), record) for op_id, record in zip(pending, records)]
+        self._write_group(receipts, executor, verify=True)
+        if profile:
+            profile.add(commits=len(refs), committed_bytes=sum(ref.size for ref in refs),
+                        write_checksum_ns=hashed - start, write_owner_ns=received - sending,
+                        write_metadata_ns=(sending - hashed) + (perf_counter_ns() - received),
+                        write_batch_groups=1, write_batch_verify_calls=2)
+        return refs
+
+    def put_batch(self, items, *, executor=None):
+        """Commit ordered (op_id, buffer) pairs. Retry the same IDs and bytes after a partial failure.
+
+        Each window-sized group checks all intents before writing data. Receipts are per object.
+        An optional caller-owned thread pool overlaps independent owner writes within each stage.
+        """
+        results, pending = [], {}
+        held = 0
+
+        def flush():
+            nonlocal held
+            if pending:
+                results.extend(self._commit_group(pending, executor))
+                pending.clear()
+                self._window.release(held)
+                held = 0
+
+        try:
+            for op_id, data in items:
+                _identifier(op_id)
+                view = memoryview(data).cast("B")
+                if op_id in pending or held + view.nbytes > self.window_bytes:
+                    flush()
+                try:
+                    self._window.reserve(view.nbytes)
+                except ReadWindowFull:
+                    if not pending:
+                        raise
+                    flush()
+                    self._window.reserve(view.nbytes)
+                held += view.nbytes
+                pending[op_id] = view if isinstance(view.obj, bytes) else memoryview(bytes(view))
+                if len(pending) >= min(256, _NATIVE_GET_LIMIT) or held == self.window_bytes:
+                    flush()
+            flush()
+            return results
+        finally:
+            if held:
+                self._window.release(held)
+
     def query_commit(self, op_id):
         """Return a confirmed ref/manifest; None means no confirmation is visible."""
         record, = self._read_records([self._key("receipt", op_id)])
@@ -1345,6 +1429,21 @@ class _PrivateStore(HiSparseStore):
         finally:
             self._leave_op(op_id)
 
+    def put_batch(self, items, *, executor=None):
+        active = []
+
+        def guarded():
+            for op_id, data in items:
+                self._enter_op(op_id, writing=True)
+                active.append(op_id)
+                yield op_id, data
+
+        try:
+            return super().put_batch(guarded(), executor=executor)
+        finally:
+            for op_id in active:
+                self._leave_op(op_id)
+
     def _reserve_reads(self, refs):
         with self._lock:
             if self._closed:
@@ -1419,7 +1518,30 @@ class _PrivateStore(HiSparseStore):
             self._require_mutable()
             self._discard(ref.op_id, ref)
 
-    def close(self):
+    def _discard_group(self, op_ids):
+        intents = [self._key("intent", op_id) for op_id in op_ids]
+        records = self._owner_records(*intents)
+        targets, live_intents = [], []
+        for op_id, intent, record in zip(op_ids, intents, records):
+            if record is None:
+                continue
+            ref = ObjectRef.from_dict(record["ref"])
+            self._check_ref(ref)
+            if record["type"] != "object" or ref.op_id != op_id:
+                raise CommitConflict("intent does not match the private operation")
+            targets.extend((ref.key, self._key("receipt", op_id)))
+            live_intents.append(intent)
+        # Keep intents available to a retry until every payload and receipt has been removed.
+        if targets:
+            self._delete_existing(targets)
+            self._delete_existing(live_intents)
+        self._ops.difference_update(op_ids)
+        if self._profile:
+            self._profile.add(close_batch_groups=1, close_batch_ops=len(op_ids))
+
+    def close(self, *, batch_size=1):
+        if type(batch_size) is not int or not 1 <= batch_size <= PrivateRequest.max_close_batch_size:
+            raise ValueError("close batch_size must be in [1, 500]")
         with self._lock:
             if self._retired:
                 return
@@ -1427,11 +1549,20 @@ class _PrivateStore(HiSparseStore):
             if self._active:
                 raise BufferError("private request still has active accesses")
             self._closed = True
-            for op_id in tuple(self._ops):
-                self._discard(op_id)
+            ops = tuple(self._ops)
+            if batch_size == 1:
+                for op_id in ops:
+                    self._discard(op_id)
+            else:
+                if self._cached_versions is not None:
+                    self._cached_versions.clear()
+                for offset in range(0, len(ops), batch_size):
+                    self._discard_group(ops[offset:offset + batch_size])
 
 
 class PrivateRequest:
+    max_close_batch_size = 500
+
     def __init__(self, store, secret):
         self.store = store
         self.secret = secret
@@ -1439,12 +1570,15 @@ class PrivateRequest:
     def put(self, op_id, data):
         return self.store.put(op_id, data)
 
+    def put_batch(self, items, *, executor=None):
+        return self.store.put_batch(items, executor=executor)
+
     def discard(self, ref):
         self.store.discard(ref)
 
-    def close(self):
+    def close(self, *, batch_size=1):
         """Call after handoff and all local and remote consumers have drained."""
-        self.store.close()
+        self.store.close(batch_size=batch_size)
 
 
     def seal_handoff(self, ticket, shards, metadata):

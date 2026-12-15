@@ -155,11 +155,13 @@ class HiSparseTest(unittest.TestCase):
         store = HiSparseStore(self.kv, 8, host_cache_provider=provider)
         reg = store.register_host_cache(bytearray(8))
         raw = dict(registered_rails=2, registered_segments=1, unexpected_descriptor=b"x", registrations=1, unregisters=1,
+                   owner_fill_calls=2, owner_fill_rpc_ns=100, owner_zero_length_cqes=1,
                    quarantined=False, rail_profile={"rail_0": {"posted_wrs": 2, "cookie": 123}, "eth0": {}})
         provider.handle.stats = Mock(return_value=raw)
         reg.close()
         observed = reg.stats()
         self.assertEqual(observed, dict(registered_rails=2, registered_segments=1, registrations=1, unregisters=1, quarantined=False,
+                                        owner_fill_calls=2, owner_fill_rpc_ns=100, owner_zero_length_cqes=1,
                                         rail_profile={"rail_0": {"posted_wrs": 2}}))
         observed["rail_profile"]["rail_0"].clear()
         self.assertEqual(reg.stats()["rail_profile"]["rail_0"]["posted_wrs"], 2)
@@ -911,6 +913,135 @@ class HiSparseTest(unittest.TestCase):
         self.store.purge_offline(inventory)
         self.store.purge_offline(inventory)
         self.assertEqual(self.kv.values, {})
+
+    def test_put_batch_is_bounded_ordered_and_durable(self):
+        owner = MemoryKV()
+        store = HiSparseStore(self.kv, 8, owner_client=owner, durable=True, profile=True)
+        data = bytearray(b"abcd")
+
+        def items():
+            yield "a", data
+            data[:] = b"efgh"
+            yield "b", data
+            yield "c", b"ij"
+
+        with patch.object(owner, "get", wraps=owner.get) as read:
+            refs = store.put_batch(items())
+            self.assertEqual([len(c.args[0]) for c in read.call_args_list], [2, 2, 1, 1])
+        self.assertEqual([owner.values[r.key] for r in refs], [b"abcd", b"efgh", b"ij"])
+        self.assertEqual(owner.durable_keys, set(owner.values))
+        self.assertFalse(self.kv.values)
+        self.assertEqual(store.peak_window_bytes, 8)
+        self.assertEqual(store.window_used, 0)
+        self.assertEqual(store.profile_snapshot()["write_batch_verify_calls"], 4)
+        self.assertEqual(store.put_batch([]), [])
+        with self.assertRaises(ValueError):
+            store.put_batch([("empty", b"")])
+        with self.assertRaises(ReadWindowFull):
+            store.put_batch([("large", b"123456789")])
+        self.assertEqual(store.window_used, 0)
+
+    def test_batch_conflicts_stop_at_intent_and_retry_preserves_order(self):
+        old = self.store.put("dup", b"old")
+        with self.assertRaises(CommitConflict):
+            self.store.put_batch([("dup", b"new"), ("next", b"next")])
+        self.assertEqual([k for k in self.kv.values if ".data." in k], [old.key])
+        self.assertIsNone(self.store.query_commit("next"))
+        refs = self.store.put_batch([("dup", b"old"), ("next", b"next"), ("dup", b"old")])
+        self.assertEqual(refs, [old, self.store.query_commit("next"), old])
+        with patch.object(self.kv, "get", return_value=[]), self.assertRaisesRegex(RuntimeError, "incomplete"):
+            self.store.put_batch([("missing", b"x")])
+        self.assertIsNone(self.store.query_commit("missing"))
+        self.assertEqual(self.store.window_used, 0)
+
+    def test_batch_partial_failure_drains_before_retry_and_retirement(self):
+        req = self.store.private_request()
+        records = [("a", b"abc"), ("b", b"xy")]
+        for error in (".intent.", ".data.", ".receipt."):
+            self.kv.fail_write = error
+            with ThreadPoolExecutor(2) as pool, self.assertRaises(TimeoutError):
+                req.put_batch(records, executor=pool)
+            self.assertEqual(self.store.window_used, 0)
+            self.assertFalse(req.store._active)
+        refs = req.put_batch(records)
+        self.assertEqual([req.store.query_commit(op_id) for op_id, _ in records], refs)
+        with self.assertRaises(ValueError):
+            req.put_batch([("c", b"c"), ("", b"invalid")])
+        self.assertFalse(req.store._active)
+        lease = req.store.acquire_read(refs[0])
+        with self.assertRaises(BufferError):
+            req.close(batch_size=2)
+        lease.release()
+        self.kv.fail_delete = ".receipt."
+        with self.assertRaisesRegex(RuntimeError, "partial"):
+            req.close(batch_size=2)
+        self.assertEqual(sum(".intent." in key for key in self.kv.values), 2)
+        req.close(batch_size=2)
+        req.close(batch_size=2)
+        self.assertFalse(self.kv.values)
+        with self.assertRaises(ValueError):
+            req.put_batch(records)
+
+    def test_close_groups_reconcile_partial_intent_deletion_on_owner(self):
+        owner = MemoryKV()
+        req = HiSparseStore(self.kv, 8, owner_client=owner).private_request()
+        req.put_batch([("a", b"one"), ("b", b"two")])
+        owner.fail_delete = ".intent."
+        with self.assertRaisesRegex(RuntimeError, "partial"):
+            req.close(batch_size=2)
+        self.assertTrue(all(".intent." in k for k in owner.values))
+        req.close(batch_size=2)
+        self.assertFalse(owner.values)
+        self.assertFalse(self.kv.values)
+
+    def test_group_cleanup_obeys_snapshot_fence_and_reopened_authority(self):
+        req = self.store.private_request()
+        a, b = req.put_batch([("a", b"abc"), ("b", b"xyz")])
+        req.seal_handoff("sealed", {"a": a, "b": b}, {})
+        alias = self.store.private_request(req.secret)
+        for scope in (req, alias):
+            with self.assertRaisesRegex(RuntimeError, "sealed"):
+                scope.close(batch_size=2)
+            with self.assertRaisesRegex(RuntimeError, "sealed"):
+                scope.put_batch([("late", b"x")])
+        self.assertEqual(req.store.query_commit("a"), a)
+        self.assertTrue(req.cancel_handoff("sealed"))
+        req.finish_handoff("sealed")
+        self.assertNotIn(b.key, self.kv.values)
+
+    def test_batch_submit_error_still_drains_and_blocks_close(self):
+        req = self.store.private_request()
+        started, resume = threading.Event(), threading.Event()
+        write = self.kv.set_immutable
+
+        def blocked(*args, **kwargs):
+            started.set()
+            if not resume.wait(3):
+                raise TimeoutError("test write never resumed")
+            write(*args, **kwargs)
+
+        with ThreadPoolExecutor(2) as pool, patch.object(self.kv, "set_immutable", side_effect=blocked):
+            submit = pool.submit
+            def reject_second(*args, **kwargs):
+                if started.is_set():
+                    raise RuntimeError("queue rejected")
+                result = submit(*args, **kwargs)
+                self.assertTrue(started.wait(2))
+                return result
+            executor = Mock(submit=reject_second)
+            batch = submit(req.put_batch, [("a", b"a"), ("b", b"b")], executor=executor)
+            self.assertTrue(started.wait(2))
+            try:
+                self.assertEqual(self.store.window_used, 2)
+                with self.assertRaises(BufferError):
+                    req.close(batch_size=2)
+            finally:
+                resume.set()
+            with self.assertRaisesRegex(RuntimeError, "queue rejected"):
+                batch.result(timeout=3)
+        self.assertEqual(self.store.window_used, 0)
+        req.close(batch_size=2)
+        self.assertFalse(self.kv.values)
 
     def test_optional_profile_counts_physical_fetches(self):
         self.assertEqual(self.store.profile_snapshot(), {})
