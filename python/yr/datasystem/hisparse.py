@@ -505,11 +505,11 @@ class _ReadPool:
 
 
 class WriteLease:
-    def __init__(self, store, op_id, size):
+    def __init__(self, store, op_id, size, *, sealed=None):
         self.store = store
         self.op_id = op_id
         self.size = size
-        self.view = memoryview(bytearray(size))
+        self.view = memoryview(bytearray(size)) if sealed is None else sealed.cast("B")
         self._lock = threading.Lock()
         self._state = "open"
         self._receipt = None
@@ -779,6 +779,7 @@ class HiSparseStore:
         self._device_read_provider = device_read_provider
         self._window = _Window(window_bytes)
         self._profile = _Profile() if profile else None
+        self._scope_write_profile = None
         self._reads = _ReadPool(self._window)
         self._cached_read_epoch = 0
         if type(durable) is not bool:
@@ -1081,6 +1082,8 @@ class HiSparseStore:
             if self._data_receipt:
                 samples["write_data_receipts"] = len(refs)
             profile.add(commits=len(refs), committed_bytes=sum(ref.size for ref in refs), **samples)
+            if self._scope_write_profile is not None:
+                self._scope_write_profile.add(**samples)
         return refs
 
     def put_batch(self, items, *, executor=None):
@@ -1529,6 +1532,16 @@ class _PrivateStore(HiSparseStore):
         if self._sealed_ticket is not None:
             raise RuntimeError("source is sealed for a P/D handoff")
 
+    def scope_write_snapshot(self):
+        """Start on first call and count successful write stages for this private handle only."""
+        if self._profile is None:
+            return {}
+        with self._lock:
+            if self._scope_write_profile is None:
+                self._scope_write_profile = _Profile()
+                return {}
+        return self._scope_write_profile.snapshot()
+
     def check_local_access(self):
         """Check a worker-serialized private tail. Does not pin storage or replace a read lease."""
         with self._lock:
@@ -1560,6 +1573,33 @@ class _PrivateStore(HiSparseStore):
             self._active[op_id] -= 1
             if not self._active[op_id]:
                 del self._active[op_id]
+
+    def begin_sealed_write(self, op_id, payload):
+        """Borrow frozen private bytes until commit succeeds or abort releases the lease.
+
+        The caller must drain all writers and forbid writes through any alias until release.
+        """
+        if self.durable:
+            raise ValueError("sealed writes require a non-durable private request")
+        if not isinstance(payload, memoryview):
+            raise TypeError("sealed payload must be a memoryview")
+        if (not payload.readonly or not payload.c_contiguous or not payload.nbytes
+                or payload.itemsize != 1 or payload.format not in ("B", "b", "c")):
+            raise ValueError("sealed payload must contain nonempty read-only contiguous bytes")
+        size = payload.nbytes
+        self._enter_op(op_id, writing=True)
+        try:
+            self._window.reserve(size)
+            try:
+                lease = WriteLease(self, op_id, size, sealed=payload)
+                lease._on_release = lambda: self._leave_op(op_id)
+                return lease
+            except BaseException:
+                self._window.release(size)
+                raise
+        except BaseException:
+            self._leave_op(op_id)
+            raise
 
     def begin_write(self, op_id, size):
         self._enter_op(op_id, writing=True)

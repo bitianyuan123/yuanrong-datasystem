@@ -140,6 +140,42 @@ class ImmutablePublicationTest(unittest.TestCase):
         self.store = HiSparseStore(self.kv, 64, profile=True, expected_owner_id="owner")
         self.items = [(f"layer-{i}", bytes([i]) * 4) for i in range(8)]
 
+    def test_write_stages_are_lazy_per_request_and_only_count_success(self):
+        first, second = self.store.private_request(), self.store.private_request()
+        first.put("before", b"x")
+        self.assertEqual(first.store.scope_write_snapshot(), {})
+        self.assertEqual(second.store.scope_write_snapshot(), {})
+        first.put_batch(self.items)
+        history = first.store.scope_write_snapshot()
+        self.assertTrue(all(key.startswith("write_") for key in history))
+        self.assertEqual(history["write_data_set_keys"], 8)
+        self.assertEqual(history["write_batch_groups"], 1)
+        self.assertEqual(second.store.scope_write_snapshot(), {})
+        second.put("other", b"y")
+        self.store.put("public", b"z")
+        self.kv.fail_before_write = ".data."
+        with self.assertRaises(TimeoutError):
+            first.put("new", b"abcd")
+        self.assertEqual(first.store.scope_write_snapshot(), history)
+        self.assertEqual(self.store.profile_snapshot()["write_failed_groups"], 1)
+        lease = first.store.begin_sealed_write("new", memoryview(b"abcd"))
+        first.store.commit(lease)
+        cumulative = first.store.scope_write_snapshot()
+        self.assertEqual(cumulative["write_data_set_keys"] - history["write_data_set_keys"], 1)
+        self.assertEqual(cumulative["write_data_receipts"], 9)
+        self.assertEqual(second.store.scope_write_snapshot()["write_data_set_keys"], 1)
+        self.assertEqual(self.store.profile_snapshot()["commits"], 12)
+        first.close()
+        self.assertEqual(first.store.scope_write_snapshot(), cumulative)
+        second.close()
+
+    def test_write_stages_disabled_without_store_profile(self):
+        req = HiSparseStore(self.kv, 64).private_request()
+        self.assertEqual(req.store.scope_write_snapshot(), {})
+        req.put_batch(self.items)
+        self.assertEqual(req.store.scope_write_snapshot(), {})
+        req.close()
+
     def test_private_receipts_counts_and_placement(self):
         req = self.store.private_request()
         refs = req.put_batch(self.items)
@@ -1401,6 +1437,75 @@ class HiSparseTest(unittest.TestCase):
         self.assertEqual(profile["materialized_bytes"], 4)
         self.assertGreaterEqual(profile["read_checksum_ns"], 0)
         private.close()
+
+    def test_sealed_write_borrows_only_the_frozen_slice(self):
+        self.assertFalse(hasattr(self.store, "begin_sealed_write"))
+        for receipt in ("0", "1"):
+            with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT=receipt):
+                store = HiSparseStore(self.kv, 8, profile=receipt == "1")
+                req = store.private_request()
+            backing = bytearray(b"..abcdefgh..")
+            frozen = memoryview(backing)[2:10].toreadonly()
+            lease = req.store.begin_sealed_write("page", frozen)
+            self.assertIs(lease.view.obj, backing)
+            self.assertTrue(lease.view.readonly)
+            self.assertEqual(store.window_used, 8)
+            with self.assertRaises(ReadWindowFull):
+                req.store.begin_sealed_write("extra", frozen)
+            with self.assertRaises(BufferError):
+                req.close()
+            with self.assertRaises(BufferError):
+                req.seal_handoff("ticket", {}, {})
+            ref = req.store.commit(lease)
+            self.assertEqual(req.store.commit(lease), ref)
+            self.assertEqual(req.store.abort(lease), ref)
+            self.assertEqual(store.window_used, 0)
+            self.assertEqual(bytes(frozen), b"abcdefgh")
+            self.assertEqual(self.kv.values[ref.key], b"abcdefgh")
+            self.assertEqual(req.store.query_commit("page"), ref)
+            req.close()
+            self.assertFalse(self.kv.values)
+            with self.assertRaises(ValueError):
+                req.store.begin_sealed_write("late", frozen)
+
+    def test_sealed_write_unknown_completion_holds_window_until_abort(self):
+        req = self.store.private_request()
+        payload = memoryview(b"complete")
+        lease = req.store.begin_sealed_write("page", payload)
+        payload.release()
+        self.kv.fail_write = ".data."
+        with self.assertRaises(TimeoutError):
+            req.store.commit(lease)
+        self.assertEqual(self.store.window_used, 8)
+        self.assertEqual(bytes(lease.view), b"complete")
+        with self.assertRaises(BufferError):
+            req.close()
+        req.store.abort(lease)
+        self.assertEqual(self.store.window_used, 0)
+        with self.assertRaises(ValueError):
+            req.store.commit(lease)
+        retry = req.store.begin_sealed_write("page", memoryview(b"complete"))
+        ref = req.store.commit(retry)
+        self.assertEqual(req.store.query_commit("page"), ref)
+        req.close()
+        self.assertFalse(self.kv.values)
+
+    def test_sealed_write_rejects_invalid_inputs_without_reserving(self):
+        req = self.store.private_request()
+        with self.assertRaises(TypeError):
+            req.store.begin_sealed_write("raw", b"abc")
+        for payload in (memoryview(bytearray(b"mutable")), memoryview(b""), memoryview(b"abcd")[::2],
+                        memoryview(b"abcd").cast("I")):
+            with self.assertRaises(ValueError):
+                req.store.begin_sealed_write("invalid", payload)
+        durable = HiSparseStore(self.kv, 8, durable=True).private_request()
+        with self.assertRaisesRegex(ValueError, "non-durable"):
+            durable.store.begin_sealed_write("durable", memoryview(b"abc"))
+        self.assertEqual(self.store.window_used, 0)
+        self.assertEqual(durable.store.window_used, 0)
+        durable.close()
+        req.close()
+        self.assertFalse(self.kv.writes)
 
     def test_private_write_leases_and_cleanup_retry(self):
         private = self.store.private_request()
