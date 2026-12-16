@@ -104,6 +104,37 @@ B089 在单核 x86 虚拟机以两个独立 worker、两个客户端进程做过
 
 SDK 窗口只计正在使用的载荷。本机 worker 释放 SHM 引用后可以继续缓存已读的副本；其原生分配上限由 `shared_memory_size_mb` 控制，`eviction_high_watermark_ratio`、`eviction_low_watermark_ratio` 控制后台逐出。部署预算还要包含 owner 的权威副本、SDK 传输池（`fast_transport_mem_size`）、元数据、设备插件 pinned staging 与进程其余内存。做容量验收时分别采 worker 实际 SHM、进程 RSS 和 SDK 高水位。使用 `HiSparseStore(..., profile=True)` 可经 `profile_snapshot()` 获取成功操作的纳秒累计耗时和载荷字节，其中包含读物化、读写摘要、owner 写入和写元数据。私有派生会话共享统计；默认关闭时跳过读时钟和更新统计锁。可用 `ENABLE_PERF` 构建 native perf 点，由 DataSystem 已有 access/transport 记录定位 SET、GET 和实际承载介质。
 
+### 同一 reader 上合并多个请求的换入
+
+每层先确定各请求的真实缺失行，把页表中已有的 `(scope, ObjectRef)` 按消费顺序交给 `store.acquire_scoped_reads`。这里的 scope 是持有该引用的公共 store 或 `private_request().store`。同一会话内的私有 store 共用 reader、读窗口和进行中的读取。可以调用 `store.shares_read_session(scope)` 做能力检查。不同会话、已认领的交接快照以及 `required`、`auto` 模式均沿用原有接口。
+
+```python
+from contextlib import ExitStack
+
+reads = [(left.store, left_ref), (right.store, right_ref)]
+leases = store.acquire_scoped_reads(reads)
+with ExitStack() as held:
+    for lease in leases:
+        held.enter_context(lease)
+    consume_synchronously([lease.view for lease in leases])
+```
+
+例中的同步消费者须在返回或抛错前确认设备访问全部结束。异步消费者持有租约直到完成，未知完成时隔离受影响的目标和租约。SDK 对每项验证命名空间、键、长度、摘要与持久化策略，并在原私有作用域登记活跃访问。全部通过后按不同对象预留一次窗口，对尚未读取的对象按 native GET 上限分批，逐个校验整页。返回顺序包括重复项，每个租约独立释放。失败时撤销本次预留和引用，其他订阅者继续持有自己的引用。只允许对尚未发起传输的窗口预留失败做拆分重试。
+
+配套框架在 `HISPARSE_SCOPED_READS=1`、批读已启用、纯 staged 且无进程热缓存时使用该接口。回放先固定 `io_workers=1`，按相同访问轨迹对照开关，核对 `read_scoped_batches`、`read_scoped_pages`、`read_scoped_window_splits` 和 SDK `read_native_calls`、`read_native_keys`、`read_native_ns`。合并只减少调用，实际取回的页数和字节依赖共享与驻留情况。并发或热点负载需与独立请求并行读另测。
+
+### 私有尾页与回收
+
+串行管理未满尾页的 worker 可在本地读取前调用 `private.store.check_local_access()`。已封存或关闭的请求会拒绝访问。此检查只覆盖调用时刻，不固定任何物理内存。调用方仍须串行执行本地消费、页替换、封存和关闭，交接前先排空本地写入并封存完整快照。普通对象用 `acquire_read` 或批读取得租约。
+
+同步 `acquire_read` 只保留共享取数的完成通知，异步 `prefetch` 仍有可取消的独立 Future。对象写入保留既有的意图、载荷和完成收据顺序。单个对象的意图和收据复用同一份编码。私有回收先读取并验证意图，删除载荷和收据成功后再删除已确认的意图，省去最后一次重复查询。部分失败依然通过原请求重试。批量删除时使用 `private.close(batch_size=256)`，最大 500 项，单项与批量都拒绝活跃租约。
+
+### URMA 完成通知的单独验证
+
+两条分支均可以在加载本轮 native 库前单独对测试进程设置 `DATASYSTEM_CLIENT_URMA_EVENT_MODE=true`。默认关闭。B089 需重新构建并加载含该默认值读取逻辑的 native 库，单独更新 Python 文件无法改变轮询方式。变量会影响继承其环境的进程，worker 的命令行选项也可覆盖默认值。每轮用新进程，对客户端和 worker 分开核验实际模式。仅在设备支持 JFCE、重挂和完成通知时使用，先测试少量并发、空闲后突发、超时及释放。
+
+先对比同一流量下专用完成线程的自愿切换、CPU 时间、唤醒至运行延迟和应用尾时延，同时记录空闲开销。整个进程的切换数除以墙钟时间得到每秒切换数，除以 task-clock 得到每 CPU 秒切换数。单凭汇总值无法将所有唤醒归因给完成线程。实际选择需兼顾完成延迟与 CPU。
+
 ## 生命周期
 
 - 共享页采用 TTL=0。清单的 nested keys 保留分片间的关系；`retain` 在本机注册会话取得额外的全局引用，同时验证必需分片存在。跨模块传递只读 `LogicalRef`，最后一个逻辑使用者调用 `release()`；失败后用同一个 handle 重试。物理 pin 独立于逻辑引用。
