@@ -62,7 +62,8 @@ DS_DEFINE_bool(enable_ub_numa_affinity, false,
 DS_DEFINE_string(shared_memory_distribution_policy, "none",
                  "Shared memory NUMA distribution policy. Optional values: "
                  "'none', 'interleave_all_numa', 'interleave_affinity_numa'.");
-DS_DEFINE_bool(urma_event_mode, false, "Uses interrupt mode to poll completion events.");
+DS_DEFINE_bool(urma_event_mode, GetBoolFromEnv("DATASYSTEM_CLIENT_URMA_EVENT_MODE", false),
+               "Use URMA completion notifications instead of polling sleeps. Restart required.");
 DS_DEFINE_bool(enable_urma_perf, false, "Enable performance logging for URMA operations");
 DS_DEFINE_bool(enable_worker_worker_batch_get, false, "Enable worker->worker OC batch get, default false.");
 DS_DEFINE_bool(enable_remote_h2d, false, "Option to turn on Remote H2D, default false.");

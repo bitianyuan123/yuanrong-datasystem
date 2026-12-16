@@ -329,6 +329,132 @@ class HiSparseTest(unittest.TestCase):
             claim.store.acquire_cached_read_guard(ref)
         self.assertEqual(self.kv.reads, [])
 
+    def test_private_close_reuses_owner_intent_lookup_and_preserves_retry(self):
+        for size in (1, 8):
+            req = self.store.private_request()
+            req.put("op", b"data")
+            with patch.object(req.store, "_present", wraps=req.store._present) as lookups:
+                self.kv.fail_delete = ".intent."
+                with self.assertRaisesRegex(RuntimeError, "partial"):
+                    req.close(batch_size=size)
+                self.assertEqual([len(call.args[1]) for call in lookups.call_args_list], [1, 2])
+            self.assertEqual(list(self.kv.values), [req.store._key("intent", "op")])
+            req.close(batch_size=size)
+            self.assertFalse(self.kv.values)
+
+    def test_local_tail_requires_live_unsealed_private_scope(self):
+        req = self.store.private_request()
+        req.store.check_local_access()
+        req.close()
+        with self.assertRaisesRegex(ValueError, "closed"):
+            req.store.check_local_access()
+        req = self.store.private_request()
+        ref = req.put("page", b"k")
+        req.seal_handoff("ticket", {"kv": ref}, {})
+        with self.assertRaisesRegex(RuntimeError, "sealed"):
+            req.store.check_local_access()
+        self.assertTrue(req.cancel_handoff("ticket"))
+        req.finish_handoff("ticket")
+        with self.assertRaisesRegex(ValueError, "closed"):
+            req.store.check_local_access()
+
+    def test_scoped_batch_coalesces_refs_without_crossing_lifetimes(self):
+        left, right = self.store.private_request(), self.store.private_request()
+        a, b = left.put("op", b"a"), right.put("op", b"b")
+        public = self.store.put("op", b"c")
+        alias = self.store.private_request(left.secret)
+        items = [(left.store, a), (right.store, b), (self.store, public), (alias.store, a)]
+        leases = left.store.acquire_scoped_reads(iter(items))
+        self.assertEqual([bytes(lease.view) for lease in leases], [b"a", b"b", b"c", b"a"])
+        self.assertEqual(self.kv.reads, [a.key, b.key, public.key])
+        self.assertEqual(self.store.window_used, 3)
+        for private in left, right, alias:
+            with self.assertRaises(BufferError):
+                private.close()
+        leases[0].release()
+        self.assertFalse(left.store._active)
+        self.assertEqual(self.store.window_used, 3)
+        with self.assertRaises(BufferError):
+            alias.close()
+        for lease in leases:
+            lease.release()
+        self.assertEqual(self.store.window_used, 0)
+        alias.close()
+        left.close()
+        right.close()
+
+    def test_scoped_batch_rejects_foreign_session_or_invalid_ref_before_fetch(self):
+        left, right = self.store.private_request(), self.store.private_request()
+        a, b = left.put("op", b"abcd"), right.put("op", b"efghi")
+        foreign = HiSparseStore(self.kv, 8)
+        for second, error in (((foreign, self.store.put("c", b"c")), ValueError),
+                              ((right.store, a), ValueError), ((right.store, b), ReadWindowFull)):
+            with self.assertRaises(error):
+                left.store.acquire_scoped_reads([(left.store, a), second])
+            self.assertEqual(self.store.window_used, 0)
+            self.assertFalse(left.store._active)
+            self.assertFalse(right.store._active)
+        self.assertEqual(self.store.acquire_scoped_reads([]), [])
+        right.close()
+        with self.assertRaisesRegex(ValueError, "closed"):
+            self.store.acquire_scoped_reads([(left.store, a), (right.store, b)])
+        left.close()
+        self.assertEqual(self.kv.reads, [])
+
+    def test_scoped_batch_rejects_handoff_snapshot_and_required_reader(self):
+        req = self.store.private_request()
+        allowed, other = req.put("allowed", b"a"), req.put("other", b"b")
+        req.seal_handoff("ticket", {"kv": allowed}, {})
+        claim = self.store.claim_handoff("ticket", "consumer")
+        with self.assertRaises(ValueError):
+            self.store.acquire_scoped_reads([(claim.store, other)])
+        with self.assertRaisesRegex(RuntimeError, "sealed"):
+            self.store.acquire_scoped_reads([(req.store, allowed)])
+        direct = HiSparseStore(self.kv, 8, rh2d_mode="required")
+        with self.assertRaisesRegex(ValueError, "staged"):
+            direct.acquire_scoped_reads([(direct, direct.put("direct", b"x"))])
+        self.assertFalse(self.kv.reads)
+        claim.ack()
+        req.finish_handoff("ticket")
+
+    def test_scoped_batch_drops_all_readers_on_bad_payload_and_incomplete_reply(self):
+        a, b = self.store.private_request(), self.store.private_request()
+        group = [(a.store, a.put("A", b"abc")), (b.store, b.put("B", b"xyz"))]
+        for result, error in (([Buffer(b"abc")], RuntimeError), ([Buffer(b"abc"), None], KeyError),
+                              ([Buffer(b"abc"), Buffer(b"xzy")], ValueError)):
+            with patch.object(self.kv, "get_read_only_buffers", return_value=result):
+                with self.assertRaises(error):
+                    self.store.acquire_scoped_reads(group)
+            self.assertFalse(a.store._active)
+            self.assertFalse(b.store._active)
+            self.assertEqual(self.store.window_used, 0)
+        a.close()
+        b.close()
+
+    def test_sync_reader_wakes_prefetch_and_cleans_up_failed_get(self):
+        for fail in (False, True):
+            req = self.store.private_request()
+            row = req.put("r", b"abc")
+            if fail:
+                del self.kv.values[row.key]
+            started, resume = threading.Event(), threading.Event()
+            self.kv.delay_reads = (started, resume)
+            with ThreadPoolExecutor(2) as pool:
+                leader = pool.submit(req.store.acquire_read, row)
+                self.assertTrue(started.wait(2))
+                waiter = req.store.prefetch(row, executor=pool)
+                resume.set()
+                for ticket in leader, waiter:
+                    if fail:
+                        with self.assertRaises(KeyError):
+                            ticket.result(timeout=2)
+                    else:
+                        with ticket.result(timeout=2) as lease:
+                            self.assertEqual(bytes(lease.view), b"abc")
+            req.close()
+            self.assertEqual(self.store.window_used, 0)
+        self.assertEqual(len(self.kv.reads), 2)
+
     def test_batch_reads_share_budget_and_keep_input_order(self):
         store = HiSparseStore(self.kv, 8, profile=True)
         a, b, c = [store.put(k, bytes(k, "ascii") * 3) for k in "abc"]

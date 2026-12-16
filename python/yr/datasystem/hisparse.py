@@ -17,13 +17,14 @@ from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import CancelledError, Future
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from time import perf_counter_ns
 from types import MappingProxyType
 
 
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 _STAGED_ID = re.compile(r"prefix-shard/([0-9a-f]{64}/[0-9a-f]{32})/[0-9a-f]{64}")
 _logger = logging.getLogger(__name__)
 _NATIVE_GET_LIMIT = 10000  # OBJECT_KEYS_MAX_SIZE_LIMIT in common/util/validator.h
@@ -62,7 +63,7 @@ class ObjectRef:
     op_id: str
 
     def to_dict(self):
-        return asdict(self)
+        return dict(key=self.key, size=self.size, digest=self.digest, durable=self.durable, op_id=self.op_id)
 
     @classmethod
     def from_dict(cls, record):
@@ -419,18 +420,36 @@ class _ReadPool:
                         group.buffer, group.view = result
                         group.ready.set_result(None)
 
-    def acquire_batch(self, entries, fresh, load, on_release):
+    def acquire_one(self, ref, group, first, load, on_release):
+        try:
+            if first:
+                try:
+                    group.buffer, group.view = load(ref)
+                except BaseException as exc:
+                    group.ready.set_exception(exc)
+                    raise
+                group.ready.set_result(None)
+            else:
+                group.ready.result()
+            return ReadLease(group.view[:], partial(self._drop, ref, group, on_release))
+        except BaseException:
+            self._drop(ref, group, on_release)
+            raise
+
+    def acquire_batch(self, entries, fresh, load, on_release, scoped=None):
         self._fetch_batch(fresh, load)
         leases = []
         try:
-            for ref, group in entries:
+            for idx, (ref, group) in enumerate(entries):
                 group.ready.result()
-                leases.append(ReadLease(group.view[:], partial(self._drop, ref, group, on_release)))
+                release = on_release if scoped is None else scoped[idx]._end_read
+                leases.append(ReadLease(group.view[:], partial(self._drop, ref, group, release)))
         except BaseException:
             for lease in leases:
                 lease.release()
-            for ref, group in entries[len(leases):]:
-                self._drop(ref, group, on_release)
+            for idx in range(len(leases), len(entries)):
+                ref, group = entries[idx]
+                self._drop(ref, group, on_release if scoped is None else scoped[idx]._end_read)
             raise
         return leases
 
@@ -807,7 +826,9 @@ class HiSparseStore:
         return self._scope + "." + kind + "." + _identifier(identifier)
 
     def _checked_record(self, key, record):
-        data = _encode(record)
+        self._checked_bytes(key, _encode(record))
+
+    def _checked_bytes(self, key, data):
         self._writer.set_immutable(key, data, durable=self.durable)
         actual = self._writer.get([key])[0]
         if actual is None:
@@ -815,16 +836,18 @@ class HiSparseStore:
         if actual != data:
             raise CommitConflict(f"immutable record conflict: {key}")
 
+    def _data_key(self, op_id, digest, size):
+        return f"{self._key('data', op_id)}.{size}.{digest}"
+
     def _ref(self, op_id, digest, size):
-        key = f"{self._key('data', op_id)}.{size}.{digest}"
-        return ObjectRef(key, size, digest, self.durable, op_id)
+        return ObjectRef(self._data_key(op_id, digest, size), size, digest, self.durable, op_id)
 
     def _check_ref(self, ref):
-        if (not isinstance(ref, ObjectRef) or type(ref.size) is not int or ref.size <= 0
-                or type(ref.durable) is not bool or not isinstance(ref.digest, str) or len(ref.digest) != 64
-                or any(c not in "0123456789abcdef" for c in ref.digest)):
+        if (type(ref) is not ObjectRef or type(ref.size) is not int or ref.size <= 0
+                or type(ref.durable) is not bool or not isinstance(ref.digest, str)
+                or not _DIGEST.fullmatch(ref.digest)):
             raise ValueError("invalid HiSparse object reference")
-        if self._ref(ref.op_id, ref.digest, ref.size) != ref:
+        if ref.durable != self.durable or self._data_key(ref.op_id, ref.digest, ref.size) != ref.key:
             raise ValueError("object reference outside store scope or confirmation policy")
 
     def _present(self, client, keys):
@@ -858,7 +881,10 @@ class HiSparseStore:
         if len(present) != len(keys):
             raise RuntimeError("incomplete cleanup lookup")
         found = [key for key, ok in zip(keys, present) if ok]
-        if found and self._writer.delete(found):
+        self._delete_known(found)
+
+    def _delete_known(self, keys):
+        if keys and self._writer.delete(keys):
             raise RuntimeError("partial object cleanup")
 
     def purge_offline(self, op_ids):
@@ -898,12 +924,12 @@ class HiSparseStore:
         start = perf_counter_ns() if profile else 0
         ref = self._ref(op_id, _digest(data), data.nbytes)
         hashed = perf_counter_ns() if profile else 0
-        record = {"type": "object", "ref": ref.to_dict()}
-        self._checked_record(self._key("intent", op_id), record)
+        record = _encode({"type": "object", "ref": ref.to_dict()})
+        self._checked_bytes(self._key("intent", op_id), record)
         sending = perf_counter_ns() if profile else 0
         self._writer.set_immutable(ref.key, data, durable=self.durable)
         received = perf_counter_ns() if profile else 0
-        self._checked_record(self._key("receipt", op_id), record)
+        self._checked_bytes(self._key("receipt", op_id), record)
         if profile:
             metadata_ns = (sending - hashed) + (perf_counter_ns() - received)
             profile.add(commits=1, committed_bytes=ref.size, write_checksum_ns=hashed - start,
@@ -1240,8 +1266,36 @@ class HiSparseStore:
         self._check_ref(ref)
         return self._reads.subscribe(ref, self._load_read, executor, on_release)
 
+    def shares_read_session(self, other):
+        """Only the original staged reader and its private stores share a batch domain."""
+        return (type(self) in (HiSparseStore, _PrivateStore) and type(other) in (HiSparseStore, _PrivateStore)
+                and self.rh2d_mode == other.rh2d_mode == "staged"
+                and self._reader is other._reader and self._reads is other._reads)
+
+    def acquire_scoped_reads(self, items):
+        """Read ordered (store, ref) pairs together while pinning each source's private lifetime."""
+        refs, scopes = [], []
+        try:
+            for scope, ref in items:
+                if not self.shares_read_session(scope):
+                    raise ValueError("scoped reads require the same staged reader and window")
+                scope._check_ref(ref)
+                if type(scope) is _PrivateStore:
+                    scope._enter_op(ref.op_id, writing=False)
+                scopes.append(scope)
+                refs.append(ref)
+            entries, fresh = self._reads.reserve(refs)
+        except BaseException:
+            for scope, ref in zip(scopes, refs):
+                if scope._end_read is not None:
+                    scope._end_read(ref)
+            raise
+        return self._reads.acquire_batch(entries, fresh, self._load_read_batch, None, scopes)
+
     def acquire_read(self, ref):
-        return self._subscribe(ref, None).result()
+        self._check_ref(ref)
+        entries, fresh = self._reserve_reads((ref,))
+        return self._reads.acquire_one(ref, entries[0][1], bool(fresh), self._load_read, self._end_read)
 
     def acquire_device_read(self, ref):
         """Acquire an authenticated provider lease for one immutable object in this scope."""
@@ -1389,6 +1443,13 @@ class _PrivateStore(HiSparseStore):
         if self._sealed_ticket is not None:
             raise RuntimeError("source is sealed for a P/D handoff")
 
+    def check_local_access(self):
+        """Check a worker-serialized private tail. Does not pin storage or replace a read lease."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("private request closed")
+            self._require_mutable()
+
     def purge_offline(self, op_ids):
         with self._lock:
             self._require_mutable()
@@ -1398,7 +1459,8 @@ class _PrivateStore(HiSparseStore):
             self._delete_existing([self._fence_key])
 
     def _enter_op(self, op_id, *, writing):
-        _identifier(op_id)
+        if writing:
+            _identifier(op_id)
         with self._lock:
             if self._closed:
                 raise ValueError("private request closed")
@@ -1462,7 +1524,7 @@ class _PrivateStore(HiSparseStore):
         self._check_ref(ref)
         self._enter_op(ref.op_id, writing=False)
         try:
-            return super()._subscribe(ref, executor, self._end_read)
+            return self._reads.subscribe(ref, self._load_read, executor, self._end_read)
         except BaseException:
             self._leave_op(ref.op_id)
             raise
@@ -1518,7 +1580,7 @@ class _PrivateStore(HiSparseStore):
             if expected is not None and ref != expected:
                 raise CommitConflict("ref does not match the private operation")
             self._delete_existing([ref.key, self._key("receipt", op_id)])
-            self._delete_existing([intent])
+            self._delete_known([intent])
         self._ops.discard(op_id)
 
     def discard(self, ref):
@@ -1540,7 +1602,7 @@ class _PrivateStore(HiSparseStore):
         # Keep intents available to a retry until every payload and receipt has been removed.
         if targets:
             self._delete_existing(targets)
-            self._delete_existing(live_intents)
+            self._delete_known(live_intents)
         self._ops.difference_update(op_ids)
         if self._profile:
             self._profile.add(close_batch_groups=1, close_batch_ops=len(op_ids))
