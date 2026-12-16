@@ -21,6 +21,7 @@ import random
 import json
 import time
 import unittest
+from unittest.mock import patch
 import pickle
 import ctypes
 import struct
@@ -115,6 +116,30 @@ class TestKVClientMethods(unittest.TestCase):
         work_addr = work_address.get("value")
         cls.host, cls.port = work_addr.split(":")
         cls.port = int(cls.port)
+
+    def test_hisparse_fixed_owner_batch_and_private_receipts(self):
+        writer = KVClient(self.host, self.port, enable_local_cache=False)
+        writer.init()
+        self.assertTrue(writer.supports_immutable_batch)
+        for invalid in ([], [("k", b"a"), ("k", b"b")], [("k", b"")], [("k", b"x")] * 257):
+            with self.assertRaises(ValueError):
+                writer.set_immutable_batch(invalid)
+        with patch.dict(os.environ, HISPARSE_NATIVE_NX_BATCH="1", HISPARSE_PRIVATE_DATA_RECEIPT="1"):
+            store = HiSparseStore(writer, 8192, namespace=self.random_str(), profile=True)
+        req = store.private_request()
+        items = [(str(i), bytes([i]) * 1024) for i in range(8)]
+        try:
+            refs = req.put_batch(items)
+            self.assertEqual(req.put_batch(items), refs)
+            self.assertEqual(store.profile_snapshot()["write_native_batch_calls"], 4)
+            with self.assertRaises(CommitConflict):
+                req.put_batch([("0", b"different"), items[1]])
+            for ref in refs:
+                self.assertEqual(req.store.query_commit(ref.op_id), ref)
+                with req.store.acquire_read(ref) as read:
+                    self.assertEqual(bytes(read.view), items[int(ref.op_id)][1])
+        finally:
+            req.close(batch_size=64)
 
     def test_hisparse_immutable_owner_and_nested_refs(self):
         reader = KVClient(self.host, self.port)

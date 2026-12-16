@@ -338,6 +338,39 @@ class KVClient:
         if status.is_error():
             raise RuntimeError(status.to_string())
 
+    @property
+    def supports_immutable_batch(self):
+        return self._endpoint is not None and callable(getattr(self._client, "SetImmutableBatch", None))
+
+    def set_immutable_batch(self, entries, *, durable=False):
+        """Submit 1–256 independent fixed-owner NX writes, checking every native status.
+
+        Existing values are preserved. The group is not atomic. Verify record contents
+        separately and reconcile an uncertain response before reusing an operation.
+        """
+        if not self.supports_immutable_batch:
+            raise NotImplementedError("fixed-owner immutable batches require the new client binding")
+        if type(durable) is not bool:
+            raise TypeError("durable must be bool")
+        keys, buffers = [], []
+        for key, value in entries:
+            if not isinstance(key, str) or not key or len(keys) >= 256:
+                raise ValueError("invalid immutable key or batch larger than 256")
+            view = memoryview(value).cast("B")
+            if not view.nbytes:
+                raise ValueError("empty immutable object")
+            keys.append(key)
+            buffers.append(view if isinstance(view.obj, bytes) else memoryview(bytes(view)))
+        if not keys or len(set(keys)) != len(keys):
+            raise ValueError("expected a nonempty batch of distinct keys")
+        mode = WriteMode.WRITE_THROUGH_L2_CACHE if durable else WriteMode.NONE_L2_CACHE
+        statuses = self._client.SetImmutableBatch(keys, buffers, mode.value, *self._endpoint)
+        if len(statuses) != len(keys):
+            raise RuntimeError("incomplete immutable batch response")
+        failures = [idx for idx, status in enumerate(statuses) if status.is_error()]
+        if failures:
+            raise RuntimeError(f"immutable batch failed at indices {failures}: {statuses[failures[0]].to_string()}")
+
     def _change_refs(self, keys, increase):
         status, failed = self._client.ChangeReferences(keys, increase)
         if status.is_error() and not failed:

@@ -118,6 +118,207 @@ class HostCacheProvider:
         return size
 
 
+class NativeMemoryKV(MemoryKV):
+    supports_immutable_batch = True
+
+    def __init__(self):
+        super().__init__()
+        self.batches = []
+
+    def set_immutable_batch(self, entries, *, durable):
+        self.batches.append([key for key, _ in entries])
+        for key, data in entries:
+            self.set_immutable(key, data, durable=durable)
+
+
+class ImmutablePublicationTest(unittest.TestCase):
+    def setUp(self):
+        enabled = patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT="1", HISPARSE_NATIVE_NX_BATCH="1")
+        enabled.start()
+        self.addCleanup(enabled.stop)
+        self.kv = NativeMemoryKV()
+        self.store = HiSparseStore(self.kv, 64, profile=True, expected_owner_id="owner")
+        self.items = [(f"layer-{i}", bytes([i]) * 4) for i in range(8)]
+
+    def test_private_receipts_counts_and_placement(self):
+        req = self.store.private_request()
+        refs = req.put_batch(self.items)
+        self.assertEqual(len(self.kv.values), 16)
+        self.assertFalse(any(".receipt." in key for key in self.kv.values))
+        self.assertEqual([len(entries) for entries in self.kv.batches], [8, 8])
+        self.assertEqual([req.store.query_commit(op) for op, _ in self.items], refs)
+        self.assertEqual(self.kv.reads, [])
+        stats = self.store.profile_snapshot()
+        self.assertEqual(stats["write_native_batch_calls"], 2)
+        self.assertEqual(stats["write_intent_set_calls"], 1)
+        self.assertEqual(stats["write_data_set_keys"], 8)
+        self.assertEqual(stats["write_data_receipts"], 8)
+        self.assertEqual(stats["write_intent_verify_calls"], 1)
+        self.assertEqual(stats["write_batch_verify_calls"], 1)
+        self.assertEqual(stats["write_queue_ns"], 0)
+        for field in ("intent_set", "intent_verify", "data_set", "task", "metadata_prepare"):
+            self.assertGreater(stats[f"write_{field}_ns"], 0)
+        req.close(batch_size=64)
+        self.assertFalse(self.kv.values)
+
+    def test_public_and_durable_preserve_three_key_policy(self):
+        public = self.store.put_batch(self.items)
+        stats = self.store.profile_snapshot()
+        self.assertEqual(stats["write_native_batch_calls"], 3)
+        self.assertEqual(stats["write_receipt_set_keys"], 8)
+        self.assertEqual(stats["write_receipt_verify_calls"], 1)
+        self.assertEqual(self.store.query_commit(public[0].op_id), public[0])
+        persistent = HiSparseStore(self.kv, 64, durable=True)
+        durable = persistent.private_request()
+        self.assertFalse(durable.secret.startswith("dr1-"))
+        refs = durable.put_batch(self.items)
+        self.assertEqual(len(self.kv.durable_keys), 24)
+        self.assertEqual(durable.store.query_commit(refs[0].op_id), refs[0])
+        with self.assertRaises(ValueError):
+            persistent.private_request(self.store.private_request().secret)
+        for secret in ("dr1-short", "dr2-" + "f" * 32):
+            with self.assertRaises(ValueError):
+                self.store.private_request(secret)
+
+    def test_unknown_completion_before_and_after_data(self):
+        for fault, marker, confirmed in (("fail_write", ".intent.", False),
+                                         ("fail_before_write", ".data.", False),
+                                         ("fail_write", ".data.", True)):
+            with self.subTest(fault=fault, marker=marker):
+                req = self.store.private_request()
+                setattr(self.kv, fault, marker)
+                with self.assertRaises(TimeoutError):
+                    req.put("row", b"abcd")
+                self.assertEqual(self.store.window_used, 0)
+                receipt = req.store.query_commit("row")
+                self.assertEqual(receipt is not None, confirmed)
+                with self.assertRaises(CommitConflict):
+                    req.put("row", b"xyz")
+                with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT="0"):
+                    resumed = HiSparseStore(self.kv, 64).private_request(req.secret)
+                self.assertEqual(resumed.store.query_commit("row"), receipt)
+                ref = resumed.put("row", b"abcd")
+                self.assertEqual(resumed.store.query_commit("row"), ref)
+                resumed.store.purge_offline(["row"])
+                self.assertFalse(self.kv.values)
+
+    def test_lost_or_invalid_payload_cannot_be_sealed(self):
+        req = self.store.private_request()
+        ref = req.put("tail", b"123")
+        data = self.kv.values.pop(ref.key)
+        self.assertIsNone(req.store.query_commit("tail"))
+        with self.assertRaisesRegex(ValueError, "unconfirmed"):
+            req.seal_handoff("ticket", {"tail": ref}, {})
+        self.kv.values[ref.key] = b"bad-size"
+        with self.assertRaises(CommitConflict):
+            req.store.query_commit("tail")
+        with self.assertRaises(CommitConflict):
+            req.seal_handoff("ticket", {"tail": ref}, {})
+        self.kv.values[ref.key] = data
+        with patch.object(self.kv, "get_object_locations", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "incomplete location"):
+                req.store.query_commit("tail")
+        with patch.object(self.kv, "get_object_locations", return_value=[(3, [])]):
+            self.assertIsNone(req.store.query_commit("tail"))
+        with patch.object(self.kv, "get_object_locations", return_value=[(3, ["migrated"])]):
+            with self.assertRaisesRegex(RuntimeError, "fixed owner"):
+                req.store.query_commit("tail")
+        intent = req.store._key("intent", "tail")
+        other = req.put("other", b"x")
+        self.kv.values[intent] = self.kv.values[req.store._key("intent", other.op_id)]
+        with self.assertRaises(CommitConflict):
+            req.store.query_commit("tail")
+        with self.assertRaisesRegex(ValueError, "unconfirmed"):
+            req.seal_handoff("ticket", {"tail": ref}, {})
+
+    def test_handoff_across_settings_and_restart(self):
+        for flag in ("1", "0"):
+            with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT=flag):
+                src = HiSparseStore(self.kv, 64).private_request()
+                refs = src.put_batch(self.items)
+                src.seal_handoff("ticket" + flag, {"tail": refs[1]}, {"rows": 4})
+            with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT=str(1 - int(flag))):
+                receiver = HiSparseStore(self.kv, 64)
+                resumed = receiver.private_request(src.secret)
+            self.assertEqual(resumed.store.query_commit(refs[1].op_id), refs[1])
+            claim = receiver.claim_handoff("ticket" + flag, "worker")
+            with claim.store.acquire_read(refs[1]) as lease:
+                self.assertEqual(bytes(lease.view), self.items[1][1])
+                with self.assertRaises(BufferError):
+                    claim.ack()
+            with self.assertRaises(ValueError):
+                claim.store.acquire_read(refs[0])
+            claim.ack()
+            self.kv.fail_delete = refs[1].key
+            with self.assertRaises(RuntimeError):
+                resumed.finish_handoff("ticket" + flag)
+            resumed.finish_handoff("ticket" + flag)
+            receiver.purge_handoffs_offline(["ticket" + flag])
+            self.assertFalse(self.kv.values)
+
+    def test_claim_rejects_changed_scope_or_offer_before_acquiring_gate(self):
+        src = self.store.private_request()
+        ref = src.put("page", b"data")
+        src.seal_handoff("ticket", {"page": ref}, {})
+        offer_key = self.store._key("handoff-offer", "ticket")
+        original = self.kv.values[offer_key]
+        for change, error in (({"source": src.store._source_scope + ".bad"}, ValueError),
+                              ({"metadata": {"rows": 99}}, CommitConflict)):
+            self.kv.values[offer_key] = json.dumps(dict(json.loads(original), **change)).encode()
+            with self.assertRaises(error):
+                self.store.claim_handoff("ticket", "worker")
+            self.assertNotIn(self.store._key("handoff-gate", "ticket"), self.kv.values)
+        self.kv.values[offer_key] = original
+        self.store.claim_handoff("ticket", "worker").ack()
+        src.finish_handoff("ticket")
+        self.store.purge_handoffs_offline(["ticket"])
+        self.assertFalse(self.kv.values)
+
+    def test_native_partial_failure_and_retry_drains_before_close(self):
+        req = self.store.private_request()
+        self.kv.fail_write = ".data."
+        with ThreadPoolExecutor(2) as pool:
+            with self.assertRaises(TimeoutError):
+                req.put_batch(self.items, executor=pool)
+            self.assertEqual(self.store.window_used, 0)
+            stats = self.store.profile_snapshot()
+            self.assertEqual(stats["write_failed_groups"], 1)
+            self.assertGreater(stats["write_queue_ns"], 0)
+            self.assertEqual(stats["write_native_batch_calls"], 4)
+            self.assertNotIn("write_native_fallback_groups", stats)
+            self.assertLess(len(self.kv.values), 16)
+            refs = req.put_batch(self.items, executor=pool)
+            attempted = [key for key in self.kv.writes if ".data." in key]
+            with self.assertRaises(CommitConflict):
+                req.put_batch([("layer-0", b"oops"), ("other", b"foo")], executor=pool)
+            self.assertEqual(attempted, [key for key in self.kv.writes if ".data." in key])
+            self.assertEqual(req.store.query_commit(refs[0].op_id), refs[0])
+        self.kv.fail_delete = refs[0].key
+        with self.assertRaises(RuntimeError):
+            req.close(batch_size=64)
+        self.assertIn(req.store._key("intent", refs[0].op_id), self.kv.values)
+        req.close(batch_size=64)
+        self.assertFalse(self.kv.values)
+
+    def test_old_binding_fallback_single_without_profiling_and_leases(self):
+        store = HiSparseStore(MemoryKV(), 64, profile=True)
+        req = store.private_request()
+        refs = req.put_batch(self.items)
+        self.assertEqual(store.profile_snapshot()["write_native_fallback_groups"], 2)
+        with req.store.acquire_read(refs[0]):
+            with self.assertRaises(BufferError):
+                req.close(batch_size=64)
+        req.close(batch_size=64)
+        fast = HiSparseStore(self.kv, 64).private_request()
+        lease = fast.store.begin_write("decode", 4)
+        lease.view[:] = b"abcd"
+        ref = fast.store.commit(lease)
+        self.assertEqual(fast.store.query_commit("decode"), ref)
+        self.assertEqual(len(self.kv.values), 2)
+        fast.discard(ref)
+        self.assertFalse(self.kv.values)
+
+
 class HiSparseTest(unittest.TestCase):
     def setUp(self):
         self.kv = MemoryKV()

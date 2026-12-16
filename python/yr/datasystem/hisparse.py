@@ -24,6 +24,7 @@ from time import perf_counter_ns
 from types import MappingProxyType
 
 
+_DATA_RECEIPT_SECRET = re.compile(r"dr1-[0-9a-f]{32}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _STAGED_ID = re.compile(r"prefix-shard/([0-9a-f]{64}/[0-9a-f]{32})/[0-9a-f]{64}")
 _logger = logging.getLogger(__name__)
@@ -759,9 +760,13 @@ class HiSparseStore:
     """One fixed write owner and one local reader, using the same authenticated tenant."""
 
     def __init__(self, client, window_bytes, *, owner_client=None, namespace="hisparse", durable=False, profile=False,
-                 candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None, host_cache_provider=None):
+                 candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None, host_cache_provider=None,
+                 expected_owner_id=None):
         self._reader = client
         self._writer = client if owner_client is None else owner_client
+        if expected_owner_id is not None and (not isinstance(expected_owner_id, str) or not expected_owner_id.strip()):
+            raise ValueError("expected_owner_id must be a nonempty directory worker ID")
+        self._expected_owner_id = expected_owner_id
         if rh2d_mode not in ("staged", "auto", "required"):
             raise ValueError("rh2d_mode must be staged, auto or required")
         if device_read_provider is not None and not callable(
@@ -779,6 +784,9 @@ class HiSparseStore:
         if type(durable) is not bool:
             raise TypeError("durable must be bool")
         self.durable = durable
+        self._native_nx_batch = os.getenv("HISPARSE_NATIVE_NX_BATCH") == "1"
+        self._private_data_receipts = not durable and os.getenv("HISPARSE_PRIVATE_DATA_RECEIPT") == "1"
+        self._data_receipt = False
         self._claim_registry = None
         self._scope = "hs1." + _identifier(namespace) + (".p" if durable else ".m")
         self._journal = (_CandidateJournal(candidate_journal_dir, self._scope, self._writer)
@@ -907,7 +915,7 @@ class HiSparseStore:
                         ref = ObjectRef.from_dict(record["ref"])
                         self._check_ref(ref)
                         target = ref.key
-                    self._delete_existing([target, self._key("receipt", op_id)])
+                    self._delete_existing(self._payload_keys(op_id, target))
                     self._delete_existing([intent])
 
     def begin_write(self, op_id, size):
@@ -919,21 +927,18 @@ class HiSparseStore:
             self._window.release(size)
             raise
 
+    def _payload_keys(self, op_id, target):
+        return [target] if self._data_receipt else [target, self._key("receipt", op_id)]
+
     def _commit_bytes(self, op_id, data):
-        profile = self._profile
-        start = perf_counter_ns() if profile else 0
+        if self._profile:
+            return self._commit_group({op_id: data}, None, batch=False)[0]
         ref = self._ref(op_id, _digest(data), data.nbytes)
-        hashed = perf_counter_ns() if profile else 0
         record = _encode({"type": "object", "ref": ref.to_dict()})
         self._checked_bytes(self._key("intent", op_id), record)
-        sending = perf_counter_ns() if profile else 0
         self._writer.set_immutable(ref.key, data, durable=self.durable)
-        received = perf_counter_ns() if profile else 0
-        self._checked_bytes(self._key("receipt", op_id), record)
-        if profile:
-            metadata_ns = (sending - hashed) + (perf_counter_ns() - received)
-            profile.add(commits=1, committed_bytes=ref.size, write_checksum_ns=hashed - start,
-                        write_owner_ns=received - sending, write_metadata_ns=metadata_ns)
+        if not self._data_receipt:
+            self._checked_bytes(self._key("receipt", op_id), record)
         return ref
 
     def commit(self, write):
@@ -966,18 +971,71 @@ class HiSparseStore:
         finally:
             self._window.release(view.nbytes)
 
-    def _write_group(self, entries, executor, *, verify):
-        write = self._writer.set_immutable
-        if executor is None or len(entries) == 1:
-            for key, data in entries:
-                write(key, data, durable=self.durable)
+    @staticmethod
+    def _timed_set(ticket, write, args, durable):
+        ticket.append(perf_counter_ns())
+        try:
+            write(*args, durable=durable)
+        finally:
+            ticket.append(perf_counter_ns())
+
+    def _write_group(self, entries, executor, stage, samples):
+        many = len(entries) > 1
+        requested = many and self._native_nx_batch
+        native = requested and getattr(self._writer, "supports_immutable_batch", False) is True
+        if native:
+            write = self._writer.set_immutable_batch
+            # Keep owner RPCs overlapped when the caller supplies a publication pool.
+            chunk = min(4, max(1, len(entries) // 2)) if executor is not None else len(entries)
+            tasks = ((entries[i:i + chunk],) for i in range(0, len(entries), chunk))
         else:
-            # Drain every submitted operation before releasing the window, even on partial submission.
-            with ExitStack() as drain:
-                for key, data in entries:
-                    future = executor.submit(write, key, data, durable=self.durable)
-                    drain.callback(future.result)
-        if verify:
+            write = self._writer.set_immutable
+            tasks = entries
+        profile = samples is not None
+        if profile:
+            prefix = "write_" + stage
+            tickets = []
+            calls = keys = 0
+            start = perf_counter_ns()
+        parallel = many and executor is not None
+        try:
+            if parallel:
+                # Drain every submitted operation before releasing its source window.
+                with ExitStack() as drain:
+                    for args in tasks:
+                        if profile:
+                            ticket = [perf_counter_ns()]
+                            future = executor.submit(self._timed_set, ticket, write, args, self.durable)
+                            tickets.append(ticket)
+                            calls += 1
+                            keys += len(args[0]) if native else 1
+                        else:
+                            future = executor.submit(write, *args, durable=self.durable)
+                        drain.callback(future.result)
+            else:
+                for args in tasks:
+                    if profile:
+                        calls += 1
+                        keys += len(args[0]) if native else 1
+                    write(*args, durable=self.durable)
+        finally:
+            if profile:
+                elapsed = perf_counter_ns() - start
+                samples[prefix + "_set_ns"] = elapsed
+                samples[prefix + "_set_calls"] = calls
+                samples[prefix + "_set_keys"] = keys
+                if native:
+                    samples["write_native_batch_calls"] += calls
+                elif requested:
+                    samples["write_native_fallback_groups"] += 1
+                samples["write_queue_ns"] += sum(t[1] - t[0] for t in tickets if len(t) == 3)
+                samples["write_task_ns"] += (sum(t[2] - t[1] for t in tickets if len(t) == 3)
+                                             if parallel else elapsed)
+        if stage == "data":
+            return
+        if profile:
+            start = perf_counter_ns()
+        try:
             values = self._writer.get([key for key, _ in entries])
             if len(values) != len(entries):
                 raise RuntimeError("incomplete immutable record read-back")
@@ -986,25 +1044,43 @@ class HiSparseStore:
                     raise RuntimeError("immutable record disappeared after write")
                 if actual != expected:
                     raise CommitConflict(f"immutable record conflict: {key}")
+        finally:
+            if profile:
+                samples[prefix + "_verify_ns"] = perf_counter_ns() - start
+                samples[prefix + "_verify_calls"] = 1
 
-    def _commit_group(self, pending, executor):
+    def _commit_group(self, pending, executor, *, batch=True):
         profile = self._profile
+        samples = Counter() if profile else None
         start = perf_counter_ns() if profile else 0
         refs = [self._ref(op_id, _digest(data), data.nbytes) for op_id, data in pending.items()]
         hashed = perf_counter_ns() if profile else 0
         records = [_encode({"type": "object", "ref": ref.to_dict()}) for ref in refs]
         intents = [(self._key("intent", op_id), record) for op_id, record in zip(pending, records)]
-        self._write_group(intents, executor, verify=True)
-        sending = perf_counter_ns() if profile else 0
-        self._write_group([(ref.key, pending[ref.op_id]) for ref in refs], executor, verify=False)
-        received = perf_counter_ns() if profile else 0
-        receipts = [(self._key("receipt", op_id), record) for op_id, record in zip(pending, records)]
-        self._write_group(receipts, executor, verify=True)
+        if not self._data_receipt:
+            receipts = [(self._key("receipt", op_id), record) for op_id, record in zip(pending, records)]
         if profile:
-            profile.add(commits=len(refs), committed_bytes=sum(ref.size for ref in refs),
-                        write_checksum_ns=hashed - start, write_owner_ns=received - sending,
-                        write_metadata_ns=(sending - hashed) + (perf_counter_ns() - received),
-                        write_batch_groups=1, write_batch_verify_calls=2)
+            samples["write_checksum_ns"] = hashed - start
+            samples["write_metadata_prepare_ns"] = perf_counter_ns() - hashed
+        try:
+            self._write_group(intents, executor, "intent", samples)
+            sending = perf_counter_ns() if profile else 0
+            self._write_group([(ref.key, pending[ref.op_id]) for ref in refs], executor, "data", samples)
+            received = perf_counter_ns() if profile else 0
+            if not self._data_receipt:
+                self._write_group(receipts, executor, "receipt", samples)
+        except BaseException:
+            if profile:
+                profile.add(write_failed_groups=1, **samples)
+            raise
+        if profile:
+            samples["write_metadata_ns"] = (sending - hashed) + (perf_counter_ns() - received)
+            samples["write_owner_ns"] = received - sending
+            if batch:
+                samples.update(write_batch_groups=1, write_batch_verify_calls=1 if self._data_receipt else 2)
+            if self._data_receipt:
+                samples["write_data_receipts"] = len(refs)
+            profile.add(commits=len(refs), committed_bytes=sum(ref.size for ref in refs), **samples)
         return refs
 
     def put_batch(self, items, *, executor=None):
@@ -1393,8 +1469,11 @@ class HiSparseStore:
     def private_request(self, request_secret=None):
         restoring = request_secret is not None
         if not restoring:
-            request_secret = uuid.uuid4().hex
-        scope = self._key("private", request_secret)
+            request_secret = ("dr1-" if self._private_data_receipts else "") + uuid.uuid4().hex
+        data_receipt = isinstance(request_secret, str) and bool(_DATA_RECEIPT_SECRET.fullmatch(request_secret))
+        if isinstance(request_secret, str) and re.match(r"dr[0-9]+-", request_secret) and not data_receipt:
+            raise ValueError("unsupported private request secret version")
+        scope = self._key("private-d1" if data_receipt else "private", request_secret)
         private = _PrivateStore(self, scope)
         if restoring:
             fence, retired = self._owner_records(private._fence_key, private._retired_key)
@@ -1414,13 +1493,20 @@ class HiSparseStore:
 
 class _PrivateStore(HiSparseStore):
     def __init__(self, parent, scope):
+        prefix, _, suffix = scope.rpartition(".") if isinstance(scope, str) else ("", "", "")
+        data_receipt = prefix == parent._scope + ".private-d1"
+        if (not _DIGEST.fullmatch(suffix) or (data_receipt and parent.durable)
+                or (not data_receipt and prefix != parent._scope + ".private")):
+            raise ValueError("handoff references a different namespace or unsupported private format")
         super().__init__(parent._reader, parent.window_bytes, owner_client=parent._writer,
                          namespace=scope, durable=parent.durable, rh2d_mode=parent.rh2d_mode,
                          device_read_provider=parent._device_read_provider,
-                         host_cache_provider=parent._host_cache_provider)
+                         host_cache_provider=parent._host_cache_provider, expected_owner_id=parent._expected_owner_id)
         self._window = parent._window
         self._reads = parent._reads
         self._profile = parent._profile
+        self._data_receipt = data_receipt
+        self._native_nx_batch = parent._native_nx_batch
         self._parent = parent
         self._source_scope = scope
         self._sealed_ticket = None
@@ -1568,6 +1654,39 @@ class _PrivateStore(HiSparseStore):
             raise CommitConflict("intent does not match the private operation")
         return ref
 
+    def _confirm_payloads(self, refs):
+        owner = self._expected_owner_id
+        confirmed = True
+        for ref, (size, workers) in zip(refs, self.locations(refs)):
+            if size == 0 or not workers:
+                confirmed = False
+            elif size != ref.size:
+                raise CommitConflict("private payload length differs from immutable intent")
+            elif owner is not None and owner not in workers:
+                raise RuntimeError("private payload is missing from the fixed owner")
+        return confirmed
+
+    def query_commit(self, op_id):
+        if not self._data_receipt:
+            return super().query_commit(op_id)
+        record, = self._owner_records(self._key("intent", op_id))
+        if record is None:
+            return None
+        ref = self._private_intent_ref(op_id, record)
+        return ref if self._confirm_payloads([ref]) else None
+
+    def _confirm_handoff(self, refs):
+        kind = "intent" if self._data_receipt else "receipt"
+        for offset in range(0, len(refs), 1000):
+            chunk = refs[offset:offset + 1000]
+            keys = [self._key(kind, ref.op_id) for ref in chunk]
+            records = self._owner_records(*keys) if self._data_receipt else self._read_records(keys)
+            for ref, record in zip(chunk, records):
+                if record != {"type": "object", "ref": ref.to_dict()}:
+                    raise ValueError("handoff contains an unconfirmed private shard")
+            if self._data_receipt and not self._confirm_payloads(chunk):
+                raise ValueError("handoff contains an unconfirmed private payload")
+
     def _discard(self, op_id, expected=None):
         if op_id in self._active:
             raise BufferError("private object still has active accesses")
@@ -1579,7 +1698,7 @@ class _PrivateStore(HiSparseStore):
             ref = self._private_intent_ref(op_id, record)
             if expected is not None and ref != expected:
                 raise CommitConflict("ref does not match the private operation")
-            self._delete_existing([ref.key, self._key("receipt", op_id)])
+            self._delete_existing(self._payload_keys(op_id, ref.key))
             self._delete_known([intent])
         self._ops.discard(op_id)
 
@@ -1597,7 +1716,7 @@ class _PrivateStore(HiSparseStore):
             if record is None:
                 continue
             ref = self._private_intent_ref(op_id, record)
-            targets.extend((ref.key, self._key("receipt", op_id)))
+            targets.extend(self._payload_keys(op_id, ref.key))
             live_intents.append(intent)
         # Keep intents available to a retry until every payload and receipt has been removed.
         if targets:
@@ -1673,10 +1792,7 @@ class PrivateRequest:
             if existing is not None and existing != reservation:
                 raise CommitConflict("ticket already reserved for different snapshot bytes")
             unique = list(dict.fromkeys(shards.values()))
-            receipts = store._read_records([store._key("receipt", ref.op_id) for ref in unique])
-            for ref, receipt in zip(unique, receipts):
-                if receipt != {"type": "object", "ref": ref.to_dict()}:
-                    raise ValueError("handoff contains an unconfirmed private shard")
+            store._confirm_handoff(unique)
             previous = store._sealed_ticket
             store._sealed_ticket = ticket_hash
             fence = {"state": "sealed", "ticket": ticket_hash, "ops": sorted(store._ops),
@@ -1830,15 +1946,17 @@ class ClaimedHandoff:
             if self.store is not None:
                 return self
             p = self._parent
-            offer, end = p._owner_records(p._key("handoff-offer", self.ticket), p._key("handoff-end", self.ticket))
+            offer, end, reservation = p._owner_records(
+                p._key("handoff-offer", self.ticket), p._key("handoff-end", self.ticket),
+                p._key("handoff-owner", self.ticket))
             if end is not None:
                 raise CommitConflict("handoff already concluded")
             if offer is None:
                 raise KeyError("handoff has no live offer")
             source = offer["source"]
-            if not source.startswith(p._scope + ".private."):
-                raise ValueError("handoff references a different namespace")
             self._source = _PrivateStore(p, source)
+            if reservation != {"source": source, "digest": _digest(_encode(offer))}:
+                raise CommitConflict("handoff offer differs from the owner's reservation")
             shards = {role: ObjectRef.from_dict(record) for role, record in offer["shards"].items()}
             for ref in shards.values():
                 self._source._check_ref(ref)

@@ -36,6 +36,46 @@ using datasystem::object_cache::ObjectClientImpl;
 using datasystem::object_cache::FullParam;
 namespace datasystem {
 namespace {
+constexpr size_t MAX_IMMUTABLE_BATCH_SIZE = 256;
+
+Status SetImmutableEntry(ObjectClientImpl &client, const std::string &key, const py::buffer_info &info, WriteMode mode,
+                         const HostPort &owner, const std::unordered_set<std::string> &dependencies)
+{
+    TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
+    StringView bytes(reinterpret_cast<const char *>(info.ptr), info.size);
+    auto access = AccessRecorder::Object(AccessRecorderKey::DS_KV_CLIENT_SET);
+    auto rc = client.SetImmutableOnWorker(key, bytes, mode, owner, dependencies);
+    access.ObjectKeyRef(key).WriteModeProvider([mode] { return static_cast<int>(mode); })
+        .Existence(static_cast<int>(ExistenceOpt::NX)).Result(rc).DataSize(info.size).Record();
+    return rc;
+}
+
+std::vector<Status> SetImmutableBatch(ObjectClientImpl &client, const std::vector<std::string> &keys,
+                                      const std::vector<py::buffer> &values, WriteMode mode, const std::string &host,
+                                      int port)
+{
+    if (keys.empty() || keys.size() > MAX_IMMUTABLE_BATCH_SIZE || keys.size() != values.size()) {
+        throw py::value_error("Invalid fixed-owner immutable batch size");
+    }
+    std::vector<py::buffer_info> buffers;
+    buffers.reserve(values.size());
+    for (const auto &value : values) {
+        auto info = value.request();
+        if (info.ndim != 1 || info.itemsize != 1 || info.strides.front() != 1 || info.size == 0) {
+            throw py::value_error("SetImmutableBatch requires nonempty contiguous bytes");
+        }
+        buffers.emplace_back(std::move(info));
+    }
+    std::vector<Status> results;
+    results.reserve(keys.size());
+    const HostPort owner(host, port);
+    py::gil_scoped_release release;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        results.emplace_back(SetImmutableEntry(client, keys[i], buffers[i], mode, owner, {}));
+    }
+    return results;
+}
+
 constexpr char K_MSETTX_DEPRECATED_MSG[] = "MSetTx is a deprecated API and is no longer supported.";
 
 ConnectOptions BuildKvConnectOptions(const std::string &host, int32_t port, int32_t connectTimeoutMs,
@@ -296,15 +336,10 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
                  if (info.ndim != 1 || info.itemsize != 1 || info.strides.front() != 1) {
                      throw py::value_error("SetImmutable requires contiguous bytes");
                  }
-                 StringView bytes(reinterpret_cast<const char *>(info.ptr), info.size);
                  py::gil_scoped_release release;
-                 TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
-                 auto access = AccessRecorder::Object(AccessRecorderKey::DS_KV_CLIENT_SET);
-                 auto rc = client.SetImmutableOnWorker(key, bytes, mode, HostPort(host, port), dependencies);
-                 access.ObjectKeyRef(key).WriteModeProvider([mode] { return static_cast<int>(mode); })
-                     .Existence(static_cast<int>(ExistenceOpt::NX)).Result(rc).DataSize(info.size).Record();
-                 return rc;
+                 return SetImmutableEntry(client, key, info, mode, HostPort(host, port), dependencies);
              })
+        .def("SetImmutableBatch", &SetImmutableBatch)
         .def("ChangeReferences",
              [](ObjectClientImpl &client, const std::vector<std::string> &keys, bool increase) {
                  py::gil_scoped_release release;
