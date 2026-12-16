@@ -63,7 +63,7 @@ for record in Path(candidate_journal_dir).glob("*.candidate.json"):
 
 每次对象写入依次记录不可变意图、载荷、完成收据，同一 op_id 绑定一个摘要和长度。`publish_manifest` 核对所有角色的收据，经 native NX 将清单和 nested keys 一起交给 master。并发生产等价前缀时返回胜出的引用。不同内容或同一 op_id 对应不同意图会抛出 `CommitConflict`。用 `required_roles` 传入框架本次模型的完整角色集合。
 
-`query_commit(op_id)` 返回确认收据，目录中尚无收据时返回 `None`。若提交应答遗失，保留源数据，先查询，再按原操作和原内容重试。清单条件发布与其操作收据是两次原生写入，期间其他请求已经可以读取完整清单。
+默认三键协议下，`query_commit(op_id)` 返回已确认的引用或清单，目录中尚无收据时返回 `None`。若提交应答遗失，保留源数据，先查询，再按原操作和原内容重试。清单条件发布与其操作收据是两次原生写入，期间其他请求已经可以读取完整清单。
 
 `durable=True` 为数据、意图、清单和收据选择同步 `WRITE_THROUGH_L2_CACHE`，需要 owner 配置可写的 L2 后端；默认内存模式的恢复能力依赖存活的 worker 副本。两种模式用独立键域。读取时重新核对长度和 SHA-256，相同不可变对象的并发读者共享一次校验和物化。
 
@@ -146,6 +146,63 @@ with ExitStack() as held:
 
 先对比同一流量下专用完成线程的自愿切换、CPU 时间、唤醒至运行延迟和应用尾时延，同时记录空闲开销。整个进程的切换数除以墙钟时间得到每秒切换数，除以 task-clock 得到每 CPU 秒切换数。单凭汇总值无法将所有唤醒归因给完成线程。实际选择需兼顾完成延迟与 CPU。
 
+## 缩短私有历史页的发布路径
+
+两个开关独立，均默认关闭。在创建 `HiSparseStore` 前设置环境变量。先固定布局、每页字节数、写者数量、窗口、目录 owner、客户端和同一条请求轨迹，分别测试全关、只开其一、同时开启。共享前缀和同步持久化继续保留 intent、数据、receipt 三类对象。
+
+| 开关 | 适用范围 | 可以减少的工作 | 完成边界 |
+| --- | --- | --- | --- |
+| `HISPARSE_PRIVATE_DATA_RECEIPT=1` | 新建的非持久化私有请求，包括逐行 `commit`、`put` 和 `put_batch` | 每个对象省一次 receipt NX、每组省一次 receipt 读回及其清理 | 各键 intent 已逐字节核对，数据已成功在固定 owner 完成不可变写入 |
+| `HISPARSE_NATIVE_NX_BATCH=1` | `put_batch` 每个阶段的多键组 | 一组共享参数转换和一次 GIL 释放，减少 Python 调度 | 每个键在 C++ 仍单独调用 `SetImmutableOnWorker`，保留 NX、固定 owner、操作截止时间和逐键状态 |
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+from yr.datasystem.hisparse import HiSparseStore
+
+store = HiSparseStore(reader, 64 << 20, owner_client=writer, namespace=epoch,
+                      expected_owner_id=owner_id, profile=True)
+request = store.private_request()
+with ThreadPoolExecutor(max_workers=4) as writers:
+    refs = request.put_batch([("layer-0", page0), ("layer-1", page1)], executor=writers)
+placements = request.store.locations(refs)
+assert all(size == ref.size and owner_id in ids
+           for ref, (size, ids) in zip(refs, placements))
+# 读租、网络访问和设备任务均结束后再回收。
+request.close(batch_size=64)
+samples = store.profile_snapshot()
+```
+
+`owner_id` 通过固定连接向目标 worker 单独写新探针，从目录读取唯一非空位置得到。不同基线可能返回集群 ID 或通告端点。不要从连接地址拼接 ID。重建集群后重新探测。指定 `expected_owner_id` 时，新私有格式的未知完成查询和 P/D 封存还会核对位置包含该值。未指定时只要求目录存在副本，验收仍应在首次跨节点读前逐项核对目标位置。位置查询需要目录读取权限。
+
+### 两键私有协议与失败恢复
+
+1. 先按操作 ID 条件写入 intent，记录包含键、长度、SHA-256 和持久化策略的完整 `ObjectRef`。同一组全部 intent 读回一致才允许写载荷，任何冲突都阻止本组进入数据阶段。数据键同时绑定操作 ID、长度和摘要。
+2. 数据对象为该私有操作的完成凭据。写入结果不明时，保存原始 secret、操作 ID 和源字节，调用 `request.store.query_commit(op_id)`。SDK 在写入端读取 intent，检查引用作用域，再查目录大小和副本位置。缺少 intent、载荷或副本时返回 `None`，此时仍可能有操作在途。长度冲突、目录回复不完整、指定 owner 缺失和 RPC 错误均向上抛出。仅可用相同 ID 和相同内容重放。元数据确认不重新读取整份载荷，实际消费仍校验内容摘要。
+3. 新请求的 secret 带 `dr1-` 标记，使用独立的 `private-d1` 作用域。恢复和接收 P/D 交接均按保存的版本识别，切换开关不会改写既有请求。旧版随机 secret 保持三键格式。持久化会话拒绝新格式。部署顺序为先升级所有读者、交接双方和回收程序的 Python SDK，再启用生产端。回滚时先停止产生新格式请求，排空并清理已有请求后再回退 SDK。
+4. `seal_handoff` 对每份去重后的分片核对 intent 和目录，再封存原有 fence、快照和依赖。领取方在抢占 gate 前核对来源作用域、预约记录和快照摘要。ACK 或取消成功并排空后才回收。释放时先删数据，后删 intent。部分失败重试同一清单。未封存就崩溃的请求需要外部保存完整操作 ID 清单，重连只恢复键空间，不能自动发现所有待回收对象。
+
+### 固定 owner 的 Python 批量接口
+
+`KVClient.set_immutable_batch(entries, *, durable=False)` 接收 1 至 256 个互异的 `(key, buffer)`，每个 buffer 为非空连续字节。原始缓冲区可变时先固定快照。成功返回 `None`，部分写入或未知结果时抛出异常。错误结果按输入索引报告。该接口没有跨键事务，也不自动比较已存在的数据，HiSparse 通过 intent 读回保证操作身份。依赖清单仍走带 dependencies 的单键接口。
+
+需使用同一版本原生客户端构建新的 `libds_client_py.so`。已有 worker 和传输协议无需增加 RPC。通过 `writer.supports_immutable_batch` 检查绑定能力。旧绑定在提交前按单键 NX 执行，已提交的失败批次交给上层对账。普通 MSet 缺少本路径所需的固定位置和逐项条件写保证。给 `put_batch` 传入调用方维护的线程池时，SDK 在阶段内按小组并发，等待所有已提交任务完成后再归还窗口。无执行器时按序处理。写者多时应比较 CPU 开销、排队与吞吐，避免堆叠等量并发。
+
+### 分段计时与核验
+
+`profile=True` 后按阶段读取 `store.profile_snapshot()` 的累计增量。缺失字段表示该路径未执行。失败组保留已到达阶段的计数，成功的组数和字节数另计。
+
+| 指标 | 含义与核对方式 |
+| --- | --- |
+| `write_checksum_ns`、`write_metadata_prepare_ns` | SHA-256 与引用装配、元数据编码和键构造 |
+| `write_{intent,data,receipt}_set_ns`、`_set_calls`、`_set_keys` | 各阶段写提交至排空的墙钟时长、SDK 调用数和提交键数。并发时按已提交任务统计，实际 RPC 需核对 native 访问日志 |
+| `write_{intent,receipt}_verify_ns`、`_verify_calls` | 批量 GET 与逐项比较用时、次数 |
+| `write_queue_ns`、`write_task_ns` | 各任务排队与执行时间之和。两者可重叠，不能与阶段墙钟相加。串行时排队为零 |
+| `write_native_batch_calls`、`write_native_fallback_groups` | 原生批量调用数、请求原生接口但绑定缺失的阶段组数 |
+| `write_data_receipts`、`write_failed_groups` | 成功的两键操作数、失败的提交组数 |
+| `commits`、`committed_bytes`、`write_metadata_ns`、`write_owner_ns` | 成功确认的对象与字节、成功组元数据和数据阶段墙钟总量。重放也计入提交量 |
+
+例如 8 个不同操作的一次无重试整组提交，三键路径应为 24 个 SET 键和 2 次校验 GET，两键路径为 16 个 SET 键和 1 次校验 GET。打开原生聚批且无执行器时，对应 3 次和 2 次 Python 到原生批量调用。该差值不等于线上加速比。历史发布、持续 decode 新增行、P/D 与回收需分别取差值，并同时报告阶段墙钟、CPU、p99、失败组数和实际读写键数。
+
 ## 生命周期
 
 - 共享页采用 TTL=0。清单的 nested keys 保留分片间的关系；`retain` 在本机注册会话取得额外的全局引用，同时验证必需分片存在。跨模块传递只读 `LogicalRef`，最后一个逻辑使用者调用 `release()`；失败后用同一个 handle 重试。物理 pin 独立于逻辑引用。
@@ -195,3 +252,5 @@ new_owner.close()
 在安装与源码匹配的 SDK 后，于仓库根目录执行 `python -m unittest discover -s tests/python -p test_hisparse.py -v`。该测试使用受控 KV fixture 检查失去提交应答、容量耗尽、并发条件写、取消订阅和回收重试。
 
 仓库现有 Python 用例的 worker 配置生成后，从项目的 Python 测试工作目录运行 `python -m unittest test_kv_cache_client.TestKVClientMethods.test_hisparse_immutable_owner_and_nested_refs -v`。此用例经过 native client、worker 和 master，验证位置、重复提交及释放逻辑引用后的再次取回。
+
+新增的 `python -m unittest test_kv_cache_client.TestKVClientMethods.test_hisparse_fixed_owner_batch_and_private_receipts -v` 需要重新构建对应版本原生绑定，检查批量参数、同键重放、冲突阻断、目录确认和读取字节。
