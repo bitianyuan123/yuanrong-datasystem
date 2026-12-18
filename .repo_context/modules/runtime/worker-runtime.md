@@ -1,5 +1,17 @@
 # Worker Runtime
 
+## Immutable object interval reads
+
+- The worker preserves the original byte offsets through Get. A range request must use
+  `skipAddLocation` for QueryMeta to avoid an inline full object and speculative replica registration.
+  Only complete SHM can be advertised as a copy. An incomplete object is never a directory location.
+- Partial reads bypass the URMA whole-object gather layout, including zero-offset short reads.
+  The ordinary per-object transfer must honor the requested offset and size. Whole-object batches
+  retain aggregation. The native client cannot negotiate this behavior with old workers.
+- Check `WorkerOcServiceGetImpl::ProcessObjectsNotExistInLocal`, `CanUpdateCopyMeta`, and the
+  worker-to-worker gather eligibility checks together. Exercise disjoint nonzero ranges followed
+  by a whole-object read with the owner also hosting the master. Check locations after each step.
+
 ## Scope
 
 - Paths:

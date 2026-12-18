@@ -795,8 +795,13 @@ Status WorkerOcServiceGetImpl::ProcessObjectsNotExistInLocal(const std::set<Read
 
     point.RecordAndReset(PerfKey::WORKER_PROCESS_NOT_EXISTS_COPY_IDS);
     std::vector<std::string> needRemoteGetObjects;
-    std::transform(lockedEntries.begin(), lockedEntries.end(), std::back_inserter(needRemoteGetObjects),
-                   [](const auto &kv) { return kv.first.objectKey; });
+    needRemoteGetObjects.reserve(lockedEntries.size());
+    bool hasReadRanges = false;
+    for (const auto &item : lockedEntries) {
+        const auto &key = item.first;
+        needRemoteGetObjects.emplace_back(key.objectKey);
+        hasReadRanges = hasReadRanges || key.readOffset != 0 || key.readSize != 0;
+    }
 
     point.RecordAndReset(PerfKey::WORKER_PROCESS_NOT_EXISTS_QUERY_META);
     Timer queryMetaTimer;
@@ -807,8 +812,9 @@ Status WorkerOcServiceGetImpl::ProcessObjectsNotExistInLocal(const std::set<Read
     if (traceEnabled) {
         Trace::Instance().AddLatencyTick(LatencyTickKey::WORKER_QUERYMETA_START);
     }
-    Status result =
-        QueryMetadataFromMaster(needRemoteGetObjects, subTimeout, queryMetaResult, !request->NoQueryL2Cache());
+    // QueryMeta may inline a whole object and register an in-flight replica on the requester.
+    Status result = QueryMetadataFromMaster(needRemoteGetObjects, subTimeout, queryMetaResult,
+                                            !request->NoQueryL2Cache(), /*skipAddLocation=*/hasReadRanges);
     if (traceEnabled) {
         Trace::Instance().AddLatencyTick(LatencyTickKey::WORKER_QUERYMETA_END);
     }

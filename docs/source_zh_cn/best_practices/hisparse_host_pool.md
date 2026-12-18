@@ -1,6 +1,6 @@
 # HiSparse 主机内存池的读写与回收
 
-此版本以 `abbfde3b6` 和 UMDK 25.12.0-B089 为基线。Python 页对象、清单、收据和交接协议与配套开发分支相同，两个版本使用相同的对象键和序列化格式。reader 和 owner 均显式配置 host、port。旧 SDK 的 owner 使用 `enable_cross_node_connection=False` 固定连接；服务发现或可切换到备节点的写客户端均不能执行条件写。旧 SDK 的 `read(ReadParam)` 可取连续字节片段，本实现使用整页 `get_read_only_buffers` 保活对象并校验摘要。
+此版本以 `abbfde3b6` 和 UMDK 25.12.0-B089 为基线。Python 页对象、清单、收据和交接协议与配套开发分支相同，两个版本使用相同的对象键和序列化格式。reader 和 owner 均显式配置 host、port。旧 SDK 的 owner 使用 `enable_cross_node_connection=False` 固定连接；服务发现或可切换到备节点的写客户端均不能执行条件写。默认路径使用整页 `get_read_only_buffers` 保活对象并校验摘要。按需读取需要两侧 worker 和客户端同时升级。
 
 HiSparse 对象沿用主线的 `hs1.<摘要>...` 键格式。历史 SDK 的对象键校验允许分段点号，保留 255 字节上限，同时拒绝路径分隔符、单独的 `.` 与 `..` 以及租户分隔符 `$`。NX 会逐项校验清单依赖。worker 仍依据认证身份构造租户命名空间，客户端无需翻译逻辑引用。
 
@@ -27,6 +27,94 @@ with store.retain(prefix_key) as page:
 `set_immutable` 向指定 worker 发一次 NX 发布，转发相同凭据、写模式和依赖键。该 worker 不可用时此次调用失败；调用方可以使用原 op_id 重试。集群随后仍可迁移数据。`store.locations(refs)` 逐项返回对象大小和数据副本的目录标识。B089 的 master 记录通告地址，worker 在返回 `GetObjMetaInfo` 时将其转换成集群分配的 worker ID；较新版直接返回通告端点。历史客户端依赖 worker ID 查询路由，此移植保留其公共接口。
 
 双机验收时，在每台显式固定连接的 worker 上分别写入新的本地探针，读取目录并核对对象长度。要求每个探针只有一个非空标识，两个 worker 的标识相异。随后验证全新对象在首次跨节点读取前只登记了目标 owner 的标识。重建集群后重新识别两个节点。启用租户认证时查询位置需要有元数据读取权限的 AK/SK。传输介质通过 native transport 指标核验。
+
+## 按需读取并独立校验 KV 片段
+
+原有逻辑页和整对象提交规则保持不变。以每页 64 个 token 为例，框架先按 `divmod(token_id, 64)` 找到逻辑页和行号，再按布局将需要的行、平面、量化参数转换为对象内字节区间。准入时持有的角色映射给出完整的 `ObjectRef`，后续读取沿用该版本。稀疏读取只改变读出的字节范围和缓冲区寻址。
+
+### 写入格式与升级
+
+- `HiSparseStore(..., sparse_chunk_bytes=N)` 优先于环境变量 `HISPARSE_SPARSE_CHUNK_BYTES`。默认值 0 沿用原写入格式。启用时 N 为 1 到 `2**63 - 1` 之间的整数字节数，支持按 576 B 等实际行步长分块。长度不超过 N 的对象继续使用原格式。长对象的实际分块大小从 N 开始按倍数 2 增大，直到块数不超过 4096。
+- `sparse_index_max_bps` 优先于 `HISPARSE_CHUNK_INDEX_MAX_BPS`，默认 0 不限制表占比。传入 1 至 10000 的整数，以万分比限制**每个对象单份 Base64 摘要表**的大小。此预算不含字段名、键、其余元数据及多份记录中的重复写入。仅设置预算不会启用分块。私有请求沿用创建时父 store 的两个参数，恢复后按已保存的引用读取，重放写入时保持相同的分块与预算设置。
+- 新对象的 `digest` 仍是整对象 SHA-256。写者还计算每个块的 SHA-256，尾块取实际长度。`ObjectRef.to_dict()` 额外携带实际 `chunk_bytes` 和按源顺序拼接的 `chunk_digests`，每块 32 B，序列化为 Base64。`data2` 键将对象长度、整页摘要、块大小和摘要表绑定到该版本。接收方用 `ObjectRef.from_dict()` 解析，SDK 按租户会话、作用域和不可变键校验引用。摘要表无需额外对象、逐块目录查询或独立回收。清单、收据和交接记录会增大，应同时评估发布耗时、元数据和读放大。
+- 先更新所有相关 worker、原生客户端、Python 绑定和读写及离线清理程序。B089 原有 `read(ReadParam)` 不能证明批量 URMA 偏移正确。两版都要求新的 `ReadIntervals` 绑定，主线还要求本地 worker 路由。`supports_read_intervals()` 只探测客户端。上线前用至少两个对象的不同非零偏移验证跨节点读，再启用写入与稀疏读策略。
+- 新 SDK 可混读两种格式，写开关为 0 也能读已有分块对象。旧 SDK 无法解释新增字段。新实验使用独立 namespace 并固定同一操作的写配置，重试时更改格式会产生冲突。回退时先切回整页读取并保留新版 SDK，待在途读写和交接排空、完成旧命名空间回收后再降级。共享发布仍以实际胜出的清单为准。
+
+### 在校验表和读取字节之间取舍
+
+设载荷长为 S、实际块宽为 C、块数为 K。K 等于 `ceil(S/C)`，单份表长为 `4 × ceil(32 × K / 3)` 字节。SDK 按 4096 块上限及表长预算选择满足条件的最小 `C = N × 2^m`。若连两块的表都放不下，写入沿用原整对象格式。读者始终按引用中的实际块宽选择和校验区间。
+
+例如每页 64 行，每行 576 B，设置 `sparse_chunk_bytes=576` 时，读取孤立一行的最小载荷和写入校验表随预算一起变化。下表为字节数推算，实际网络传输与时延还受批次和缓存命中影响。
+
+| 预算参数 | 实际块宽 | 块数 | 单份 Base64 表 | 孤立一行的最小读取量 |
+| --- | --- | --- | --- | --- |
+| 0（不限制） | 576 B | 64 | 2732 B | 576 B |
+| 500（5%） | 1152 B | 32 | 1368 B | 1152 B |
+| 100（1%） | 4608 B | 8 | 344 B | 4608 B |
+| 10（0.1%） | 整对象 | 无表 | 0 B | 36864 B |
+
+选型时固定请求轨迹，一并查看写入阶段的 `write_record_bytes`、耗时、读阶段的 `materialized_bytes` 和端到端 p99。按各阶段差分统计，避免将历史页首次发布的开销重复计入每个 decode 步骤。
+
+### 读接口与紧凑地址
+
+`store.sparse_read_granularity(ref)` 给出该引用可用的块大小，无摘要表或 reader 缺少能力时返回 0。`acquire_sparse_reads` 接受有序的 `(ref, [(源字节偏移, 字节数), ...])`，按输入对象顺序返回独立租约和本次统计。每项区间列表非空，长度为正，区间不能越界。SDK 排序、求并集、向外按块对齐，再合并相邻范围。数据缺失、短读、校验错误或无权访问时调用失败，释放本调用的全部租约。未选中块在以后访问时校验。
+
+以下用 8 B 小块展示寻址。生产分块应使用真实布局与负载测量。
+
+```python
+sparse = HiSparseStore(reader, 1 << 20, owner_client=owner, namespace=compatibility_id + ".sparse",
+                       sparse_chunk_bytes=8, sparse_index_max_bps=0)
+ref = sparse.put("example.1", bytes(range(64)))
+leases, stats = sparse.acquire_sparse_reads([(ref, [(3, 2), (34, 2)])])
+with leases[0] as lease:
+    packed_start = 0
+    for source_start, length in lease.ranges:
+        if source_start <= 34 and 36 <= source_start + length:
+            pos = packed_start + 34 - source_start
+            assert bytes(lease.view[pos:pos + 2]) == bytes([34, 35])
+            break
+        packed_start += length
+    else:
+        raise RuntimeError("missing KV bytes")
+```
+
+区间读可用时 `lease.ranges == ((0, 8), (32, 8))`，源偏移 34 对应 `lease.view` 偏移 10。整页路径返回 `((0, 64),)`，源偏移 34 仍映射到 34。每个读取跨度须完全落在一个已返回区间内。单区间直接持有原生只读缓冲区，多区间在校验后按升序拼接。多区间新读需同时预留原生载荷和紧凑输出，返回前释放临时预算。窗口不足由调用者拆批或重试。并发读取同一不可变版本、同一对齐范围可共享底层读取，各自独立释放。持续持有租约直到 H2D 或 URMA 排空。缓存整页时显式请求全长，禁止将片段作为整页登记。
+
+staged 在计算端映射 `lease.view`，RH2D 可由已授权的池端进程持有真实分块引用并重映射源 SGE。设备控制请求中的键、长度和整页摘要用于匹配已授权引用，不能单独重建摘要表。SDK 的区间读只证明提供给调用方的范围与内容，GPU 路径和跨机传输字节需独立验证。
+
+### Worker 和原生绑定
+
+`KVClient.supports_read_intervals()` 只检测本机路由和绑定。reader 连接本机 worker，B089 禁用跨节点客户端路由，较新版本需 `enable_local_cache=True`。池端直通服务在 B 上也要使用本机 reader。调用 `read_intervals([(key, offset, size), ...])` 返回输入顺序的只读缓冲区，缺项、短读、非法范围均失败。返回列表的 `native_calls` 统计绑定调用，不含内部分片与重试。只对不可变对象跨轮组合读取。
+
+区间请求查询目录时携带 `skip_add_location`，防止 master 与 owner 同机时内联整对象或提前登记 A。只有完整 SHM 可以异步登记副本。URMA 整对象聚合拼接包含元数据和对齐填充，含部分读取的批次改用逐对象传输。上线前在两端更新 worker 和 master，并验证跨机非零偏移、多段重复读取、整页补读、目录位置和设备计数。不完整 SHM 仍可能按对象容量预留，不能用 SDK 载荷推导 worker 内存占用。
+
+### 观察和选择粒度
+
+不同对象可合批，每次原生调用最多 10000 项，同键的多个不连续范围分轮。高密度读取、碎片过多、整页预热时可直接使用 `acquire_reads` 或显式全长区间。按源布局统计有效字节，再与下列计数及两端传输计数比较，分别量化块对齐、额外批次、拼接和真实链路开销。
+
+| 本次返回字段 | 口径 |
+| --- | --- |
+| `sparse_selected_bytes` | 每项输入求区间并集后再累计，含整页，若上游已对齐则为对齐后的请求量 |
+| `sparse_pages`、`sparse_ranges` | 走区间读的项数及对齐合并后的区间数，含加入在途读取的项 |
+| `sparse_fallback_pages` | 无分块表、缺后端能力、对齐覆盖整页的项数之和，分项为 `sparse_unindexed_pages`、`sparse_backend_missing_pages`、`sparse_aligned_full_pages`。显式整页不算回退 |
+| `native_calls`、`native_keys`、`materialized_bytes` | 本调用发起的原生批次、区间与整页项数、成功取得的载荷字节。加入在途读取不重复计。原生调用内部的 RPC 拆分、重试及额外物化要另查 |
+| `native_ns`、`checksum_ns`、`sparse_copy_ns`、`sparse_copy_bytes` | 后端调用时间、校验及缓冲处理时间、其中单独剔出统计的多区间拼接时间与字节 |
+
+## 前缀准入和多请求复用
+
+`resolve(page_keys)` 按输入顺序返回角色到 `ObjectRef` 的映射，缺页为 `None`。同一批中的相同页键只查一次目录和清单。每个对象引用含 `key`、`size`、`digest`、`durable` 和 `op_id`。它没有固定数据地址、设备注册或长期读取权限。
+
+需要先检查连续命中、再分配热槽时，用一次准入范围内的只读快照。每个使用者独立取得和释放逻辑引用。示例在同一个上下文内模拟两个请求。
+
+```python
+snapshot = store.resolve_snapshot([prefix_key])
+if snapshot[prefix_key] is not None:
+    with snapshot.retain(prefix_key) as first, snapshot.retain(prefix_key) as second:
+        with store.acquire_read(first["kv"]) as a, store.acquire_read(second["kv"]) as b:
+            assert bytes(a.view) == bytes(b.view)
+```
+
+快照不长期占用 worker 的分片或本机读窗口。`snapshot.retain(key)` 沿用快照内的不可变角色映射，仍经当前 reader 增加全局引用并在同一批目录查询中复查清单和依赖分片。缺页、部分成功、归还失败沿用 `retain` 的错误处理。准入后保存逻辑引用和本地页表，停止使用快照。若先前缺页而本次新发布了该页，应调用 `store.retain(key)` 取得实际胜出的版本。各进程独立解析并持有自己的逻辑引用，不能传递活句柄跨越租户、会话或命名空间轮换。离线清理仍要求全部进程先停止使用旧命名空间。
 
 ## 确认与恢复
 
@@ -85,7 +173,15 @@ provider 应在存储端确认访问权限、对象版本、长度及内容摘�
 
 源租约获取时的 `NotImplementedError` 表示源能力缺失，目标预检时的同一异常表示这次分配不受支持。两处均保证尚无 DMA 入队。调用方归还全部已取得的租约和注册后，`auto` 才能改走本机窗口，`required` 向调用方报告原因。权限、参数、版本和校验失败直接上报。进入 `submit_gather` 后，失败的操作向上返回，禁止在同一目标上自动重放。完成对象若能明确证明全部已提交的 WRITE 均已终止且目标可安全复用，调用方可报告失败并释放租约。超时、未知提交结果及可见性未确认时，继续隔离并持有源与目标，直至确认排空。本次交付提供 SDK 契约与 CPU 回归，现场 B089 及本次较新 DataSystem 原生 reader 均未内置 RTX 4090 D 的此项能力，硬件执行取决于安装的授权 provider。
 
+### 单个目标上的多对象设备读
+
+启用同期支持的 provider 后，`store.device_gather_limit` 返回单批最多能读的对象数量。返回 0 时保留已有单对象租约路径。调用 `store.gather_device_batch(items, destination, stream=stream)` 时，`items` 为同一作用域的非空 `[(ref, spans), ...]`，每个 span 为源字节偏移、目的字节偏移、长度。目标是一维字节视图。框架保留目标和流的所有权并串行化重叠访问。
+
+SDK 校验作用域、已交接分片白名单、范围和目的区间互斥，持有私有请求的读保护，在本地预检失败时逐项归还。通过后调用一次 `provider.gather_verified_device_batch([(key, size, digest, spans), ...], destination, stream=stream)`。provider 负责验证源身份和内容、目标授权、实际分片、设备排空及消费流可见性。只有它同步返回与全部计划匹配的整数总字节数后，SDK 才释放保护。provider 抛错或返回错误总量时抛出 `DeviceGatherDrainError`，保留源保护、目标、流和计划，阻断本会话后续直读。调用方必须隔离未决资源，停止消费，不能回退或重试。进程恢复前需由平台确认设备和远端写入均已停止。
+
 ### 在 B 侧取得可读的源页
+
+`leases, stats = store.acquire_reads_with_stats(refs)` 使用和 `acquire_reads` 相同的授权、窗口和归还规则。成功时只统计本次真正触发的 `native_calls`、`native_keys`、`materialized_bytes`、`native_ns` 和 `checksum_ns`。合并到已有租约的请求不会重复计量。即使有并发调用，也无需相减全局计数器。这些是 SDK 读缓冲和验证的工作量，跨机流量仍须核对传输端计数。
 
 在内存池节点 B 运行源服务，reader 和 writer 均连接 B 本地 worker，并使用与请求相符的租户凭据和 namespace。公开前缀的分片引用取自已确认的页清单。服务先鉴别请求方和其允许读取的页，选择该作用域的 `scoped_owner`。知道对象键或摘要本身不足以取得权限。
 
@@ -113,7 +209,7 @@ B089 在单核 x86 虚拟机以两个独立 worker、两个客户端进程做过
 
 读写预算锁只保护计数，物化锁只保护在途表；多个页的网络 I/O 及哈希均在锁外执行。并发订阅通过 Future 完成通知。ARMv9 上可将推理进程、传输线程池及内存绑定到 GPU PCIe 和主机网口相邻的 NUMA 节点。直接写 `begin_write` 的可写视图可以省去 `put` 对外部可变缓冲区做稳定快照的开销。提交开始后调用方须停止修改该视图。
 
-SDK 窗口只计正在使用的载荷。本机 worker 释放 SHM 引用后可以继续缓存已读的副本；其原生分配上限由 `shared_memory_size_mb` 控制，`eviction_high_watermark_ratio`、`eviction_low_watermark_ratio` 控制后台逐出。部署预算还要包含 owner 的权威副本、SDK 传输池（`fast_transport_mem_size`）、元数据、设备插件 pinned staging 与进程其余内存。做容量验收时分别采 worker 实际 SHM、进程 RSS 和 SDK 高水位。使用 `HiSparseStore(..., profile=True)` 可经 `profile_snapshot()` 获取成功操作的纳秒累计耗时和载荷字节，其中包含读物化、读写摘要、owner 写入和写元数据。私有派生会话共享统计；默认关闭时跳过读时钟和更新统计锁。可用 `ENABLE_PERF` 构建 native perf 点，由 DataSystem 已有 access/transport 记录定位 SET、GET 和实际承载介质。
+SDK 窗口只计正在使用的载荷。本机 worker 释放 SHM 引用后可以继续缓存已读的副本；其原生分配上限由 `shared_memory_size_mb` 控制，`eviction_high_watermark_ratio`、`eviction_low_watermark_ratio` 控制后台逐出。部署预算还要包含 owner 的权威副本、SDK 传输池（`fast_transport_mem_size`）、元数据、设备插件 pinned staging 与进程其余内存。做容量验收时分别采 worker 实际 SHM、进程 RSS 和 SDK 高水位。使用 `HiSparseStore(..., profile=True)` 可经 `profile_snapshot()` 获取成功操作的纳秒累计耗时和载荷字节，其中包含读物化、读写摘要、owner 写入和写元数据。私有派生会话共享统计。默认关闭累计统计，显式返回每批统计的 `acquire_reads_with_stats` 和 `acquire_sparse_reads` 仍测量本次耗时。可用 `ENABLE_PERF` 构建 native perf 点，由 DataSystem 已有 access/transport 记录定位 SET、GET 和实际承载介质。
 
 ### 同一 reader 上合并多个请求的换入
 
@@ -195,10 +291,16 @@ samples = store.profile_snapshot()
 
 流水准入时，在每个请求首次写历史页前调用 `private.store.scope_write_snapshot()` 开始记录，首次返回空字典。历史批次成功排空后保存快照，decode 新增行和异步封页均排空后再取一次，按字段相减取得本请求的 decode 写入开销。它只累计同一个私有句柄中成功提交组的 `write_*` 指标，不回填之前的写入，不混入其他请求、共享写入或失败组。未开启 `profile` 时始终返回空字典。失败和重试分析请同时保留全局快照。
 
-`profile=True` 后按阶段读取 `store.profile_snapshot()` 的累计增量。缺失字段表示该路径未执行。失败组保留已到达阶段的计数，成功的组数和字节数另计。
+`profile=True` 后按阶段读取 `store.profile_snapshot()` 的累计增量。缺失字段表示该路径未执行。失败组保留已到达阶段的计数，成功的组数和字节数另计。 表中六项索引与记录大小计数仅累计成功的对象提交组，含单次提交、批量提交和应用显式重放。查询已确认的收据不再计入。
 
 | 指标 | 含义与核对方式 |
 | --- | --- |
+| `resolve_calls`、`resolve_keys`、`resolve_unique_keys`、`resolve_hits`、`resolve_ns` | 成功解析次数、输入页数、批内不同页数、其中命中的不同页数、目录与清单解析总时间 |
+| `retain_snapshot_calls` | 未过期快照上的取得尝试次数，仍需独立增加引用和查目录 |
+| `read_reservations`、`read_requested_refs`、`read_joined_refs` | 非空读预留次数、请求引用总数、其中批内重复或复用在途租约的引用数。含预取，计入预留成功后失败或取消的请求。最后一份物理租约释放后，后续读取需要重新取缓冲。实际 SDK 取数次数及键数见 `read_native_calls`、`read_native_keys` |
+| `write_indexed_objects`、`write_indexed_bytes` | 带索引对象数及其源载荷总字节。分母可用 `commits` 和 `committed_bytes` |
+| `write_chunk_count`、`write_chunk_table_bytes`、`write_chunk_base64_bytes` | 所有带索引对象的块数、单份原始摘要表字节之和、逐对象 Base64 编码后的单份表字节之和。逐对象计算尾部填充 |
+| `write_record_bytes` | 全部对象写入的序列化 intent 与 receipt 记录值总字节。普通协议计两份，两键私有协议只计一份 intent。包括记录内的字段和表，不含外部键、数据对象、manifest 发布、交接、回读、传输协议与原生重试 |
 | `write_checksum_ns`、`write_metadata_prepare_ns` | SHA-256 与引用装配、元数据编码和键构造 |
 | `write_{intent,data,receipt}_set_ns`、`_set_calls`、`_set_keys` | 各阶段写提交至排空的墙钟时长、SDK 调用数和提交键数。并发时按已提交任务统计，实际 RPC 需核对 native 访问日志 |
 | `write_{intent,receipt}_verify_ns`、`_verify_calls` | 批量 GET 与逐项比较用时、次数 |

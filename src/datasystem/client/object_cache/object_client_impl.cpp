@@ -3070,7 +3070,7 @@ Status ObjectClientImpl::Read(const std::vector<ReadParam> &readParams, std::vec
         }
     }
     perfPoint.Record();
-    LOG(INFO) << "Finish to Get objects " << VectorToString(objectKeys);
+    VLOG(1) << "Finish to Get objects " << VectorToString(objectKeys);
     return rc;
 }
 
@@ -3619,7 +3619,7 @@ Status ObjectClientImpl::SetOffsetReadObjectBuffer(const std::string &objectKey,
 
     std::shared_ptr<client::IMmapTableEntry> mmapEntry;
     uint8_t *pointer;
-    MmapShmUnit(info.store_fd(), info.mmap_size(), info.offset(), mmapEntry, pointer);
+    RETURN_IF_NOT_OK(MmapShmUnit(info.store_fd(), info.mmap_size(), info.offset(), mmapEntry, pointer));
     FullParam param;
     param.writeMode = WriteMode(info.write_mode());
     param.consistencyType = ConsistencyType(info.consistency_type());

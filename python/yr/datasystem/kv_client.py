@@ -144,6 +144,10 @@ class ReadOnlyBuffer:
             raise TypeError(r"The state value buffer is incorrect.")
 
 
+class _IntervalBuffers(list):
+    native_calls = 0
+
+
 class KVClient:
     """
     Features: Data system State Cache Client management for python.
@@ -579,6 +583,50 @@ class KVClient:
         status = self._client.MSetTx(keys, vals, write_mode.value, ttl_second, existence_opt.value)
         if status.is_error():
             raise RuntimeError(status.to_string())
+
+    def supports_read_intervals(self) -> bool:
+        """Check local binding support. All workers must also support partial transfers."""
+        return callable(getattr(self._client, "ReadIntervals", None))
+
+    def read_intervals(self, intervals) -> List[ReadOnlyBuffer]:
+        """Read exact (key, offset, size) byte ranges in order from immutable objects.
+
+        A native Get can carry only one interval per key. Repeated keys use
+        independent calls, with no cross-call snapshot for mutable objects.
+        The result exposes native_calls, excluding internal retries and RPC splits.
+        A missing object or truncated interval fails the whole operation.
+        """
+        if not self.supports_read_intervals():
+            raise RuntimeError("Interval reads require a compatible native client and local worker route")
+        rounds = []
+        occurrences = {}
+        for index, (key, offset, size) in enumerate(intervals):
+            if not isinstance(key, str) or not key:
+                raise ValueError("Expected a non-empty string key")
+            if type(offset) is not int or type(size) is not int or offset < 0 or size <= 0 or offset + size >= 1 << 64:
+                raise ValueError("Invalid interval offset or size")
+            number = occurrences.get(key, 0)
+            occurrences[key] = number + 1
+            if number == len(rounds):
+                rounds.append([])
+            rounds[number].append((index, (key, offset, size)))
+
+        result = _IntervalBuffers([None] * sum(map(len, rounds)))
+        batch_limit = 10000
+        for items in rounds:
+            for start in range(0, len(items), batch_limit):
+                batch = items[start:start + batch_limit]
+                status, buffers = self._client.ReadIntervals([entry for _, entry in batch])
+                result.native_calls += 1
+                if status.is_error():
+                    raise RuntimeError(status.to_string())
+                if len(buffers) != len(batch):
+                    raise RuntimeError("Unexpected interval read result count")
+                for (index, (_, _, size)), buffer in zip(batch, buffers):
+                    if buffer is None or buffer.GetSize() != size:
+                        raise RuntimeError("Missing object or incomplete interval read")
+                    result[index] = ReadOnlyBuffer(buffer)
+        return result
 
     def get_read_only_buffers(self, keys: list = None, timeout_ms=0) -> List[ReadOnlyBuffer]:
         """ Get the values of all given keys.

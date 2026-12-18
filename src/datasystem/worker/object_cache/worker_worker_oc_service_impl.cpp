@@ -303,8 +303,11 @@ Status WorkerWorkerOCServiceImpl::PrepareAggregateMemory(BatchGetObjectRemoteReq
     }
 
     for (uint64_t i = 0; i < reqSize; i++) {
-        uint64_t dataSize = req.requests(i).data_size();
-        if (dataSize > FLAGS_oc_worker_aggregate_single_max) {
+        const auto &item = req.requests(i);
+        const uint64_t dataSize = item.data_size();
+        // A gather SGE includes metadata and full-object padding. Ranges need individual writes.
+        if (item.read_offset() != 0 || (item.read_size() != 0 && item.read_size() != dataSize)
+            || dataSize > FLAGS_oc_worker_aggregate_single_max) {
             info.canBatchHandler = false;
             return Status::OK();
         }
@@ -521,6 +524,8 @@ Status WorkerWorkerOCServiceImpl::LoadPayloadAndFillResponse(
     PerfPoint pointImpl(PerfKey::WORKER_REMOTE_GET_READ_KEY);
     ReadObjectKV objKv(ReadKey(objectKey, offset, size), entry);
     RETURN_IF_NOT_OK_PRINT_ERROR_MSG(objKv.CheckReadOffset(), "Read offset verify failed");
+    CHECK_FAIL_RETURN_STATUS(!isFastTransportEnabled || size <= entry->GetDataSize() - offset, K_OUT_OF_RANGE,
+                             "Remote transfer range exceeds the source object");
     if (entry->IsSpilled() && entry->GetShmUnit() == nullptr) {
         pointImpl.RecordAndReset(PerfKey::WORKER_REMOTE_GET_PAYLOAD_FROM_DISK);
         RETURN_IF_NOT_OK(
@@ -528,6 +533,8 @@ Status WorkerWorkerOCServiceImpl::LoadPayloadAndFillResponse(
         pointImpl.RecordAndReset(PerfKey::WORKER_REMOTE_GET_RESP);
     } else {
         pointImpl.RecordAndReset(PerfKey::WORKER_REMOTE_GET_PAYLOAD_SHM_UNIT);
+        CHECK_FAIL_RETURN_STATUS(entry->IsShmUnitExistsAndComplete(), K_WORKER_PULL_OBJECT_NOT_FOUND,
+                                 "Cannot serve a remote read from incomplete shared memory");
         ShmGuard shmGuard(entry->GetShmUnit(), entry->GetDataSize(), entry->GetMetadataSize());
         if (WorkerOcServiceCrudCommonApi::ShmEnable()) {
             RETURN_IF_NOT_OK(shmGuard.TryRLatch());

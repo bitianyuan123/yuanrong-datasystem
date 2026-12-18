@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from yr.datasystem.hisparse import (
     CommitConflict,
+    DeviceGatherDrainError,
     HiSparseStore,
     HostCacheDrainError,
     IncompletePublication,
@@ -353,6 +354,383 @@ class ImmutablePublicationTest(unittest.TestCase):
         self.assertEqual(len(self.kv.values), 2)
         fast.discard(ref)
         self.assertFalse(self.kv.values)
+
+
+class IntervalKV(MemoryKV):
+    def __init__(self):
+        super().__init__()
+        self.requests = []
+        self.supported = True
+        self.filter = lambda buffers: buffers
+
+    def supports_read_intervals(self):
+        return self.supported
+
+    def read_intervals(self, requests):
+        self.requests.append(requests)
+        buffers = [Buffer(self.values[k][start:start + size]) for k, start, size in requests]
+
+        class Reply(list):
+            native_calls = max(Counter(key for key, _, _ in requests).values())
+
+        return Reply(self.filter(buffers))
+
+
+class SparseReadTest(unittest.TestCase):
+    def setUp(self):
+        self.kv = IntervalKV()
+        self.store = HiSparseStore(self.kv, 256, sparse_chunk_bytes=4, profile=True)
+        self.payload = b"abcdefghijklmnopqr"
+        self.ref = self.store.put("page", self.payload)
+
+    def test_versioned_identity_persistence_and_old_format(self):
+        old = HiSparseStore(self.kv, 256, sparse_chunk_bytes=0)
+        legacy = old.put("legacy", self.payload)
+        small = self.store.put("short", b"abcd")
+        self.assertEqual(set(legacy.to_dict()), {"key", "digest", "size", "durable", "op_id"})
+        self.assertEqual(set(small.to_dict()), set(legacy.to_dict()))
+        self.assertEqual(self.ref.digest, legacy.digest)
+        self.assertIn(".data2.", self.ref.key)
+        self.assertEqual(len(self.ref.chunk_digests), 5 * 32)
+        self.assertEqual(ObjectRef.from_dict(json.loads(json.dumps(self.ref.to_dict()))), self.ref)
+        self.assertEqual(old.query_commit("page"), self.ref)
+        self.store.publish_manifest("shared", {"kv": self.ref, "idx": legacy}, op_id="publish")
+        with old.resolve_snapshot(["shared"]).retain("shared") as logical:
+            self.assertEqual(logical["kv"], self.ref)
+            with old.acquire_read(logical["kv"]) as lease:
+                self.assertEqual(bytes(lease.view), self.payload)
+            leases, _ = old.acquire_sparse_reads([(logical["kv"], [(4, 2)])])
+            with leases[0] as lease:
+                self.assertEqual(bytes(lease.view), b"efgh")
+        with self.assertRaises(CommitConflict):
+            old.put("page", self.payload)
+
+    def test_verified_merged_ranges_and_short_last_chunk(self):
+        ranges = [(16, 2), (6, 1), (1, 3), (2, 2), (0, 3)]
+        leases, stats = self.store.acquire_sparse_reads([(self.ref, ranges), (self.ref, list(reversed(ranges)))])
+        self.assertEqual(self.kv.requests, [[(self.ref.key, 0, 8), (self.ref.key, 16, 2)]])
+        self.assertEqual(self.store.window_used, 10)
+        self.assertEqual(self.store.peak_window_bytes, 20)
+        self.assertEqual([s.ranges for s in leases], [((0, 8), (16, 2))] * 2)
+        self.assertEqual((stats["sparse_selected_bytes"], stats["sparse_pages"], stats["sparse_ranges"]), (14, 2, 4))
+        self.assertEqual((stats["native_calls"], stats["native_keys"], stats["materialized_bytes"]), (2, 2, 10))
+        self.assertEqual(stats["sparse_copy_bytes"], 10)
+        self.assertEqual(stats["sparse_fallback_pages"], 0)
+        leases[0].release()
+        with leases[1] as lease:
+            self.assertTrue(lease.view.readonly)
+            self.assertEqual(bytes(lease.view), b"abcdefghqr")
+            self.assertEqual(self.store.window_used, 10)
+        self.assertEqual(self.store.window_used, 0)
+        self.assertEqual(self.store.profile_snapshot()["read_joined_refs"], 1)
+
+    def test_fallback_is_explicit_and_legacy_read_never_called(self):
+        old = HiSparseStore(self.kv, 256, sparse_chunk_bytes=0).put("old", b"legacy")
+        self.kv.read = Mock(side_effect=AssertionError("legacy API"))
+        self.assertEqual(self.store.sparse_read_granularity(old), 0)
+        self.assertEqual(self.store.sparse_read_granularity(self.ref), 4)
+        for supported in (True, False):
+            self.kv.supported = supported
+            leases, stats = self.store.acquire_sparse_reads(
+                [(old, [(0, 3)]), (self.ref, [(3, 2)]), (old, [(0, 6)])])
+            self.assertEqual(self.store.sparse_read_granularity(self.ref), 4 if supported else 0)
+            self.assertEqual(stats["sparse_unindexed_pages"], 1)
+            self.assertEqual(stats["sparse_backend_missing_pages"], int(not supported))
+            self.assertEqual(stats["sparse_fallback_pages"], 1 if supported else 2)
+            self.assertEqual(stats["materialized_bytes"], 14 if supported else 24)
+            self.assertEqual(stats["sparse_copy_bytes"], 0)
+            self.assertEqual(leases[1].ranges, ((0, 8 if supported else 18),))
+            self.assertEqual([bytes(lease.view) for lease in leases],
+                             [b"legacy", self.payload[:8] if supported else self.payload, b"legacy"])
+            for lease in leases:
+                lease.release()
+        self.kv.read.assert_not_called()
+        self.assertEqual(self.store.window_used, 0)
+
+    def test_alignment_can_promote_to_full(self):
+        leases, stats = self.store.acquire_sparse_reads([(self.ref, [(2, 15)])])
+        with leases[0] as lease:
+            self.assertEqual(lease.ranges, ((0, 18),))
+            self.assertEqual(stats["sparse_aligned_full_pages"], 1)
+            self.assertEqual(stats["sparse_fallback_pages"], 1)
+            self.assertFalse(self.kv.requests)
+
+    def test_reject_invalid_plan_before_read(self):
+        for ranges in ([], [(-1, 1)], [(0, 0)], [(0, True)], [(0.0, 4)], [(17, 2)], [(1, 1 << 80)]):
+            with self.subTest(ranges=ranges), self.assertRaises(ValueError):
+                self.store.acquire_sparse_reads([(self.ref, [(0, 2)]), (self.ref, ranges)])
+        self.assertFalse(self.kv.requests)
+        self.assertEqual(self.store.window_used, 0)
+        self.assertEqual(self.store.acquire_sparse_reads([])[0], [])
+        for chunk in (-1, True, 1 << 63, 7.0):
+            with self.assertRaises(ValueError):
+                HiSparseStore(self.kv, 256, sparse_chunk_bytes=chunk)
+
+    def test_identity_binds_chunk_table_and_full_digest(self):
+        ref = self.ref
+        for forged in (replace(ref, chunk_digests=b"x" * len(ref.chunk_digests)),
+                       replace(ref, digest="0" * 64), replace(ref, chunk_bytes=0, chunk_digests=b"")):
+            with self.assertRaises(ValueError):
+                self.store.acquire_sparse_reads([(forged, [(1, 1)])])
+        for fields in ({"chunk_bytes": 2}, {"chunk_bytes": 4, "chunk_digests": "invalid!"}, {"chunk_bytes": 3}):
+            with self.assertRaises(ValueError):
+                ObjectRef.from_dict(dict(ref.to_dict(), **fields))
+        self.assertFalse(self.kv.requests)
+
+    def test_incomplete_corrupt_or_wrong_range_fails_without_full_retry(self):
+        for transform in (lambda b: b[:-1], lambda b: [b[0], None], lambda b: [b[0], Buffer(b"x")],
+                          lambda b: [b[0], Buffer(b"abcd")], lambda b: list(reversed(b))):
+            self.kv.filter = transform
+            with self.assertRaises((ValueError, KeyError, RuntimeError)):
+                self.store.acquire_sparse_reads([(self.ref, [(0, 2), (8, 2)])])
+            self.assertEqual(self.store.window_used, 0)
+        self.assertFalse(self.kv.reads)
+
+    def test_unselected_corruption_is_detected_when_accessed(self):
+        self.kv.values[self.ref.key] = self.payload[:4] + b"!" + self.payload[5:]
+        leases, _ = self.store.acquire_sparse_reads([(self.ref, [(0, 1)])])
+        leases[0].release()
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.store.acquire_sparse_reads([(self.ref, [(7, 1)])])
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.store.acquire_read(self.ref)
+        self.assertEqual(self.store.window_used, 0)
+
+    def test_sparse_read_uses_compact_budget_and_releases_scratch(self):
+        reader = HiSparseStore(self.kv, 8, sparse_chunk_bytes=0)
+        with self.assertRaises(ReadWindowFull):
+            reader.acquire_sparse_reads([(self.ref, [(0, 1), (8, 1)])])
+        self.assertFalse(self.kv.requests)
+        self.assertEqual(reader.window_used, 0)
+        leases, _ = reader.acquire_sparse_reads([(self.ref, [(0, 1)])])
+        with leases[0] as lease:
+            self.assertEqual(reader.window_used, 4)
+            self.assertEqual(bytes(lease.view), b"abcd")
+        self.assertEqual(reader.window_used, 0)
+
+    def test_claimed_scope_and_independent_lease_lifetime(self):
+        source = self.store.private_request()
+        a, b = source.put_batch([("first", self.payload), ("second", self.payload)])
+        source.seal_handoff("offer", {"kv": a}, {})
+        claim = HiSparseStore(self.kv, 256, sparse_chunk_bytes=0).claim_handoff("offer", "receiver")
+        self.assertEqual(claim.store.sparse_read_granularity(a), 4)
+        with self.assertRaises(ValueError):
+            claim.store.sparse_read_granularity(b)
+        with self.assertRaises(ValueError):
+            claim.store.acquire_sparse_reads([(a, [(4, 1)]), (b, [(8, 4)])])
+        self.assertFalse(self.kv.requests)
+        leases, _ = claim.store.acquire_sparse_reads([(a, [(4, 1)])])
+        with leases[0], self.assertRaises(BufferError):
+            claim.ack()
+        claim.ack()
+        source.finish_handoff("offer")
+        self.assertFalse(any(self.kv.exist([a.key, b.key])))
+
+    def test_concurrent_readers_join_only_same_version_and_plan(self):
+        req = self.store.private_request()
+        ref = req.put("private", self.payload)
+        reserve = req.store._reserve_reads
+        ready = threading.Barrier(2, timeout=5)
+
+        def synchronized(plans):
+            result = reserve(plans)
+            ready.wait()
+            return result
+
+        with patch.object(req.store, "_reserve_reads", synchronized), ThreadPoolExecutor(2) as pool:
+            work = [pool.submit(req.store.acquire_sparse_reads, [(ref, [(4, 1)])]) for _ in range(2)]
+            outcomes = [w.result(timeout=5) for w in work]
+        self.assertEqual(sum(s["native_calls"] for _, s in outcomes), 1)
+        self.assertEqual(sum(s["materialized_bytes"] for _, s in outcomes), 4)
+        outcomes[0][0][0].release()
+        with self.assertRaises(BufferError):
+            req.close()
+        outcomes[1][0][0].release()
+        req.close()
+        self.assertEqual(self.store.window_used, 0)
+        self.assertNotIn(ref.key, self.kv.values)
+
+    def test_corrupt_plan_does_not_poison_other_subscribers(self):
+        ready, resume = threading.Event(), threading.Event()
+        reserve = self.store._reserve_reads
+
+        def reserve_then_signal(plans):
+            entries, fresh = reserve(plans)
+            if not fresh:
+                resume.set()
+            return entries, fresh
+
+        def corrupt_first(buffers):
+            ready.set()
+            self.assertTrue(resume.wait(5))
+            return [Buffer(b"XXXX"), *buffers[1:]]
+
+        self.kv.filter = corrupt_first
+        good = (self.ref, [(4, 1)])
+        bad = (self.ref, [(0, 1), (8, 1)])
+        with patch.object(self.store, "_reserve_reads", reserve_then_signal), ThreadPoolExecutor(2) as pool:
+            failed = pool.submit(self.store.acquire_sparse_reads, [bad, good])
+            self.assertTrue(ready.wait(5))
+            other = pool.submit(self.store.acquire_sparse_reads, [good])
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                failed.result(timeout=5)
+            leases, stats = other.result(timeout=5)
+        with leases[0] as lease:
+            self.assertEqual(bytes(lease.view), b"efgh")
+            self.assertEqual(stats["native_calls"], 0)
+            self.assertEqual(self.store.window_used, 4)
+        self.assertEqual(self.store.window_used, 0)
+        self.assertEqual(self.store.profile_snapshot()["materialized_bytes"], 4)
+
+    def test_chunked_private_data_receipt_and_retry_cleanup(self):
+        with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT="1", HISPARSE_SPARSE_CHUNK_BYTES="4"):
+            store = HiSparseStore(self.kv, 256, expected_owner_id="owner")
+        req = store.private_request()
+        self.kv.fail_write = ".data2."
+        with self.assertRaises(TimeoutError):
+            req.put("line", self.payload)
+        ref = req.store.query_commit("line")
+        self.assertEqual(ref, req.put("line", self.payload))
+        self.assertEqual(ref.chunk_bytes, 4)
+        leases, stats = req.store.acquire_sparse_reads([(ref, [(5, 3)])])
+        self.assertEqual(stats["materialized_bytes"], 4)
+        with self.assertRaises(BufferError):
+            req.discard(ref)
+        leases[0].release()
+        req.discard(ref)
+        req.close()
+        self.assertNotIn(ref.key, self.kv.values)
+
+    def test_unpadded_rows_commit_and_verify_at_native_stride(self):
+        width = 576
+        payload = bytes(range(251)) * 9
+        store = HiSparseStore(self.kv, 4096, sparse_chunk_bytes=width)
+        private = store.private_request()
+        write = private.store.begin_write("page", len(payload))
+        write.view[:] = payload
+        ref = private.store.commit(write)
+        self.assertEqual(private.store.query_commit("page"), ref)
+        self.assertEqual(len(ref.chunk_digests), 4 * 32)
+        self.assertEqual(private.store.sparse_read_granularity(ref), width)
+        self.assertEqual(private.put("page", payload), ref)
+        with self.assertRaises(ValueError):
+            private.store.acquire_sparse_reads([(replace(ref, chunk_bytes=width + 1), [(0, 1)])])
+        leases, stats = private.store.acquire_sparse_reads([(ref, [(width + 3, 1), (len(payload) - 1, 1)])])
+        with leases[0] as lease:
+            tail = len(payload) - 3 * width
+            self.assertEqual(lease.ranges, ((width, width), (3 * width, tail)))
+            self.assertEqual(stats["materialized_bytes"], width + tail)
+            self.assertEqual(bytes(lease.view), payload[width:2 * width] + payload[3 * width:])
+        private.close()
+        self.assertNotIn(ref.key, self.kv.values)
+
+    def test_coarsening_preserves_non_power_of_two_alignment(self):
+        store = HiSparseStore(self.kv, 16384, sparse_chunk_bytes=3)
+        exact = store.put("exact", bytes(4096 * 3))
+        larger = store.put("larger", bytes(4096 * 3 + 1))
+        self.assertEqual((exact.chunk_bytes, larger.chunk_bytes), (3, 6))
+        wide = HiSparseStore(self.kv, 256, sparse_chunk_bytes=(1 << 63) - 1)
+        self.assertEqual(wide.put("short", b"tiny").chunk_bytes, 0)
+
+    def test_base64_budget_uses_integer_boundaries_and_preserves_stride(self):
+        for bps, chunk in ((0, 125), (10000, 125), (3440, 125), (3439, 250), (1720, 250),
+                           (1719, 500), (880, 500), (879, 0), (1, 0)):
+            with self.subTest(bps=bps):
+                store = HiSparseStore(self.kv, 1000, sparse_chunk_bytes=125, sparse_index_max_bps=bps)
+                ref = store.put(f"budget.{bps}", bytes(1000))
+                self.assertEqual(ref.chunk_bytes, chunk)
+                encoded = ref.to_dict().get("chunk_digests", "")
+                if bps:
+                    self.assertLessEqual(len(encoded) * 10000, ref.size * bps)
+                if not chunk:
+                    self.assertIn(".data.", ref.key)
+                    self.assertNotIn("chunk_digests", ref.to_dict())
+        store = HiSparseStore(self.kv, 65536, sparse_chunk_bytes=576, sparse_index_max_bps=100)
+        ref = store.put("budget.rows", bytes(576 * 64))
+        self.assertEqual(ref.chunk_bytes, 576 * 8)
+        self.assertEqual(len(ref.to_dict()["chunk_digests"]), 344)
+        leases, stats = store.acquire_sparse_reads([(ref, [(576 * 31, 576)])])
+        with leases[0] as lease:
+            self.assertEqual(lease.ranges, ((576 * 24, 576 * 8),))
+            self.assertEqual(stats["materialized_bytes"], 576 * 8)
+
+    def test_index_budget_configuration_and_private_replay(self):
+        for invalid in (-1, True, 10001, 1.0, "2"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                HiSparseStore(self.kv, 1000, sparse_index_max_bps=invalid)
+        with patch.dict("os.environ", HISPARSE_CHUNK_INDEX_MAX_BPS="1000"):
+            store = HiSparseStore(self.kv, 1000, sparse_chunk_bytes=125)
+            unbounded = HiSparseStore(self.kv, 1000, sparse_chunk_bytes=125, sparse_index_max_bps=0)
+        private = store.private_request()
+        self.assertEqual(private.store.sparse_index_max_bps, 1000)
+        self.kv.fail_write = ".receipt."
+        with self.assertRaises(TimeoutError):
+            private.put("payload", bytes(1000))
+        resumed = store.private_request(private.secret)
+        ref = resumed.store.query_commit("payload")
+        self.assertEqual(ref.chunk_bytes, 500)
+        self.assertEqual(resumed.put("payload", bytes(1000)), ref)
+        other = unbounded.private_request(private.secret)
+        self.assertEqual(other.store.query_commit("payload"), ref)
+        with self.assertRaises(CommitConflict):
+            other.put("payload", bytes(1000))
+        resumed.store.purge_offline(["payload"])
+        self.assertNotIn(ref.key, self.kv.values)
+
+    def test_index_profile_counts_successful_groups_and_serialized_records(self):
+        for private_receipts in (False, True):
+            with self.subTest(private_receipts=private_receipts):
+                kv = IntervalKV()
+                with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT=str(int(private_receipts))):
+                    store = HiSparseStore(kv, 4096, sparse_chunk_bytes=125, sparse_index_max_bps=3500,
+                                          profile=True)
+                req = store.private_request()
+                self.assertEqual(req.store.scope_write_snapshot(), {})
+                req.put("small", b"old")
+                first = req.store.scope_write_snapshot()
+                self.assertEqual(first["write_indexed_objects"], 0)
+                self.assertEqual(first["write_chunk_base64_bytes"], 0)
+                self.assertGreater(first["write_record_bytes"], 0)
+                req.put_batch([("page", bytes(1000)), ("tail", bytes(500)), ("tiny", b"new")])
+                record_bytes = sum(len(v) for k, v in kv.values.items() if ".intent." in k or ".receipt." in k)
+                self.assertEqual(sum(".receipt." in k for k in kv.values), 0 if private_receipts else 4)
+                expected = dict(write_indexed_objects=2, write_indexed_bytes=1500, write_chunk_count=12,
+                                write_chunk_table_bytes=384, write_chunk_base64_bytes=344 + 172,
+                                write_record_bytes=record_bytes)
+                kv.fail_before_write = ".data2."
+                with self.assertRaises(TimeoutError):
+                    req.put("failed", bytes(1000))
+                for stats in (req.store.scope_write_snapshot(), store.profile_snapshot()):
+                    self.assertEqual({key: stats[key] for key in expected}, expected)
+                self.assertEqual(store.profile_snapshot()["write_failed_groups"], 1)
+                req.close()
+
+    def test_index_profile_counts_single_and_replayed_records_without_manifest(self):
+        kv = IntervalKV()
+        store = HiSparseStore(kv, 2048, sparse_chunk_bytes=125, sparse_index_max_bps=1000, profile=True)
+        ref = store.put("one", bytes(1000))
+        record_bytes = sum(len(v) for k, v in kv.values.items() if ".intent." in k or ".receipt." in k)
+        self.assertEqual(store.put("one", bytes(1000)), ref)
+        store.publish_manifest("prefix", {"layer": ref}, op_id="publish")
+        stats = store.profile_snapshot()
+        self.assertEqual(stats["write_indexed_objects"], 2)
+        self.assertEqual(stats["write_indexed_bytes"], 2000)
+        self.assertEqual(stats["write_chunk_count"], 4)
+        self.assertEqual(stats["write_chunk_table_bytes"], 128)
+        self.assertEqual(stats["write_chunk_base64_bytes"], 176)
+        self.assertEqual(stats["write_record_bytes"], record_bytes * 2)
+
+    def test_large_table_gets_coarser_power_of_two_and_bytes_stay_immutable(self):
+        values = bytearray(range(255)) * 33
+        store = HiSparseStore(self.kv, len(values), sparse_chunk_bytes=1)
+        ref = store.put("large", values)
+        self.assertEqual(ref.chunk_bytes, 4)
+        self.assertLessEqual(len(ref.chunk_digests), 4096 * 32)
+        values[-1] = 0
+        leases, stats = store.acquire_sparse_reads([(ref, [(ref.size - 1, 1)])])
+        with leases[0] as lease:
+            self.assertEqual(stats["materialized_bytes"], 3)
+            self.assertEqual(bytes(lease.view), bytes((252, 253, 254)))
 
 
 class HiSparseTest(unittest.TestCase):
@@ -716,6 +1094,33 @@ class HiSparseTest(unittest.TestCase):
             self.assertEqual(store.window_used, 0)
         self.assertEqual(store.profile_snapshot()["read_native_calls"], 2)
         self.assertEqual(store.profile_snapshot()["read_batch_reads"], 1)
+        stats = store.profile_snapshot()
+        self.assertEqual((stats["read_reservations"], stats["read_requested_refs"], stats["read_joined_refs"]),
+                         (2, 4, 2))
+
+    def test_profile_counts_prefetch_join_and_fresh_after_last_release(self):
+        store = HiSparseStore(self.kv, 8, profile=True)
+        ref = store.put("shard", b"kv")
+        with store.prefetch(ref, executor=None).result(), store.prefetch(ref, executor=None).result():
+            self.assertEqual(store.window_used, 2)
+        with store.acquire_read(ref):
+            self.assertEqual(store.window_used, 2)
+        stats = store.profile_snapshot()
+        self.assertEqual((stats["read_reservations"], stats["read_requested_refs"], stats["read_joined_refs"],
+                          stats["read_native_calls"]), (3, 3, 1, 2))
+
+    def test_call_scoped_batch_stats_exclude_existing_and_repeated_reads(self):
+        store = HiSparseStore(self.kv, 16)
+        a, b, c = [store.put(k, k.encode() * 3) for k in "abc"]
+        with store.acquire_read(a), patch("yr.datasystem.hisparse._NATIVE_GET_LIMIT", 1):
+            leases, stats = store.acquire_reads_with_stats([a, b, c, b])
+            self.assertEqual([bytes(s.view) for s in leases], [b"aaa", b"bbb", b"ccc", b"bbb"])
+            for lease in leases:
+                lease.release()
+            self.assertEqual((stats["native_calls"], stats["native_keys"], stats["materialized_bytes"]), (2, 2, 6))
+            self.assertGreaterEqual(min(stats["native_ns"], stats["checksum_ns"]), 0)
+            self.assertEqual(store.window_used, 3)
+        self.assertEqual(store.window_used, 0)
 
     def test_batch_chunks_fit_native_get_limit(self):
         store = HiSparseStore(self.kv, 8, profile=True)
@@ -775,6 +1180,8 @@ class HiSparseTest(unittest.TestCase):
         claim = HiSparseStore(self.kv, 8).claim_handoff("room-batch", "consumer")
         with self.assertRaises(ValueError):
             claim.store.acquire_reads([a, b])
+        with self.assertRaises(ValueError):
+            claim.store.acquire_reads_with_stats([a, b])
         self.assertEqual(self.kv.reads, [])
         leases = claim.store.acquire_reads([a, a])
         leases[0].release()
@@ -1040,6 +1447,123 @@ class HiSparseTest(unittest.TestCase):
             store.purge_offline(["kv", "publish"])
             self.assertEqual(store.resolve(["prefix"]), [None])
 
+    def test_resolve_snapshot_reuses_verified_manifest_not_logical_ref(self):
+        store = HiSparseStore(self.kv, 8, profile=True)
+        ref = store.put("shared", b"page")
+        store.publish_manifest("a", {"kv": ref}, op_id="pub")
+        with patch.object(self.kv, "get", wraps=self.kv.get) as get, \
+                patch.object(store, "_present", wraps=store._present) as present, \
+                patch.object(store, "_manifest_refs", wraps=store._manifest_refs) as parse:
+            pages = store.resolve_snapshot(iter(("a", "missing", "a")))
+            self.assertEqual(list(pages), ["a", "missing"])
+            self.assertIsNone(pages["missing"])
+            with self.assertRaises(TypeError):
+                pages["a"]["kv"] = None
+            with self.assertRaises(TypeError):
+                pages["a"] = {}
+            with self.assertRaises(PrefixUnavailableError):
+                pages.retain("missing")
+            with self.assertRaises(KeyError):
+                pages.retain("other")
+            with pages.retain("a") as first:
+                with pages.retain("a") as second:
+                    self.assertEqual(first["kv"], second["kv"])
+                    self.assertEqual(self.kv.references[ref.key], 2)
+                self.assertEqual(first["kv"], ref)
+                self.assertEqual(self.kv.references[ref.key], 1)
+            self.assertEqual(self.kv.references[ref.key], 0)
+            self.assertEqual((get.call_count, parse.call_count, present.call_count), (1, 1, 3))
+        stats = store.profile_snapshot()
+        self.assertEqual((stats["resolve_calls"], stats["resolve_keys"], stats["resolve_unique_keys"],
+                          stats["resolve_hits"]), (1, 3, 2, 1))
+        self.assertGreaterEqual(stats["resolve_ns"], 0)
+        self.assertEqual(self.kv.reads, [])
+        first, second = store.resolve(["a", "a"])
+        first.clear()
+        self.assertEqual(second, {"kv": ref})
+
+    def test_snapshot_admission_reduces_lookups_with_independent_request_references(self):
+        keys = [f"page-{i}" for i in range(128)]
+        for key in keys:
+            refs = {f"kv{i}": self.store.put(f"{key}/{i}", b"12345678") for i in range(4)}
+            self.store.publish_manifest(key, refs, op_id=f"publish/{key}")
+        for snapshot, gets, lookups in ((False, 129, 257), (True, 1, 129)):
+            with self.subTest(snapshot=snapshot), patch.object(self.kv, "get", wraps=self.kv.get) as get, \
+                    patch.object(self.store, "_present", wraps=self.store._present) as present, \
+                    patch.object(self.kv, "increase_refs", wraps=self.kv.increase_refs) as increase, \
+                    patch.object(self.kv, "decrease_refs", wraps=self.kv.decrease_refs) as decrease:
+                if snapshot:
+                    retain = self.store.resolve_snapshot(keys).retain
+                else:
+                    self.store.resolve(keys)
+                    retain = self.store.retain
+                holds = [retain(key) for key in keys]
+                for hold in holds:
+                    hold.release()
+                self.assertEqual((get.call_count, present.call_count), (gets, lookups))
+                self.assertEqual((increase.call_count, decrease.call_count), (128, 128))
+                self.assertFalse(any(self.kv.references.values()))
+                self.assertFalse(self.kv.reads)
+
+    def test_snapshot_concurrent_consumers_share_only_the_local_read(self):
+        ref = self.store.put("shared", b"page")
+        self.store.publish_manifest("page", {"kv": ref}, op_id="pub")
+        remote = HiSparseStore(self.kv, 8)
+        first = self.store.resolve_snapshot(["page"])
+        second = remote.resolve_snapshot(["page"])
+        active = threading.Barrier(4, timeout=5)
+        leave = threading.Event()
+
+        def read(store, pages):
+            with pages.retain("page") as hold, store.acquire_read(hold["kv"]) as lease:
+                active.wait()
+                if not leave.wait(5):
+                    raise TimeoutError("release not signalled")
+                return bytes(lease.view)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(read, self.store, first), pool.submit(read, self.store, first),
+                       pool.submit(read, remote, second)]
+            try:
+                active.wait()
+                self.assertEqual(self.kv.references[ref.key], 3)
+                self.assertEqual(self.kv.reads, [ref.key, ref.key])
+                self.assertEqual((self.store.window_used, remote.window_used), (4, 4))
+            finally:
+                leave.set()
+            self.assertEqual([task.result(timeout=5) for task in futures], [b"page"] * 3)
+        self.assertEqual(self.kv.references[ref.key], 0)
+        self.assertEqual((self.store.window_used, remote.window_used), (0, 0))
+
+    def test_snapshot_manifest_check_respects_native_batch_limit(self):
+        refs = {name: self.store.put(name, b"kv") for name in ("a", "b")}
+        self.store.publish_manifest("page", refs, op_id="pub")
+        snapshot = self.store.resolve_snapshot(["page"])
+        with patch("yr.datasystem.hisparse._NATIVE_GET_LIMIT", 2), \
+                patch.object(self.store, "_present", wraps=self.store._present) as present:
+            with snapshot.retain("page") as held:
+                self.assertEqual(dict(held), refs)
+            self.assertEqual([len(call.args[1]) for call in present.call_args_list], [2, 1])
+
+    def test_resolve_snapshot_rejects_lost_manifest_shard_and_retired_epoch(self):
+        ref = self.store.put("shared", b"page")
+        self.store.publish_manifest("a", {"kv": ref}, op_id="pub")
+        pages = self.store.resolve_snapshot(["a"])
+        for key in (ref.key, self.store._key("manifest", "a")):
+            value = self.kv.values.pop(key)
+            with self.assertRaises(PrefixUnavailableError):
+                pages.retain("a")
+            self.assertFalse(any(self.kv.references.values()))
+            self.kv.values[key] = value
+        with patch.object(self.store, "_present", return_value=[True]):
+            with self.assertRaisesRegex(RuntimeError, "incomplete directory"):
+                pages.retain("a")
+            self.assertFalse(any(self.kv.references.values()))
+        self.store.purge_offline([])
+        with self.assertRaises(PrefixUnavailableError):
+            pages.retain("a")
+        self.assertFalse(any(self.kv.references.values()))
+
     def test_partial_reference_failure_and_release_retry(self):
         kv = self.store.put("kv", b"1234")
         index = self.store.put("index", b"ab")
@@ -1114,6 +1638,92 @@ class HiSparseTest(unittest.TestCase):
             HiSparseStore(self.kv, 8, rh2d_mode="arbitrary")
         with self.assertRaises(TypeError):
             HiSparseStore(self.kv, 8, device_read_provider=object())
+
+    def test_device_gather_batch_guards_snapshot_and_visibility(self):
+        provider = Mock(device_gather_limit=2)
+        store = HiSparseStore(self.kv, 8, rh2d_mode="required", device_read_provider=provider)
+        source = store.private_request()
+        a, b = source.put("a", b"abcd"), source.put("b", b"efgh")
+        dst, stream = bytearray(8), object()
+        items = [(a, ((1, 2, 2),)), (b, ((2, 5, 1), (0, 0, 2)))]
+
+        def gather(batch, destination, *, stream):
+            with self.assertRaises(BufferError):
+                source.discard(a)
+            with self.assertRaises(BufferError):
+                source.discard(b)
+            self.assertEqual(batch, [(ref.key, ref.size, ref.digest, spans) for ref, spans in items])
+            for key, _, _, spans in batch:
+                for src, offset, size in spans:
+                    destination[offset:offset + size] = self.kv.values[key][src:src + size]
+            return 5
+
+        provider.gather_verified_device_batch.side_effect = gather
+        self.assertEqual(source.store.device_gather_limit, 2)
+        self.assertEqual(source.store.gather_device_batch(items, dst, stream=stream), 5)
+        self.assertEqual(dst, b"efbc\x00g\x00\x00")
+        self.assertEqual(self.kv.reads, [])
+        provider.acquire_verified_device_read.assert_not_called()
+        source.seal_handoff("ticket", {"kv": a}, {})
+        claim = store.claim_handoff("ticket", "next")
+        self.assertEqual(claim.store.device_gather_limit, 2)
+        with self.assertRaisesRegex(ValueError, "outside claimed snapshot"):
+            claim.store.gather_device_batch(items, dst, stream=stream)
+        self.assertEqual(provider.gather_verified_device_batch.call_count, 1)
+
+        def gather_claim(batch, destination, *, stream):
+            with self.assertRaises(BufferError):
+                claim.ack()
+            return 2
+
+        provider.gather_verified_device_batch.side_effect = gather_claim
+        self.assertEqual(claim.store.gather_device_batch(items[:1], dst, stream=stream), 2)
+        claim.ack()
+        with self.assertRaises(ValueError):
+            claim.store.gather_device_batch(items[:1], dst, stream=stream)
+        source.finish_handoff("ticket")
+
+    def test_device_gather_batch_local_rejection_does_not_submit_or_leak(self):
+        provider = Mock(device_gather_limit=2)
+        store = HiSparseStore(self.kv, 8, rh2d_mode="required", device_read_provider=provider)
+        source = store.private_request()
+        ref = source.put("a", b"abcd")
+        foreign = store.put("b", b"1234")
+        dst = bytearray(8)
+        ok = (ref, ((0, 0, 2),))
+        for items in ([], [ok] * 3, [ok, (foreign, ((0, 2, 2),))], [ok, ok], [(ref, ())],
+                      [(ref, ((-1, 0, 1),))], [(ref, ((3, 3, 2),))], [(ref, ((0, 7, 2),))],
+                      [(ref, ((0, 0, 0),))], [(ref, ((True, 0, 1),))], [(ref, ((0, 0, 1.5),))]):
+            with self.subTest(items=items), self.assertRaises(ValueError):
+                source.store.gather_device_batch(items, dst, stream=None)
+        for fallback in (self.store, HiSparseStore(self.kv, 8, rh2d_mode="required"),
+                         HiSparseStore(self.kv, 8, rh2d_mode="auto", device_read_provider=Mock())):
+            self.assertEqual(fallback.device_gather_limit, 0)
+            with self.assertRaises(NotImplementedError):
+                fallback.gather_device_batch([ok], dst, stream=None)
+        provider.gather_verified_device_batch.assert_not_called()
+        source.close()
+
+    def test_device_gather_batch_uncertain_pins_sources_and_destination(self):
+        for result in (None, True, 1, 3, TimeoutError("owner timeout")):
+            with self.subTest(result=result), patch("yr.datasystem.hisparse._device_gather_quarantine", []) as held:
+                provider = Mock(device_gather_limit=2)
+                provider.gather_verified_device_batch.side_effect = [result]
+                store = HiSparseStore(self.kv, 8, rh2d_mode="required", device_read_provider=provider)
+                source = store.private_request()
+                ref = source.put("a", b"abcd")
+                dst, stream = bytearray(2), object()
+                for _ in range(2):
+                    with self.assertRaises(DeviceGatherDrainError):
+                        source.store.gather_device_batch([(ref, ((0, 0, 2),))], dst, stream=stream)
+                self.assertEqual(provider.gather_verified_device_batch.call_count, 1)
+                self.assertEqual(len(held), 1)
+                self.assertIs(held[0][-2], dst)
+                self.assertIs(held[0][-1], stream)
+                with self.assertRaises(BufferError):
+                    source.close()
+                with self.assertRaises(DeviceGatherDrainError):
+                    source.store.acquire_device_read(ref)
 
     def test_device_plan_preflight_and_legacy_lease(self):
         provider = Mock()
