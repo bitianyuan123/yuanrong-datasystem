@@ -148,9 +148,12 @@ bool BuildAggregateGatherPlan(const BatchGetObjectRemoteReqPb &request, uint64_t
 
     AggregateGatherSubgroup subgroup;
     for (uint64_t index = 0; index < static_cast<uint64_t>(request.requests_size()); ++index) {
-        const auto dataSize = request.requests(index).data_size();
+        const auto &item = request.requests(index);
+        const auto dataSize = item.data_size();
         uint64_t alignedSize = 0;
-        if (dataSize > maxObjectSize || !GetAlignedSize(dataSize, metadataSize, alignedSize)
+        // A gather SGE includes metadata and full-object padding. Ranges need individual writes.
+        if (item.read_offset() != 0 || (item.read_size() != 0 && item.read_size() != dataSize)
+            || dataSize > maxObjectSize || !GetAlignedSize(dataSize, metadataSize, alignedSize)
             || alignedSize > maxSubgroupBytes) {
             subgroups.clear();
             return false;

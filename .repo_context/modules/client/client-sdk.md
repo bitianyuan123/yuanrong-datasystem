@@ -1268,6 +1268,33 @@ vector+set per failover call.
 
 ## HiSparse immutable pages
 
+- `HISPARSE_SPARSE_CHUNK_BYTES` defaults to zero. Any integer in [1, 2^63 - 1] enables immutable
+  `data2` keys for multi-chunk payloads. The key binds the full digest, size, actual chunk size
+  and ordered SHA-256 table, limited to 4096 chunks. The table travels with `ObjectRef` in
+  manifests, receipts and P/D transfers. Upgrade all workers, native bindings and SDK consumers
+  including cleanup before writing a new namespace. Older SDKs cannot deserialize these refs.
+- `sparse_index_max_bps` overrides `HISPARSE_CHUNK_INDEX_MAX_BPS` (0 disables the budget).
+  Values 1 through 10000 cap one Base64 digest table per payload in basis points. Double the
+  requested stride to meet both limits, reverting to the original object format if fewer than
+  two chunks fit. Reopen private writers with the same settings for replay. Reads use the
+  persisted format. Successful groups count `write_indexed_objects`, `write_indexed_bytes`,
+  `write_chunk_count`, `write_chunk_table_bytes`, `write_chunk_base64_bytes` once per object.
+  `write_record_bytes` includes all serialized object intents and receipts, excluding manifests
+  and native retries. An application replay that commits successfully counts again.
+- `acquire_sparse_reads` verifies each aligned source interval and returns compact `lease.view`
+  with ordered `lease.ranges`. Translate source offsets before H2D or preparing source SGEs.
+  Single intervals retain the native buffer. Multi-interval reads reserve scratch plus output.
+  Only identical versions and ranges join a pending read. Private request lifetimes still apply.
+  Old objects and unsupported native clients use verified full reads. A short read or integrity
+  failure fails the caller batch. Local binding support cannot certify remote worker compatibility.
+- `resolve_snapshot(keys)` resolves immutable role maps once per admission. Each `snapshot.retain(key)`
+  independently increments logical shard references and checks the manifest and shard directory entries.
+  Retire snapshots with the admission. Namespace cleanup requires quiescence and invalidates local snapshots.
+- A provider can advertise `device_gather_limit` and implement `gather_verified_device_batch` for a single
+  destination range plan spanning multiple objects. `gather_device_batch` verifies private or claimed access
+  before submission. Unconfirmed completion retains guards and the destination and blocks further direct
+  reads in the session. See `tests/python/test_hisparse.py` for the snapshot and device-batch contracts.
+
 - `acquire_device_read` verifies the scoped ObjectRef and obtains an opaque lease from the authenticated
   reader or its device-read provider. Private requests and handoff snapshots retain their access fences.
   On the owner worker a scoped `acquire_read(ref)` pins the native Buffer and verifies its size and digest.

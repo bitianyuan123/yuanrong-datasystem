@@ -705,10 +705,14 @@ Status WorkerWorkerOCServiceImpl::LoadPayloadAndFillResponse(
     PerfPoint pointImpl(PerfKey::WORKER_REMOTE_GET_READ_KEY);
     ReadObjectKV objKv(ReadKey(objectKey, offset, size), entry);
     RETURN_IF_NOT_OK_PRINT_ERROR_MSG(objKv.CheckReadOffset(), "Read offset verify failed");
+    CHECK_FAIL_RETURN_STATUS(!isFastTransportEnabled || size <= entry->GetDataSize() - offset, K_OUT_OF_RANGE,
+                             "Remote transfer range exceeds the source object");
     if (entry->IsSpilled() && entry->GetShmUnit() == nullptr) {
         RETURN_IF_NOT_OK(LoadSpilledObjectData(objectKey, outPayload, objKv, pointImpl));
     } else {
         pointImpl.RecordAndReset(PerfKey::WORKER_REMOTE_GET_PAYLOAD_SHM_UNIT);
+        CHECK_FAIL_RETURN_STATUS(entry->IsShmUnitExistsAndComplete(), K_WORKER_PULL_OBJECT_NOT_FOUND,
+                                 "Cannot serve a remote read from incomplete shared memory");
         ShmGuard shmGuard(entry->GetShmUnit(), entry->GetDataSize(), entry->GetMetadataSize());
         if (WorkerOcServiceCrudCommonApi::ShmEnable()) {
             // Timing: SHM read-latch contention → breakdown "RemoteTryRLatch: Nms".

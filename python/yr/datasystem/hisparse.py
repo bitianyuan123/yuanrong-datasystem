@@ -3,6 +3,7 @@
 
 """Immutable HiSparse pages and bounded host access over an authenticated KVClient."""
 
+import base64
 import hashlib
 import json
 import logging
@@ -19,6 +20,7 @@ from concurrent.futures import CancelledError, Future
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
+from numbers import Integral
 from pathlib import Path
 from time import perf_counter_ns
 from types import MappingProxyType
@@ -26,6 +28,9 @@ from types import MappingProxyType
 
 _DATA_RECEIPT_SECRET = re.compile(r"dr1-[0-9a-f]{32}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_MAX_CHUNKS = 4096
+_MAX_CHUNK_BYTES = (1 << 63) - 1
+_DIGEST_BYTES = hashlib.sha256().digest_size
 _STAGED_ID = re.compile(r"prefix-shard/([0-9a-f]{64}/[0-9a-f]{32})/[0-9a-f]{64}")
 _logger = logging.getLogger(__name__)
 _NATIVE_GET_LIMIT = 10000  # OBJECT_KEYS_MAX_SIZE_LIMIT in common/util/validator.h
@@ -55,6 +60,12 @@ class CommitConflict(RuntimeError):
     """The durable operation identity or page name already denotes different bytes."""
 
 
+def _chunk_identity(size, digest, chunk_bytes, table):
+    binding = hashlib.sha256(f"hs2:{size}:{digest}:{chunk_bytes}:".encode())
+    binding.update(table)
+    return binding.hexdigest()
+
+
 @dataclass(frozen=True)
 class ObjectRef:
     key: str
@@ -62,13 +73,111 @@ class ObjectRef:
     digest: str
     durable: bool
     op_id: str
+    chunk_bytes: int = 0
+    chunk_digests: bytes = field(default=b"", repr=False, hash=False)
+    _binding: str = field(init=False, default="", repr=False, compare=False)
+
+    def __post_init__(self):
+        chunk = self.chunk_bytes
+        if type(chunk) is not int or type(self.chunk_digests) is not bytes:
+            raise ValueError("invalid chunk descriptor")
+        if not chunk and not self.chunk_digests:
+            return
+        if (type(self.size) is not int or not 0 < chunk < self.size <= _MAX_CHUNK_BYTES
+                or not isinstance(self.digest, str) or not _DIGEST.fullmatch(self.digest)):
+            raise ValueError("invalid chunk shape")
+        count = (self.size + chunk - 1) // chunk
+        if count > _MAX_CHUNKS or len(self.chunk_digests) != count * _DIGEST_BYTES:
+            raise ValueError("incorrect chunk checksum count")
+        object.__setattr__(self, "_binding", _chunk_identity(self.size, self.digest, chunk, self.chunk_digests))
 
     def to_dict(self):
-        return dict(key=self.key, size=self.size, digest=self.digest, durable=self.durable, op_id=self.op_id)
+        record = dict(key=self.key, size=self.size, digest=self.digest, durable=self.durable, op_id=self.op_id)
+        if self.chunk_bytes:
+            record.update(chunk_bytes=self.chunk_bytes, chunk_digests=base64.b64encode(self.chunk_digests).decode())
+        return record
 
     @classmethod
     def from_dict(cls, record):
+        if "chunk_digests" in record or "chunk_bytes" in record:
+            table = record.get("chunk_digests")
+            if (not isinstance(table, str) or not table or not record.get("chunk_bytes")
+                    or len(table) > 4 * ((_MAX_CHUNKS * _DIGEST_BYTES + 2) // 3)):
+                raise ValueError("invalid chunk checksums")
+            record = dict(record, chunk_digests=base64.b64decode(table, validate=True))
         return cls(**record)
+
+
+@dataclass(frozen=True)
+class _SparsePlan:
+    ref: ObjectRef
+    ranges: tuple
+    size: int
+
+    @property
+    def op_id(self):
+        return self.ref.op_id
+
+
+def _merge_intervals(intervals):
+    merged = []
+    for start, end in intervals:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _requested_intervals(ref, ranges):
+    intervals = []
+    for start, length in ranges:
+        if any(isinstance(n, bool) or not isinstance(n, Integral) for n in (start, length)):
+            raise ValueError("expected integer byte range")
+        start, length = int(start), int(length)
+        if start < 0 or length < 1 or start + length > ref.size:
+            raise ValueError("sparse range outside object")
+        intervals.append((start, start + length))
+    if not intervals:
+        raise ValueError("empty sparse read")
+    intervals.sort()
+    return _merge_intervals(intervals)
+
+
+def _verified_part(ref, buffer, offset, length):
+    if buffer is None:
+        raise KeyError(ref.key)
+    view = buffer.immutable_data().cast("B").toreadonly()
+    try:
+        if view.nbytes != length:
+            raise ValueError("short sparse read")
+        chunk = ref.chunk_bytes
+        for pos in range(0, length, chunk):
+            index = (offset + pos) // chunk * _DIGEST_BYTES
+            expected = ref.chunk_digests[index:index + _DIGEST_BYTES]
+            if hashlib.sha256(view[pos:pos + chunk]).digest() != expected:
+                raise ValueError("sparse chunk checksum mismatch")
+        return view
+    except BaseException:
+        view.release()
+        raise
+
+
+def _compact_read(plan, buffers, index, stats):
+    if len(plan.ranges) == 1:
+        buffer = buffers[index]
+        return buffer, _verified_part(plan.ref, buffer, *plan.ranges[0])
+    payload = bytearray(plan.size)
+    offset = 0
+    with memoryview(payload) as target:
+        for i, (start, length) in enumerate(plan.ranges, index):
+            with _verified_part(plan.ref, buffers[i], start, length) as view:
+                before = perf_counter_ns()
+                target[offset:offset + length] = view
+                stats["sparse_copy_ns"] += perf_counter_ns() - before
+                offset += length
+    stats["sparse_copy_bytes"] += offset
+    return payload, memoryview(payload).toreadonly()
 
 
 class _Profile:
@@ -323,6 +432,30 @@ class _CachedReadGuard:
 _PUBLIC_READ_GUARD = _CachedReadGuard()
 
 
+class DeviceGatherDrainError(RuntimeError):
+    """Device batch completion is unknown. Keep all source and target resources isolated."""
+
+    device_gather_drain_unknown = True
+
+
+_device_gather_quarantine = []
+
+
+def _checked_device_spans(spans, source_size, destination_size, intervals):
+    checked = []
+    for src, dst, size in spans:
+        if any(not isinstance(n, Integral) or isinstance(n, bool) for n in (src, dst, size)):
+            raise ValueError("expected integer device offsets and length")
+        src, dst, size = int(src), int(dst), int(size)
+        if src < 0 or dst < 0 or size <= 0 or src + size > source_size or dst + size > destination_size:
+            raise ValueError("device gather span outside source or destination")
+        intervals.append((dst, dst + size))
+        checked.append((src, dst, size))
+    if not checked:
+        raise ValueError("empty device gather plan")
+    return tuple(checked)
+
+
 class _PrivateDeviceReadLease:
     def __init__(self, lease, store, op_id):
         self._lease = lease
@@ -372,8 +505,9 @@ class _Fetch:
 
 
 class _ReadPool:
-    def __init__(self, window):
+    def __init__(self, window, profile):
         self._window = window
+        self._profile = profile
         self._pending = {}
         self._lock = threading.Lock()
 
@@ -386,7 +520,10 @@ class _ReadPool:
                 self._pending.update(fresh)
             for _, group in entries:
                 group.users += 1
-            return entries, fresh
+        if self._profile and entries:
+            self._profile.add(read_reservations=1, read_requested_refs=len(entries),
+                              read_joined_refs=len(entries) - len(fresh))
+        return entries, fresh
 
     def _drop(self, ref, group, on_release):
         with self._lock:
@@ -463,6 +600,8 @@ class _ReadPool:
                 group = self._pending[ref] = _Fetch()
             group.users += 1
 
+        if self._profile:
+            self._profile.add(read_reservations=1, read_requested_refs=1, read_joined_refs=int(not first))
         drop = partial(self._drop, ref, group, on_release)
         ticket = Future()
 
@@ -575,6 +714,34 @@ class LogicalRef(Mapping):
 
     def __exit__(self, *exc):
         self.release()
+
+
+class _ResolvedPages(Mapping):
+    """Read-only page metadata for one admission. Each retain acquires an independent logical reference."""
+
+    def __init__(self, store, page_keys):
+        self._store = store
+        self._epoch = store._cached_read_epoch
+        self._pages = MappingProxyType({
+            key: None if refs is None else MappingProxyType(dict(refs))
+            for key, refs in zip(page_keys, store.resolve(page_keys))
+        })
+
+    def __getitem__(self, key):
+        return self._pages[key]
+
+    def __iter__(self):
+        return iter(self._pages)
+
+    def __len__(self):
+        return len(self._pages)
+
+    def retain(self, page_key):
+        if self._epoch != self._store._cached_read_epoch:
+            raise PrefixUnavailableError(page_key)
+        if self._store._profile:
+            self._store._profile.add(retain_snapshot_calls=1)
+        return self._store._retain_shards(page_key, self._pages[page_key], check_manifest=True)
 
 
 class _CandidateJournal:
@@ -761,7 +928,17 @@ class HiSparseStore:
 
     def __init__(self, client, window_bytes, *, owner_client=None, namespace="hisparse", durable=False, profile=False,
                  candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None, host_cache_provider=None,
-                 expected_owner_id=None):
+                 expected_owner_id=None, sparse_chunk_bytes=None, sparse_index_max_bps=None):
+        if sparse_chunk_bytes is None:
+            sparse_chunk_bytes = int(os.getenv("HISPARSE_SPARSE_CHUNK_BYTES", "0"))
+        if type(sparse_chunk_bytes) is not int or not 0 <= sparse_chunk_bytes <= _MAX_CHUNK_BYTES:
+            raise ValueError("sparse_chunk_bytes must be an integer in [0, 2**63 - 1]")
+        if sparse_index_max_bps is None:
+            sparse_index_max_bps = int(os.getenv("HISPARSE_CHUNK_INDEX_MAX_BPS", "0"))
+        if type(sparse_index_max_bps) is not int or not 0 <= sparse_index_max_bps <= 10000:
+            raise ValueError("sparse_index_max_bps must be an integer in [0, 10000]")
+        self.sparse_chunk_bytes = sparse_chunk_bytes
+        self.sparse_index_max_bps = sparse_index_max_bps
         self._reader = client
         self._writer = client if owner_client is None else owner_client
         if expected_owner_id is not None and (not isinstance(expected_owner_id, str) or not expected_owner_id.strip()):
@@ -780,7 +957,8 @@ class HiSparseStore:
         self._window = _Window(window_bytes)
         self._profile = _Profile() if profile else None
         self._scope_write_profile = None
-        self._reads = _ReadPool(self._window)
+        self._reads = _ReadPool(self._window, self._profile)
+        self._device_gather_fault = threading.Event()
         self._cached_read_epoch = 0
         if type(durable) is not bool:
             raise TypeError("durable must be bool")
@@ -848,15 +1026,30 @@ class HiSparseStore:
     def _data_key(self, op_id, digest, size):
         return f"{self._key('data', op_id)}.{size}.{digest}"
 
-    def _ref(self, op_id, digest, size):
-        return ObjectRef(self._data_key(op_id, digest, size), size, digest, self.durable, op_id)
+    def _payload_ref(self, op_id, data):
+        size, digest = data.nbytes, _digest(data)
+        chunk = self.sparse_chunk_bytes
+        limit = _MAX_CHUNKS
+        if chunk and self.sparse_index_max_bps:
+            # Each complete quartet in the Base64 budget carries at most three digest bytes.
+            quartets = size * self.sparse_index_max_bps // (10000 * 4)
+            limit = min(limit, quartets * 3 // _DIGEST_BYTES)
+        if not chunk or size <= chunk or limit < 2:
+            return ObjectRef(self._data_key(op_id, digest, size), size, digest, self.durable, op_id)
+        chunk <<= ((size - 1) // (chunk * limit)).bit_length()
+        table = b"".join(hashlib.sha256(data[i:i + chunk]).digest() for i in range(0, size, chunk))
+        binding = _chunk_identity(size, digest, chunk, table)
+        key = f"{self._key('data2', op_id)}.{size}.{binding}"
+        return ObjectRef(key, size, digest, self.durable, op_id, chunk, table)
 
     def _check_ref(self, ref):
         if (type(ref) is not ObjectRef or type(ref.size) is not int or ref.size <= 0
                 or type(ref.durable) is not bool or not isinstance(ref.digest, str)
                 or not _DIGEST.fullmatch(ref.digest)):
             raise ValueError("invalid HiSparse object reference")
-        if ref.durable != self.durable or self._data_key(ref.op_id, ref.digest, ref.size) != ref.key:
+        key = (f"{self._key('data2', ref.op_id)}.{ref.size}.{ref._binding}" if ref.chunk_bytes
+               else self._data_key(ref.op_id, ref.digest, ref.size))
+        if ref.durable != self.durable or key != ref.key:
             raise ValueError("object reference outside store scope or confirmation policy")
 
     def _present(self, client, keys):
@@ -934,7 +1127,7 @@ class HiSparseStore:
     def _commit_bytes(self, op_id, data):
         if self._profile:
             return self._commit_group({op_id: data}, None, batch=False)[0]
-        ref = self._ref(op_id, _digest(data), data.nbytes)
+        ref = self._payload_ref(op_id, data)
         record = _encode({"type": "object", "ref": ref.to_dict()})
         self._checked_bytes(self._key("intent", op_id), record)
         self._writer.set_immutable(ref.key, data, durable=self.durable)
@@ -1050,11 +1243,25 @@ class HiSparseStore:
                 samples[prefix + "_verify_ns"] = perf_counter_ns() - start
                 samples[prefix + "_verify_calls"] = 1
 
+    def _record_write_sizes(self, samples, refs, records):
+        indexed = payload = raw = encoded = 0
+        for ref in refs:
+            length = len(ref.chunk_digests)
+            if length:
+                indexed += 1
+                payload += ref.size
+                raw += length
+                encoded += 4 * ((length + 2) // 3)
+        copies = 1 if self._data_receipt else 2
+        samples.update(write_indexed_objects=indexed, write_indexed_bytes=payload,
+                       write_chunk_count=raw // _DIGEST_BYTES, write_chunk_table_bytes=raw,
+                       write_chunk_base64_bytes=encoded, write_record_bytes=copies * sum(map(len, records)))
+
     def _commit_group(self, pending, executor, *, batch=True):
         profile = self._profile
         samples = Counter() if profile else None
         start = perf_counter_ns() if profile else 0
-        refs = [self._ref(op_id, _digest(data), data.nbytes) for op_id, data in pending.items()]
+        refs = [self._payload_ref(op_id, data) for op_id, data in pending.items()]
         hashed = perf_counter_ns() if profile else 0
         records = [_encode({"type": "object", "ref": ref.to_dict()}) for ref in refs]
         intents = [(self._key("intent", op_id), record) for op_id, record in zip(pending, records)]
@@ -1081,6 +1288,7 @@ class HiSparseStore:
                 samples.update(write_batch_groups=1, write_batch_verify_calls=1 if self._data_receipt else 2)
             if self._data_receipt:
                 samples["write_data_receipts"] = len(refs)
+            self._record_write_sizes(samples, refs, records)
             profile.add(commits=len(refs), committed_bytes=sum(ref.size for ref in refs), **samples)
             if self._scope_write_profile is not None:
                 self._scope_write_profile.add(**samples)
@@ -1228,17 +1436,36 @@ class HiSparseStore:
             self.reconcile_candidate_offline(record["page"], record["attempt"], record["roles"])
             self._journal.remove(record["attempt"])
 
-    def resolve(self, page_keys):
+    @staticmethod
+    def _page_keys(page_keys):
         if isinstance(page_keys, (str, bytes)):
             raise TypeError("supply a collection of page keys")
-        page_keys = list(page_keys)
-        records = self._read_records([self._key("manifest", name) for name in page_keys])
-        result = []
-        for page, record in zip(page_keys, records):
+        return list(page_keys)
+
+    def _resolve_unique(self, page_keys):
+        start = perf_counter_ns() if self._profile else 0
+        result = dict.fromkeys(page_keys)
+        records = self._read_records([self._key("manifest", name) for name in result])
+        for page, record in zip(result, records):
             if record is not None and record.get("page") != page:
                 raise ValueError("misaddressed page manifest")
-            result.append(None if record is None else self._manifest_refs(record))
+            result[page] = None if record is None else self._manifest_refs(record)
+        if self._profile:
+            self._profile.add(resolve_calls=1, resolve_keys=len(page_keys), resolve_unique_keys=len(result),
+                              resolve_hits=sum(value is not None for value in result.values()),
+                              resolve_ns=perf_counter_ns() - start)
         return result
+
+    def resolve(self, page_keys):
+        keys = self._page_keys(page_keys)
+        unique = self._resolve_unique(keys)
+        if len(unique) == len(keys):
+            return list(unique.values())
+        return [None if unique[key] is None else unique[key].copy() for key in keys]
+
+    def resolve_snapshot(self, page_keys):
+        """Resolve once for this admission, then call snapshot.retain(key) for each page in use."""
+        return _ResolvedPages(self, self._page_keys(page_keys))
 
     def locations(self, refs):
         """Query directory placement without fetching payloads."""
@@ -1257,6 +1484,9 @@ class HiSparseStore:
     def retain(self, page_key):
         """Shared manifests and dependencies use immutable, non-TTL keys."""
         shards, = self.resolve([page_key])
+        return self._retain_shards(page_key, shards, check_manifest=False)
+
+    def _retain_shards(self, page_key, shards, *, check_manifest):
         if shards is None:
             raise PrefixUnavailableError(page_key)
         keys = list(dict.fromkeys(ref.key for ref in shards.values()))
@@ -1268,11 +1498,14 @@ class HiSparseStore:
                 raise PrefixUnavailableError(page_key)
             raise RuntimeError("incomplete logical reference acquisition")
         try:
-            exists = self._present(self._reader, keys)
-            if len(exists) != len(keys):
-                raise RuntimeError("incomplete directory response")
-            if not all(exists):
-                raise PrefixUnavailableError(page_key)
+            check = keys + [self._key("manifest", page_key)] if check_manifest else keys
+            for start in range(0, len(check), _NATIVE_GET_LIMIT):
+                group = check if len(check) <= _NATIVE_GET_LIMIT else check[start:start + _NATIVE_GET_LIMIT]
+                exists = self._present(self._reader, group)
+                if len(exists) != len(group):
+                    raise RuntimeError("incomplete directory response")
+                if not all(exists):
+                    raise PrefixUnavailableError(page_key)
         except BaseException:
             held.release()
             raise
@@ -1310,10 +1543,11 @@ class HiSparseStore:
                         read_checksum_ns=perf_counter_ns() - fetched)
         return result
 
-    def _load_read_batch(self, refs):
+    def _load_read_batch(self, refs, *, stats=None):
         profile = self._profile
+        start = perf_counter_ns() if stats is not None else 0
         buffers = self._get_read_buffers([ref.key for ref in refs])
-        fetched = perf_counter_ns() if profile else 0
+        fetched = perf_counter_ns() if profile or stats is not None else 0
         if len(buffers) != len(refs):
             raise RuntimeError("incomplete batch read response")
         results = []
@@ -1322,6 +1556,12 @@ class HiSparseStore:
                 results.append(self._verified_buffer(ref, buffer))
             except Exception as exc:
                 results.append(exc.with_traceback(None))
+        if stats is not None:
+            stats["native_ns"] += fetched - start
+            stats["checksum_ns"] += perf_counter_ns() - fetched
+            stats["native_calls"] += 1
+            stats["native_keys"] += len(refs)
+            stats["materialized_bytes"] += sum(ref.size for ref in refs)
         if profile:
             sizes = [ref.size for ref, result in zip(refs, results) if not isinstance(result, BaseException)]
             profile.add(materializations=len(sizes), materialized_bytes=sum(sizes),
@@ -1335,11 +1575,124 @@ class HiSparseStore:
 
     def acquire_reads(self, refs):
         """Return independent leases in input order. Failure releases the whole caller batch."""
+        return self._acquire_reads(refs, self._load_read_batch)
+
+    def acquire_reads_with_stats(self, refs):
+        """Attribute fresh SDK reads to this call, excluding joined reads and concurrent callers."""
+        stats = dict(native_calls=0, native_keys=0, materialized_bytes=0, native_ns=0, checksum_ns=0)
+        leases = self._acquire_reads(refs, partial(self._load_read_batch, stats=stats))
+        return leases, stats
+
+    def _can_read_intervals(self):
+        supports = getattr(self._reader, "supports_read_intervals", None)
+        return (callable(supports) and supports() is True
+                and callable(getattr(self._reader, "read_intervals", None)))
+
+    def sparse_read_granularity(self, ref):
+        """Return zero for legacy objects and clients without verified interval support."""
+        self._check_ref(ref)
+        return ref.chunk_bytes if ref.chunk_bytes and self._can_read_intervals() else 0
+
+    @staticmethod
+    def _read_plan(ref, ranges, supported, stats):
+        requested = _requested_intervals(ref, ranges)
+        selected = sum(end - start for start, end in requested)
+        stats["sparse_selected_bytes"] += selected
+        if selected == ref.size:
+            return ref
+        chunk = ref.chunk_bytes
+        if not chunk:
+            stats["sparse_unindexed_pages"] += 1
+        elif not supported:
+            stats["sparse_backend_missing_pages"] += 1
+        else:
+            aligned = _merge_intervals((a // chunk * chunk, min(ref.size, (b + chunk - 1) // chunk * chunk))
+                                       for a, b in requested)
+            intervals = tuple((a, b - a) for a, b in aligned)
+            size = sum(n for _, n in intervals)
+            if size < ref.size:
+                stats["sparse_pages"] += 1
+                stats["sparse_ranges"] += len(intervals)
+                return _SparsePlan(ref, intervals, size)
+            stats["sparse_aligned_full_pages"] += 1
+        stats["sparse_fallback_pages"] += 1
+        return ref
+
+    def acquire_sparse_reads(self, items):
+        """Gather verified byte ranges in source order. Use lease.ranges to address each compact view."""
+        stats = dict(native_calls=0, native_keys=0, materialized_bytes=0, native_ns=0, checksum_ns=0,
+                     sparse_pages=0, sparse_ranges=0, sparse_selected_bytes=0, sparse_fallback_pages=0,
+                     sparse_unindexed_pages=0, sparse_backend_missing_pages=0, sparse_aligned_full_pages=0,
+                     sparse_copy_bytes=0, sparse_copy_ns=0)
+        plans = []
+        supported = self._can_read_intervals()
+        for ref, ranges in items:
+            self._check_ref(ref)
+            plans.append(self._read_plan(ref, ranges, supported, stats))
+        entries, fresh = self._reserve_reads(plans)
+        load = partial(self._load_sparse_batch, stats=stats)
+        leases = self._reads.acquire_batch(entries, fresh, load, self._end_read)
+        for lease, plan in zip(leases, plans):
+            lease.ranges = plan.ranges if isinstance(plan, _SparsePlan) else ((0, plan.size),)
+        if self._profile:
+            self._profile.add(**{k: v for k, v in stats.items() if k.startswith("sparse_")})
+        return leases, stats
+
+    def _load_sparse_batch(self, entries, *, stats):
+        partials = [p for p in entries if isinstance(p, _SparsePlan)]
+        if not partials:
+            return self._load_read_batch(entries, stats=stats)
+        temporary = sum(p.size for p in partials if len(p.ranges) > 1)
+        if temporary:
+            self._window.reserve(temporary)
+        try:
+            compact = self._read_intervals(partials, stats)
+        finally:
+            if temporary:
+                self._window.release(temporary)
+        if len(partials) == len(entries):
+            return compact
+        full = iter(self._load_read_batch([p for p in entries if isinstance(p, ObjectRef)], stats=stats))
+        parts = iter(compact)
+        return [next(parts) if isinstance(p, _SparsePlan) else next(full) for p in entries]
+
+    def _read_intervals(self, plans, stats):
+        requests = [(p.ref.key, start, length) for p in plans for start, length in p.ranges]
+        start = perf_counter_ns()
+        buffers = self._reader.read_intervals(requests)
+        fetched = perf_counter_ns()
+        calls = getattr(buffers, "native_calls", 1)
+        if len(buffers) != len(requests) or type(calls) is not int or not 1 <= calls <= len(requests):
+            raise RuntimeError("incomplete interval response or invalid native batch count")
+        prior_copy = stats["sparse_copy_ns"]
+        results = []
+        index = size = count = 0
+        for plan in plans:
+            try:
+                results.append(_compact_read(plan, buffers, index, stats))
+                size += plan.size
+                count += 1
+            except Exception as exc:
+                results.append(exc.with_traceback(None))
+            index += len(plan.ranges)
+        checked = perf_counter_ns() - fetched - (stats["sparse_copy_ns"] - prior_copy)
+        stats["native_calls"] += calls
+        stats["native_keys"] += len(requests)
+        stats["materialized_bytes"] += size
+        stats["native_ns"] += fetched - start
+        stats["checksum_ns"] += checked
+        if self._profile:
+            self._profile.add(read_native_calls=calls, read_native_keys=len(requests), read_native_ns=fetched - start,
+                              materializations=count, materialized_bytes=size, read_checksum_ns=checked,
+                              read_batches=calls, read_batch_reads=len(plans))
+        return results
+
+    def _acquire_reads(self, refs, load):
         refs = list(refs)
         for ref in refs:
             self._check_ref(ref)
         entries, fresh = self._reserve_reads(refs)
-        return self._reads.acquire_batch(entries, fresh, self._load_read_batch, self._end_read)
+        return self._reads.acquire_batch(entries, fresh, load, self._end_read)
 
     def _subscribe(self, ref, executor, on_release=None):
         self._check_ref(ref)
@@ -1379,7 +1732,57 @@ class HiSparseStore:
     def acquire_device_read(self, ref):
         """Acquire an authenticated provider lease for one immutable object in this scope."""
         self._check_ref(ref)
+        if self._device_gather_fault.is_set():
+            raise DeviceGatherDrainError("device read session is quarantined")
         return self._open_device_read(ref)
+
+    @property
+    def device_gather_limit(self):
+        provider = self._device_read_backend
+        limit = getattr(provider, "device_gather_limit", 0)
+        if type(limit) is not int or limit < 1 or not callable(getattr(provider, "gather_verified_device_batch", None)):
+            return 0
+        return limit
+
+    def gather_device_batch(self, items, destination, *, stream):
+        """Synchronously gather one scope into a byte view. Return bytes visible on the consumer stream."""
+        if self._device_gather_fault.is_set():
+            raise DeviceGatherDrainError("device read session is quarantined")
+        limit = self.device_gather_limit
+        if not limit:
+            raise NotImplementedError("verified device batch reads are unavailable for this session")
+        items = tuple(items)
+        if not 1 <= len(items) <= limit:
+            raise ValueError("invalid device gather batch size")
+        gather = self._device_read_backend.gather_verified_device_batch
+        guards, batch, intervals = [], [], []
+        try:
+            for ref, spans in items:
+                guards.append(self.acquire_cached_read_guard(ref))
+                checked = _checked_device_spans(spans, ref.size, len(destination), intervals)
+                batch.append((ref.key, ref.size, ref.digest, checked))
+            intervals.sort()
+            expected = end = 0
+            for lo, hi in intervals:
+                if lo < end:
+                    raise ValueError("overlapping device gather destinations")
+                expected += hi - lo
+                end = hi
+            if self._device_gather_fault.is_set():
+                raise DeviceGatherDrainError("device read session is quarantined")
+            try:
+                visible = gather(batch, destination, stream=stream)
+                if type(visible) is not int or visible != expected:
+                    raise ValueError("invalid device gather completion length")
+            except BaseException as exc:
+                self._device_gather_fault.set()
+                _device_gather_quarantine.append((self, guards, batch, destination, stream))
+                guards = ()
+                raise DeviceGatherDrainError("device batch visibility or drain unknown") from exc
+            return visible
+        finally:
+            for guard in guards:
+                guard.release()
 
     @property
     def _device_read_backend(self):
@@ -1504,9 +1907,12 @@ class _PrivateStore(HiSparseStore):
         super().__init__(parent._reader, parent.window_bytes, owner_client=parent._writer,
                          namespace=scope, durable=parent.durable, rh2d_mode=parent.rh2d_mode,
                          device_read_provider=parent._device_read_provider,
-                         host_cache_provider=parent._host_cache_provider, expected_owner_id=parent._expected_owner_id)
+                         host_cache_provider=parent._host_cache_provider, expected_owner_id=parent._expected_owner_id,
+                         sparse_chunk_bytes=parent.sparse_chunk_bytes,
+                         sparse_index_max_bps=parent.sparse_index_max_bps)
         self._window = parent._window
         self._reads = parent._reads
+        self._device_gather_fault = parent._device_gather_fault
         self._profile = parent._profile
         self._data_receipt = data_receipt
         self._native_nx_batch = parent._native_nx_batch
@@ -1932,11 +2338,26 @@ class _SnapshotReader:
             raise ValueError("shard outside claimed snapshot")
         return self._store.read_into_host_cache(ref, registration, offset)
 
-    def acquire_reads(self, refs):
+    def _checked_refs(self, refs):
         refs = list(refs)
         if any(ref not in self._allowed for ref in refs):
             raise ValueError("shard outside claimed snapshot")
-        return self._store.acquire_reads(refs)
+        return refs
+
+    def acquire_reads(self, refs):
+        return self._store.acquire_reads(self._checked_refs(refs))
+
+    def acquire_reads_with_stats(self, refs):
+        return self._store.acquire_reads_with_stats(self._checked_refs(refs))
+
+    def sparse_read_granularity(self, ref):
+        self._checked_refs([ref])
+        return self._store.sparse_read_granularity(ref)
+
+    def acquire_sparse_reads(self, items):
+        items = [(ref, ranges) for ref, ranges in items]
+        self._checked_refs(ref for ref, _ in items)
+        return self._store.acquire_sparse_reads(items)
 
     def acquire_read(self, ref):
         if ref not in self._allowed:
@@ -1955,6 +2376,16 @@ class _SnapshotReader:
         if ref not in self._allowed:
             raise ValueError("shard outside claimed snapshot")
         return self._store.acquire_device_read(ref)
+
+    @property
+    def device_gather_limit(self):
+        return self._store.device_gather_limit
+
+    def gather_device_batch(self, items, destination, *, stream):
+        items = [(ref, spans) for ref, spans in items]
+        if any(ref not in self._allowed for ref, _ in items):
+            raise ValueError("shard outside claimed snapshot")
+        return self._store.gather_device_batch(items, destination, stream=stream)
 
     def prefetch(self, ref, *, executor):
         if ref not in self._allowed:

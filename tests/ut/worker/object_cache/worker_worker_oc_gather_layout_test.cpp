@@ -94,6 +94,24 @@ TEST(WorkerWorkerOcGatherLayoutTest, AcceptsExplicitCompatibleUrmaLayout)
     EXPECT_EQ(subgroups[0].byteSize, 208u);
 }
 
+TEST(WorkerWorkerOcGatherLayoutTest, RejectsPartialReadInOtherwiseContiguousBatch)
+{
+    BatchGetObjectRemoteReqPb request;
+    AllowAggregateGather(request, 4);
+    AddUrmaRequest(request, 8, 0x1000, 64);
+    auto *item = AddUrmaRequest(request, 8, 0x1000, 76);
+    std::vector<AggregateGatherSubgroup> subgroups;
+    item->set_read_size(8);
+    ASSERT_TRUE(BuildAggregateGatherPlan(request, 4, 1024, 1024, 1024, subgroups));
+    item->set_read_size(3);
+    EXPECT_FALSE(BuildAggregateGatherPlan(request, 4, 1024, 1024, 1024, subgroups));
+    EXPECT_TRUE(subgroups.empty());
+    item->set_read_size(0);
+    item->set_read_offset(1);
+    EXPECT_FALSE(BuildAggregateGatherPlan(request, 4, 1024, 1024, 1024, subgroups));
+    EXPECT_TRUE(subgroups.empty());
+}
+
 TEST(WorkerWorkerOcGatherLayoutTest, RejectsClientPayloadOnlyUrmaLayout)
 {
     BatchGetObjectRemoteReqPb request;

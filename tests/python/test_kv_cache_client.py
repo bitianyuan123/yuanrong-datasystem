@@ -21,7 +21,7 @@ import random
 import json
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import pickle
 import ctypes
 import struct
@@ -87,6 +87,56 @@ def unpack_from(source):
     return [mv[offset:offset + length] for offset, length in offsets]
 
 
+class TestReadIntervalBatches(unittest.TestCase):
+    def setUp(self):
+        self.client = KVClient.__new__(KVClient)
+        self.client._interval_reads_enabled = True
+        self.client._client = Mock()
+        self.status = Mock()
+        self.status.is_error.return_value = False
+
+    def test_batch_limit_and_duplicate_order(self):
+        calls = []
+
+        def read(batch):
+            self.assertEqual(len(batch), len({key for key, _, _ in batch}))
+            calls.append(len(batch))
+            return self.status, [buffer] * len(batch)
+
+        buffer = Mock()
+        buffer.GetSize.return_value = 1
+        self.client._client.ReadIntervals.side_effect = read
+        items = [(str(i), 0, 1) for i in range(10001)] + [("0", 3, 1)]
+        result = self.client.read_intervals(items)
+        self.assertEqual(len(items), len(result))
+        self.assertEqual(calls, [10000, 1, 1])
+        self.assertEqual(result.native_calls, len(calls))
+        self.assertEqual(self.client.read_intervals([]).native_calls, 0)
+
+    def test_rejects_invalid_ranges_before_read(self):
+        for bad in [("", 0, 1), ("a", -1, 1), ("a", 0, 0), ("a", True, 1), ("a", (1 << 64) - 1, 1)]:
+            with self.assertRaises(ValueError):
+                self.client.read_intervals([("a", 0, 1), bad])
+        self.client._client.ReadIntervals.assert_not_called()
+
+    def test_routed_reader_does_not_offer_intervals(self):
+        self.client._interval_reads_enabled = False
+        self.assertFalse(self.client.supports_read_intervals())
+        with self.assertRaises(RuntimeError):
+            self.client.read_intervals([("a", 0, 1)])
+        self.client._client.ReadIntervals.assert_not_called()
+
+    def test_incomplete_and_old_binding(self):
+        for response in ([], [None], [None, None]):
+            self.client._client.ReadIntervals.return_value = self.status, response
+            with self.assertRaises(RuntimeError):
+                self.client.read_intervals([("a", 0, 1)])
+        self.client._client = object()
+        self.assertFalse(self.client.supports_read_intervals())
+        with self.assertRaises(RuntimeError):
+            self.client.read_intervals([("a", 0, 1)])
+
+
 class TestKVClientMethods(unittest.TestCase):
     """
     Features: State cache client python interface test.
@@ -116,6 +166,24 @@ class TestKVClientMethods(unittest.TestCase):
         work_addr = work_address.get("value")
         cls.host, cls.port = work_addr.split(":")
         cls.port = int(cls.port)
+
+    def test_read_intervals_exact_order_and_bounds(self):
+        client = KVClient(self.host, self.port)
+        client.init()
+        self.assertTrue(client.supports_read_intervals())
+        a, b = self.random_str(), self.random_str()
+        try:
+            client.set(a, b"abcdefgh")
+            client.set(b, b"0123456789")
+            values = client.read_intervals([(a, 6, 2), (b, 0, 3), (a, 1, 2), (b, 7, 3)])
+            self.assertEqual(values.native_calls, 2)
+            self.assertEqual([bytes(value.immutable_data()) for value in values], [b"gh", b"012", b"bc", b"789"])
+            self.assertEqual(bytes(client.get_read_only_buffers([a])[0].immutable_data()), b"abcdefgh")
+            for invalid in [[(a, 7, 2)], [(b, 10, 1)], [(a, 1, 2), (self.random_str(), 0, 1)]]:
+                with self.assertRaises(RuntimeError):
+                    client.read_intervals(invalid)
+        finally:
+            client.delete([a, b])
 
     def test_hisparse_fixed_owner_batch_and_private_receipts(self):
         writer = KVClient(self.host, self.port, enable_local_cache=False)

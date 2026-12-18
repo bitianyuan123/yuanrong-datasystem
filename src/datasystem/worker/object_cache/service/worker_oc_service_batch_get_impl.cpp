@@ -178,7 +178,7 @@ bool WorkerOcServiceGetImpl::CanUpdateCopyMeta(const std::map<ReadKey, LockedEnt
     }
     auto entryIt = entries.find(ReadKey(objectKey));
     return entryIt != entries.end() && entryIt->second.safeObj != nullptr && entryIt->second.safeObj->Get() != nullptr
-           && entryIt->second.safeObj->Get()->GetShmUnit() != nullptr;
+           && entryIt->second.safeObj->Get()->IsShmUnitExistsAndComplete();
 }
 
 Status WorkerOcServiceGetImpl::BatchGetRetrieveRemotePayload(uint64_t completeDataSize, ReadObjectKV &objectKV,

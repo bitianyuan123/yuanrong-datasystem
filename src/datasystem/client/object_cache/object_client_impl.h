@@ -310,6 +310,8 @@ public:
     Status Get(const std::vector<std::string> &objectKeys, int64_t subTimeoutMs, std::vector<Optional<Buffer>> &buffers,
                bool queryL2Cache = true, bool isRH2DSupported = false, int32_t requestTimeoutMs = 0);
 
+    Status Read(const std::vector<ReadRangeParam> &readParams, std::vector<Optional<Buffer>> &buffers);
+
     /**
      * @brief Invoke worker client to get an object.
      * @param[in] objectKeys The vector of the object key.
@@ -1264,7 +1266,7 @@ private:
                                     std::vector<std::shared_ptr<Buffer>> &buffers, Status *ingressRpcStatus);
     Status GetFromLocalWorker(const std::vector<std::string> &objectKeys, int64_t subTimeoutMs,
                               std::vector<std::shared_ptr<Buffer>> &buffers, bool queryL2Cache, bool isRH2DSupported,
-                              int32_t requestTimeoutMs);
+                              int32_t requestTimeoutMs, const std::vector<ReadRangeParam> &readParams = {});
     Status GetWithLocalPreference(const std::vector<std::string> &objectKeys, int64_t subTimeoutMs,
                                   std::vector<std::shared_ptr<Buffer>> &buffers, bool queryL2Cache,
                                   bool isRH2DSupported, int32_t requestTimeoutMs, bool traceEnabled);
