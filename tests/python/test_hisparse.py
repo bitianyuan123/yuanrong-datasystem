@@ -497,6 +497,31 @@ class SparseReadTest(unittest.TestCase):
             self.store.acquire_read(self.ref)
         self.assertEqual(self.store.window_used, 0)
 
+    def test_native_packed_read_needs_only_one_window_and_verifies_the_returned_view(self):
+        reader = HiSparseStore(self.kv, 8)
+        self.kv.packed_intervals = True
+        requests = [(self.ref, [(0, 1), (8, 1)])]
+        with self.assertRaisesRegex(RuntimeError, "missing packed"):
+            reader.acquire_sparse_reads(requests)
+        self.assertEqual(reader.window_used, 0)
+        response = self.kv.read_intervals([(self.ref.key, 0, 4), (self.ref.key, 8, 4)])
+        self.kv.read_intervals = lambda _: response
+        for wrong in (b"abcd", b"ijklabcd"):
+            response.compact_view = lambda index, count: wrong
+            with self.assertRaisesRegex(ValueError, "packed|checksum"):
+                reader.acquire_sparse_reads(requests)
+            self.assertEqual(reader.window_used, 0)
+        data = b"abcdijkl"
+        response.compact_view = lambda index, count: data
+        leases, stats = reader.acquire_sparse_reads(requests)
+        with leases[0] as lease:
+            self.assertIs(lease.view.obj, data)
+            self.assertTrue(lease.view.readonly)
+            self.assertEqual(reader.window_used, 8)
+        self.assertEqual(stats["sparse_copy_bytes"], 0)
+        self.assertEqual(stats["sparse_contiguous_bytes"], 8)
+        self.assertEqual(reader.window_used, 0)
+
     def test_sparse_read_uses_compact_budget_and_releases_scratch(self):
         reader = HiSparseStore(self.kv, 8, sparse_chunk_bytes=0)
         with self.assertRaises(ReadWindowFull):

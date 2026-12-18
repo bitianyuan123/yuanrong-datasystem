@@ -15,6 +15,7 @@
  * Description: Defines the worker worker service processing main class.
  */
 #include "datasystem/worker/object_cache/worker_worker_oc_service_impl.h"
+#include "datasystem/worker/object_cache/interval_owner_hints.h"
 
 #include "datasystem/worker/object_cache/service/worker_oc_service_append_impl.h"
 
@@ -1153,6 +1154,10 @@ Status WorkerWorkerOCServiceImpl::GetObjectRemoteImpl(const GetObjectRemoteReqPb
     const auto *batchReader = batchRh2dContext ? batchRh2dContext->hixlReader : nullptr;
     const auto *reader = req.has_hixl_reader() ? &req.hixl_reader() : batchReader;
     if ((*safeEntry)->IsAppend()) {
+        if (req.read_size() && version != 0 && IndexedMemorySize(objectKey) != 0) {
+            safeEntry->RUnlock();
+            RETURN_STATUS(K_WORKER_PULL_OBJECT_NOT_FOUND, "Indexed object changed to Append");
+        }
         RETURN_IF_NOT_OK(ReadAppendObject(req, rsp, outPayload, batchRh2dContext, *safeEntry,
                                           reader == nullptr && batchPtr == nullptr));
         if (fromClientRead) {
@@ -1170,6 +1175,9 @@ Status WorkerWorkerOCServiceImpl::GetObjectRemoteImpl(const GetObjectRemoteReqPb
     auto &entry = *safeEntry;
     CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(!entry->stateInfo.IsCacheInvalid() && !entry->IsInvalid(), K_INVALID,
                                          FormatString("[ObjectKey %s] is invalid", objectKey));
+    if (req.read_size() && version != 0 && entry->GetCreateTime() != version && IndexedMemorySize(objectKey)) {
+        RETURN_STATUS(K_WORKER_PULL_OBJECT_NOT_FOUND, "Indexed object version changed before remote read");
+    }
     LOG_IF(WARNING, version != 0 && entry->GetCreateTime() != version) << FormatString(
         "[ObjectKey %s] Version: %ld, require version: %ld", objectKey, entry->GetCreateTime(), version);
 

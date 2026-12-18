@@ -144,19 +144,23 @@ def _requested_intervals(ref, ranges):
     return _merge_intervals(intervals)
 
 
+def _verify_slice(ref, view, offset, length):
+    if view.nbytes != length:
+        raise ValueError("short sparse read")
+    chunk = ref.chunk_bytes
+    for pos in range(0, length, chunk):
+        index = (offset + pos) // chunk * _DIGEST_BYTES
+        expected = ref.chunk_digests[index:index + _DIGEST_BYTES]
+        if hashlib.sha256(view[pos:pos + chunk]).digest() != expected:
+            raise ValueError("sparse chunk checksum mismatch")
+
+
 def _verified_part(ref, buffer, offset, length):
     if buffer is None:
         raise KeyError(ref.key)
     view = buffer.immutable_data().cast("B").toreadonly()
     try:
-        if view.nbytes != length:
-            raise ValueError("short sparse read")
-        chunk = ref.chunk_bytes
-        for pos in range(0, length, chunk):
-            index = (offset + pos) // chunk * _DIGEST_BYTES
-            expected = ref.chunk_digests[index:index + _DIGEST_BYTES]
-            if hashlib.sha256(view[pos:pos + chunk]).digest() != expected:
-                raise ValueError("sparse chunk checksum mismatch")
+        _verify_slice(ref, view, offset, length)
         return view
     except BaseException:
         view.release()
@@ -167,6 +171,22 @@ def _compact_read(plan, buffers, index, stats):
     if len(plan.ranges) == 1:
         buffer = buffers[index]
         return buffer, _verified_part(plan.ref, buffer, *plan.ranges[0])
+    packed = getattr(buffers, "compact_view", None)
+    if callable(packed):
+        owner = packed(index, len(plan.ranges))
+        view = memoryview(owner).cast("B").toreadonly()
+        try:
+            if view.nbytes != plan.size:
+                raise ValueError("wrong packed sparse size")
+            offset = 0
+            for start, length in plan.ranges:
+                _verify_slice(plan.ref, view[offset:offset + length], start, length)
+                offset += length
+            stats["sparse_contiguous_bytes"] += offset
+            return owner, view
+        except BaseException:
+            view.release()
+            raise
     payload = bytearray(plan.size)
     offset = 0
     with memoryview(payload) as target:
@@ -1765,6 +1785,10 @@ class HiSparseStore:
         return (callable(supports) and supports() is True
                 and callable(getattr(self._reader, "read_intervals", None)))
 
+    @property
+    def packed_intervals(self):
+        return getattr(self._reader, "packed_intervals", False) is True
+
     def sparse_read_granularity(self, ref):
         """Return zero for legacy objects and clients without verified interval support."""
         self._check_ref(ref)
@@ -1800,7 +1824,7 @@ class HiSparseStore:
         stats = dict(native_calls=0, native_keys=0, materialized_bytes=0, native_ns=0, checksum_ns=0,
                      sparse_pages=0, sparse_ranges=0, sparse_selected_bytes=0, sparse_fallback_pages=0,
                      sparse_unindexed_pages=0, sparse_backend_missing_pages=0, sparse_aligned_full_pages=0,
-                     sparse_copy_bytes=0, sparse_copy_ns=0)
+                     sparse_copy_bytes=0, sparse_copy_ns=0, sparse_contiguous_bytes=0)
         plans = []
         supported = self._can_read_intervals()
         for ref, ranges in items:
@@ -1819,11 +1843,12 @@ class HiSparseStore:
         partials = [p for p in entries if isinstance(p, _SparsePlan)]
         if not partials:
             return self._load_read_batch(entries, stats=stats)
-        temporary = sum(p.size for p in partials if len(p.ranges) > 1)
+        packed = self.packed_intervals
+        temporary = 0 if packed else sum(p.size for p in partials if len(p.ranges) > 1)
         if temporary:
             self._window.reserve(temporary)
         try:
-            compact = self._read_intervals(partials, stats)
+            compact = self._read_intervals(partials, stats, packed)
         finally:
             if temporary:
                 self._window.release(temporary)
@@ -1833,11 +1858,13 @@ class HiSparseStore:
         parts = iter(compact)
         return [next(parts) if isinstance(p, _SparsePlan) else next(full) for p in entries]
 
-    def _read_intervals(self, plans, stats):
+    def _read_intervals(self, plans, stats, packed):
         requests = [(p.ref.key, start, length) for p in plans for start, length in p.ranges]
         start = perf_counter_ns()
         buffers = self._reader.read_intervals(requests)
         fetched = perf_counter_ns()
+        if packed and not callable(getattr(buffers, "compact_view", None)):
+            raise RuntimeError("missing packed interval view")
         calls = getattr(buffers, "native_calls", 1)
         if len(buffers) != len(requests) or type(calls) is not int or not 1 <= calls <= len(requests):
             raise RuntimeError("incomplete interval response or invalid native batch count")
@@ -2526,6 +2553,10 @@ class _SnapshotReader:
 
     def acquire_reads_with_stats(self, refs):
         return self._store.acquire_reads_with_stats(self._checked_refs(refs))
+
+    @property
+    def packed_intervals(self):
+        return self._store.packed_intervals
 
     def sparse_read_granularity(self, ref):
         self._checked_refs([ref])

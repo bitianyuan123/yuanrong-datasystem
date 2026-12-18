@@ -48,6 +48,8 @@ namespace object_cache {
 
 using QueryMetaMap = std::unordered_map<std::string, master::QueryMetaInfoPb>;
 
+class IntervalOwnerTable;
+
 class WorkerOcServiceGetImpl : public WorkerOcServiceCrudCommonApi,
                                public std::enable_shared_from_this<WorkerOcServiceGetImpl> {
 public:
@@ -1233,6 +1235,7 @@ private:
     std::unique_ptr<AsyncUpdateLocationManager> asyncUpdateLocationManager_{ nullptr };
 
     TbbTransportStubTable tarnsportApiTable_;
+    std::shared_ptr<IntervalOwnerTable> ownerHints_;
 };
 
 }  // namespace object_cache

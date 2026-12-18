@@ -704,6 +704,7 @@ ds_cc_library(
         "worker_worker_oc_service_impl.cpp",
     ],
     deps = [
+        ":interval_owner_hints",
         "//src/datasystem/worker/object_cache/service:worker_oc_service_append_impl",
         ":cache_hit_info",
         "//src/datasystem/worker:worker_flags",
@@ -802,4 +803,9 @@ ds_cc_library(
         "//src/datasystem/common/util:request_context",
     ],
     alwayslink = True,
+)
+
+ds_cc_library(
+    name = "interval_owner_hints",
+    hdrs = ["interval_owner_hints.h"],
 )

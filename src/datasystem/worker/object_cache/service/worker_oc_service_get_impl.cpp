@@ -15,6 +15,7 @@
  * Description: Defines the worker service Get process.
  */
 #include "datasystem/common/util/uuid_generator.h"
+#include "datasystem/worker/object_cache/interval_owner_hints.h"
 #include "datasystem/worker/object_cache/service/worker_oc_service_get_impl.h"
 
 #include <algorithm>
@@ -93,6 +94,9 @@
 
 DS_DECLARE_bool(enable_transport_fallback);
 DS_DECLARE_uint32(data_migrate_rate_limit_mb);
+DS_DEFINE_uint32(hisparse_owner_hint_entries, 0, "Indexed memory object owner slots per Get service, 0 disables.");
+DS_DEFINE_uint32(hisparse_owner_hint_ttl_ms, 10000, "Fixed lifetime of owner hints, at most 60000 ms.");
+DS_DEFINE_bool(hisparse_owner_hint_trace, false, "Log aggregate interval owner hint counts per request.");
 DS_DEFINE_bool(enable_l2_cache_fallback, true, "Control whether enable fallback to L2 cache when worker failed.");
 using namespace datasystem::worker;
 using namespace datasystem::master;
@@ -292,6 +296,11 @@ std::string BuildExistRedirectExtra(const google::protobuf::RepeatedPtrField<Red
     return nlohmann::json{ { EXIST_REDIRECTS_FIELD, std::move(redirects) } }.dump();
 }
 
+class IntervalOwnerTable final : public IntervalOwnerHints<master::QueryMetaInfoPb> {
+public:
+    using IntervalOwnerHints::IntervalOwnerHints;
+};
+
 WorkerOcServiceGetImpl::WorkerOcServiceGetImpl(WorkerOcServiceCrudParam &initParam,
                                                std::shared_ptr<ThreadPool> memCpyThreadPool,
                                                std::shared_ptr<ThreadPool> threadPool,
@@ -307,6 +316,10 @@ WorkerOcServiceGetImpl::WorkerOcServiceGetImpl(WorkerOcServiceCrudParam &initPar
       rateController_(std::move(rateController)),
       ubAdmission_(std::move(ubAdmission))
 {
+    if (FLAGS_hisparse_owner_hint_entries && FLAGS_hisparse_owner_hint_ttl_ms) {
+        ownerHints_ = std::make_shared<IntervalOwnerTable>(FLAGS_hisparse_owner_hint_entries,
+                                                          FLAGS_hisparse_owner_hint_ttl_ms);
+    }
     workerBatchQueryMetaThreadPool_ =
         std::make_unique<ThreadPool>(1, BATCH_QUERY_META_MAX_THREAD_NUM, "BatchQueryMeta");
     workerBatchRemoteGetThreadPool_ =
@@ -1546,10 +1559,24 @@ Status WorkerOcServiceGetImpl::ProcessObjectsNotExistInLocal(const std::set<Read
     std::vector<std::string> needRemoteGetObjects;
     needRemoteGetObjects.reserve(lockedEntries.size());
     bool hasReadRanges = false;
+    std::vector<master::QueryMetaInfoPb> hinted;
+    const bool useHints = ownerHints_ && request && request->GetClientCommUuid().empty()
+                          && !OsXprtPipln::IsPiplnH2DRequest(request->GetH2DChunkManager())
+                          && !IsRemoteH2DEnabled() && !request->RequiresPerReaderFetch();
     for (const auto &item : lockedEntries) {
         const auto &key = item.first;
-        needRemoteGetObjects.emplace_back(key.objectKey);
         hasReadRanges = hasReadRanges || key.readOffset != 0 || key.readSize != 0;
+        if (useHints && key.readSize) {
+            auto hint = ownerHints_->Find(key.objectKey, key.readOffset, key.readSize);
+            if (hint) {
+                hinted.emplace_back(*hint);
+                continue;
+            }
+        }
+        needRemoteGetObjects.emplace_back(key.objectKey);
+    }
+    if (useHints && hasReadRanges && FLAGS_hisparse_owner_hint_trace) {
+        LOG(INFO) << "HiSparse owner hints: hits=" << hinted.size() << ", misses=" << needRemoteGetObjects.size();
     }
 
     point.RecordAndReset(PerfKey::WORKER_PROCESS_NOT_EXISTS_QUERY_META);
@@ -1565,11 +1592,17 @@ Status WorkerOcServiceGetImpl::ProcessObjectsNotExistInLocal(const std::set<Read
     const bool skipAddLocation = hasReadRanges
         || (request && (request->RequiresPerReaderFetch()
                         || (IsRemoteH2DEnabled() && !request->GetClientCommUuid().empty())));
-    Status result = QueryMetadataFromMaster(needRemoteGetObjects, subTimeout, queryMetaResult, skipAddLocation);
+    Status result;
+    if (!needRemoteGetObjects.empty()) {
+        result = QueryMetadataFromMaster(needRemoteGetObjects, subTimeout, queryMetaResult, skipAddLocation);
+    }
     if (traceEnabled) {
         Trace::Instance().AddLatencyTick(LatencyTickKey::WORKER_QUERYMETA_END);
     }
     if (result.IsError()) {
+        for (const auto &hint : hinted) {
+            needRemoteGetObjects.emplace_back(hint.meta().object_key());
+        }
         lastRc = result;
         // Preserve RPC errors in the request when available; callers without a GetRequest need failedIds
         // so their caller can complete each object with the original error.
@@ -1610,7 +1643,36 @@ Status WorkerOcServiceGetImpl::ProcessObjectsNotExistInLocal(const std::set<Read
     SLOW_LOG_IF_OR_VLOG(INFO, config.rpcSlowerThanUs > 0 && queryMetaUs >= config.rpcSlowerThanUs, 1,
                         FormatString("[Get] Master query done, targets: %d, hits: %d, cost: %.3fms",
                                      objectsNeedGetRemote.size(), queryMetas.size(), queryMetaMs));
+    const bool hasHints = !hinted.empty();
+    if (queryMetas.empty()) {
+        queryMetas.swap(hinted);
+    } else if (hasHints) {
+        queryMetas.insert(queryMetas.end(), std::make_move_iterator(hinted.begin()),
+                          std::make_move_iterator(hinted.end()));
+    }
     auto getRet = GetObjectsFromAnywhere(queryMetas, request, payloads, lockedEntries, failedIds, needRetryIds);
+    if (useHints && hasReadRanges) {
+        for (const auto &info : queryMetas) {
+            const auto &meta = info.meta();
+            const auto &key = meta.object_key();
+            if (getRet.IsError() || failedIds.count(key) || needRetryIds.count(ReadKey(key))) {
+                ownerHints_->Invalidate(key);
+                continue;
+            }
+            // GetObjectsFromAnywhere may filter the response. Only directory results start a new TTL.
+            if (needRemoteGetObjects.empty()
+                || (hasHints && !std::binary_search(needRemoteGetObjects.begin(), needRemoteGetObjects.end(), key))
+                || meta.is_append() || meta.config().data_format() != static_cast<uint32_t>(DataFormat::BINARY)
+                || meta.config().write_mode() != static_cast<uint32_t>(WriteMode::NONE_L2_CACHE)
+                || info.address() == localAddress_.ToString()) {
+                continue;
+            }
+            auto entry = lockedEntries.find(ReadKey(key));
+            if (entry != lockedEntries.end() && entry->first.readSize && entry->first.readSize < meta.data_size()) {
+                ownerHints_->Remember(info);
+            }
+        }
+    }
     CollectFailedRemoteGetVersions(queryMetas, failedIds, failedKeyVersions);
     lastRc = getRet.IsError() ? getRet : lastRc;
     point.Record();
@@ -2921,6 +2983,11 @@ void WorkerOcServiceGetImpl::CheckAndReturnPullNotFoundForRetry(const ObjectMeta
     // If we cannot get data from L2 cache and address is empty, it means that the object may be
     // being deleting or is being cache invalid (so it's location list is empty), so let's return
     // K_WORKER_PULL_OBJECT_NOT_FOUND to let it try get again.
+    if (ownerHints_ && !address.empty() && checkConnectStatus.IsError()
+        && IsIndexedMemoryObject(meta.object_key(), meta.data_size())) {
+        status = Status(K_WORKER_PULL_OBJECT_NOT_FOUND, "Cached endpoint unavailable before submission");
+        return;
+    }
     if (entry->GetShmUnit() == nullptr) {
         if ((address.empty() && !IsNearDeathObject(address, meta)) || checkConnectStatus.GetCode() == K_NOT_FOUND) {
             status = Status(K_WORKER_PULL_OBJECT_NOT_FOUND, "not found");
@@ -3003,6 +3070,10 @@ void WorkerOcServiceGetImpl::TryGetFromL2CacheWhenNotFoundInWorker(const ObjectM
                                                                    bool ifWorkerConnected, ObjectKV &objectKV,
                                                                    Status &status, bool traceEnabled)
 {
+    if (ownerHints_ && status.GetCode() == K_WORKER_PULL_OBJECT_NOT_FOUND
+        && IsIndexedMemoryObject(meta.object_key(), meta.data_size())) {
+        return;
+    }
     if (!FLAGS_enable_l2_cache_fallback) {
         status = Status(K_NOT_FOUND_IN_L2CACHE, status.GetMsg());
         return;
