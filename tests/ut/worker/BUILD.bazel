@@ -5,6 +5,12 @@ load("//bazel:build_defs.bzl", "ds_cc_test", "ds_cc_test_library")
 
 package(default_visibility = ["//visibility:public"])
 
+ds_cc_test(
+    name = "interval_owner_hints_test",
+    srcs = ["object_cache/interval_owner_hints_test.cpp"],
+    deps = ["//src/datasystem/worker/object_cache:interval_owner_hints"],
+)
+
 # 驱逐管理器测试公共辅助库
 ds_cc_test_library(
     name = "eviction_manager_common",

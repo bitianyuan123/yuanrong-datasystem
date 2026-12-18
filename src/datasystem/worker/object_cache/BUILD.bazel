@@ -536,6 +536,7 @@ ds_cc_library(
         "worker_worker_oc_service_impl.cpp",
     ],
     deps = [
+        ":interval_owner_hints",
         ":worker_oc_service_impl",
         ":worker_worker_oc_service_impl_header",
         "//src/datasystem/common/flags:ds_flags",
@@ -639,4 +640,9 @@ ds_cc_library(
         ":worker_worker_transport_service_impl",
     ],
     alwayslink = True,
+)
+
+ds_cc_library(
+    name = "interval_owner_hints",
+    hdrs = ["interval_owner_hints.h"],
 )

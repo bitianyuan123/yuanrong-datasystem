@@ -12,6 +12,12 @@
   worker-to-worker gather eligibility checks together. Exercise disjoint nonzero ranges followed
   by a whole-object read with the owner also hosting the master. Check locations after each step.
 
+- Optional HiSparse routing hints are local to a Get service. Restrict them to immutable, indexed,
+  memory-only partial reads. A hit skips directory lookup only. Keep the ordinary owner lock,
+  object version check, range validation and transport completion path. Never advertise partial SHM.
+  Check mixed hit/miss batches, a stale version after re-creation, fixed TTL and the no-hints baseline.
+  See `tests/ut/worker/object_cache/interval_owner_hints_test.cpp` and the HiSparse host pool guide.
+
 ## Scope
 
 - Paths:

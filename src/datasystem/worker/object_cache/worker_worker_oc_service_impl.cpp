@@ -18,6 +18,7 @@
  * Description: Defines the worker worker service processing main class.
  */
 #include "datasystem/worker/object_cache/worker_worker_oc_service_impl.h"
+#include "datasystem/worker/object_cache/interval_owner_hints.h"
 
 #include <cstdint>
 #include <thread>
@@ -758,6 +759,9 @@ Status WorkerWorkerOCServiceImpl::GetObjectRemoteImpl(const GetObjectRemoteReqPb
     auto &entry = *safeEntry;
     CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(!entry->stateInfo.IsCacheInvalid() && !entry->IsInvalid(), K_INVALID,
                                          FormatString("[ObjectKey %s] is invalid", objectKey));
+    if (req.read_size() && version != 0 && entry->GetCreateTime() != version && IndexedMemorySize(objectKey)) {
+        RETURN_STATUS(K_WORKER_PULL_OBJECT_NOT_FOUND, "Indexed object version changed before remote read");
+    }
     LOG_IF(WARNING, entry->GetCreateTime() != version) << FormatString(
         "[ObjectKey %s] Version: %ld, require version: %ld", objectKey, entry->GetCreateTime(), version);
 

@@ -83,6 +83,7 @@ ds_cc_library(
         "worker_oc_service_get_impl.h",
     ],
     deps = [
+        "//src/datasystem/worker/object_cache:interval_owner_hints",
         ":worker_oc_service_get_impl_header",
         "//include/datasystem/object:object_headers",
         "//include/datasystem/utils:utils_headers",

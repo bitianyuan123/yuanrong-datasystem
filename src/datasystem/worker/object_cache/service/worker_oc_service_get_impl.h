@@ -45,6 +45,8 @@ namespace object_cache {
 
 using QueryMetaMap = std::unordered_map<std::string, master::QueryMetaInfoPb>;
 
+class IntervalOwnerTable;
+
 class WorkerOcServiceGetImpl : public WorkerOcServiceCrudCommonApi,
                                public std::enable_shared_from_this<WorkerOcServiceGetImpl> {
 public:
@@ -201,6 +203,7 @@ public:
     Status NotifyRemoteGet(const NotifyRemoteGetReqPb &req, QueryMetaMap queryMetas, NotifyRemoteGetRspPb &rsp);
 
 private:
+
     using ObjectKeysQueryMetaFailed = std::tuple<std::unordered_set<std::string>, std::unordered_set<std::string>>;
     using TbbTransportStubTable = tbb::concurrent_hash_map<std::string, std::shared_ptr<WorkerRemoteWorkerTransApi>>;
 
@@ -1008,6 +1011,7 @@ private:
     static constexpr size_t OBJECTS_PUZZLED_IDX = 1;
 
     TbbTransportStubTable tarnsportApiTable_;
+    std::shared_ptr<IntervalOwnerTable> ownerHints_;
 };
 
 }  // namespace object_cache
