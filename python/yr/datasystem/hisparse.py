@@ -680,6 +680,99 @@ class IncompletePublication(RuntimeError):
         self.candidate = candidate
 
 
+@dataclass
+class _LiveManifest:
+    shards: Mapping
+    size: int
+    users: int = 1
+
+
+class _LiveManifests:
+    """One authenticated reader, one namespace. Never hold the lock across a client call."""
+
+    def __init__(self, limit, profile):
+        self._limit = limit
+        self._profile = profile
+        self._pid = os.getpid()
+        self._lock = threading.Lock()
+        self._entries = {}
+        self._used = self._revision = 0
+        if profile:
+            profile.add(live_manifest_bytes=0, live_manifest_pages=0)
+
+    def _check_process(self):
+        if self._pid != os.getpid():
+            raise RuntimeError("create a new authenticated HiSparseStore after fork")
+
+    def lookup(self, keys):
+        self._check_process()
+        if any(not isinstance(key, str) or not key for key in keys):
+            raise ValueError("expected a non-empty identifier")
+        with self._lock:
+            return self._revision, {key: self._entries[key] for key in keys if key in self._entries}
+
+    def revision(self):
+        self._check_process()
+        with self._lock:
+            return self._revision
+
+    def _remove(self, key):
+        entry = self._entries.pop(key, None)
+        if entry is not None:
+            self._used -= entry.size
+            if self._profile:
+                self._profile.add(live_manifest_bytes=-entry.size, live_manifest_pages=-1)
+
+    def invalidate(self, keys=None):
+        self._check_process()
+        with self._lock:
+            self._revision += 1
+            if keys is None:
+                keys = list(self._entries)
+            for key in keys:
+                self._remove(key)
+
+    def observe(self, keys, resolved):
+        self._check_process()
+        with self._lock:
+            for key in keys:
+                entry = self._entries.get(key)
+                if entry is not None and entry.shards != resolved[key]:
+                    self._remove(key)
+                    self._revision += 1
+
+    def attach(self, key, shards, size, revision):
+        self._check_process()
+        with self._lock:
+            if revision != self._revision:
+                raise PrefixUnavailableError(key)
+            entry = self._entries.get(key)
+            if entry is not None:
+                if entry.shards is not shards and entry.shards != shards:
+                    self._remove(key)
+                    self._revision += 1
+                    raise CommitConflict("conflicting active page manifests")
+                entry.users += 1
+            elif size > self._limit - self._used:
+                if self._profile:
+                    self._profile.add(live_manifest_rejections=1)
+                return None
+            else:
+                entry = self._entries[key] = _LiveManifest(shards, size)
+                self._used += size
+                if self._profile:
+                    self._profile.add(live_manifest_bytes=size, live_manifest_pages=1)
+            return partial(self._drop, key, entry)
+
+    def _drop(self, key, entry):
+        self._check_process()
+        with self._lock:
+            if self._entries.get(key) is entry:
+                entry.users -= 1
+                if not entry.users:
+                    self._remove(key)
+
+
 class LogicalRef(Mapping):
     """Request ownership of immutable shards, independent of physical read leases."""
 
@@ -687,6 +780,7 @@ class LogicalRef(Mapping):
         self._client = client
         self._shards = shards
         self._keys = keys
+        self._drop_manifest = None
         self._lock = threading.Lock()
 
     def __getitem__(self, role):
@@ -701,6 +795,9 @@ class LogicalRef(Mapping):
     def release(self):
         with self._lock:
             if self._keys:
+                if self._drop_manifest is not None:
+                    self._drop_manifest()
+                    self._drop_manifest = None
                 try:
                     self._keys = self._client.decrease_refs(self._keys)
                 except Exception as exc:
@@ -722,10 +819,20 @@ class _ResolvedPages(Mapping):
     def __init__(self, store, page_keys):
         self._store = store
         self._epoch = store._cached_read_epoch
-        self._pages = MappingProxyType({
-            key: None if refs is None else MappingProxyType(dict(refs))
-            for key, refs in zip(page_keys, store.resolve(page_keys))
-        })
+        live = store._live_manifests
+        if live is None:
+            self._pages = MappingProxyType({
+                key: None if refs is None else MappingProxyType(refs)
+                for key, refs in store._resolve_unique(page_keys).items()
+            })
+        else:
+            self._revision, hits = live.lookup(page_keys)
+            self._sizes = {}
+            pages = store._resolve_unique(page_keys, hits=hits, sizes=self._sizes)
+            self._pages = MappingProxyType({
+                key: refs if refs is None or key in hits else MappingProxyType(refs)
+                for key, refs in pages.items()
+            })
 
     def __getitem__(self, key):
         return self._pages[key]
@@ -739,9 +846,30 @@ class _ResolvedPages(Mapping):
     def retain(self, page_key):
         if self._epoch != self._store._cached_read_epoch:
             raise PrefixUnavailableError(page_key)
-        if self._store._profile:
-            self._store._profile.add(retain_snapshot_calls=1)
-        return self._store._retain_shards(page_key, self._pages[page_key], check_manifest=True)
+        store = self._store
+        live = store._live_manifests
+        if live is not None:
+            revision = live.revision()
+        if store._profile:
+            store._profile.add(retain_snapshot_calls=1)
+        shards = self._pages[page_key]
+        if live is None or shards is None:
+            return store._retain_shards(page_key, shards, check_manifest=True)
+        if revision != self._revision and store.resolve([page_key])[0] != shards:
+            raise PrefixUnavailableError(page_key)
+        try:
+            held = store._retain_shards(page_key, shards, check_manifest=True)
+        except BaseException:
+            live.invalidate([page_key])
+            raise
+        try:
+            if self._epoch != store._cached_read_epoch:
+                raise PrefixUnavailableError(page_key)
+            held._drop_manifest = live.attach(page_key, shards, self._sizes[page_key], revision)
+            return held
+        except BaseException:
+            held.release()
+            raise
 
 
 class _CandidateJournal:
@@ -928,7 +1056,7 @@ class HiSparseStore:
 
     def __init__(self, client, window_bytes, *, owner_client=None, namespace="hisparse", durable=False, profile=False,
                  candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None, host_cache_provider=None,
-                 expected_owner_id=None, sparse_chunk_bytes=None, sparse_index_max_bps=None):
+                 expected_owner_id=None, sparse_chunk_bytes=None, sparse_index_max_bps=None, live_manifest_bytes=None):
         if sparse_chunk_bytes is None:
             sparse_chunk_bytes = int(os.getenv("HISPARSE_SPARSE_CHUNK_BYTES", "0"))
         if type(sparse_chunk_bytes) is not int or not 0 <= sparse_chunk_bytes <= _MAX_CHUNK_BYTES:
@@ -957,6 +1085,11 @@ class HiSparseStore:
         self._window = _Window(window_bytes)
         self._profile = _Profile() if profile else None
         self._scope_write_profile = None
+        if live_manifest_bytes is None:
+            live_manifest_bytes = int(os.getenv("HISPARSE_LIVE_MANIFEST_BYTES", "0"))
+        if type(live_manifest_bytes) is not int or not 0 <= live_manifest_bytes <= (1 << 63) - 1:
+            raise ValueError("live_manifest_bytes must be an integer in [0, 2**63 - 1]")
+        self._live_manifests = _LiveManifests(live_manifest_bytes, self._profile) if live_manifest_bytes else None
         self._reads = _ReadPool(self._window, self._profile)
         self._device_gather_fault = threading.Event()
         self._cached_read_epoch = 0
@@ -1057,7 +1190,7 @@ class HiSparseStore:
             return [size > 0 for size in client.query_object_sizes(keys)]
         return client.exist(keys)
 
-    def _read_records(self, keys):
+    def _read_records(self, keys, *, sizes=None, samples=None):
         if not keys:
             return []
         unique = list(dict.fromkeys(keys))
@@ -1068,6 +1201,11 @@ class HiSparseStore:
             if len(present) != len(chunk):
                 raise RuntimeError("incomplete directory response")
             hits = [key for key, ok in zip(chunk, present) if ok]
+            if samples is not None:
+                samples["resolve_manifest_fetch_calls"] += 1
+                samples["resolve_manifest_fetch_keys"] += len(chunk)
+                samples["resolve_manifest_get_calls"] += int(bool(hits))
+                samples["resolve_manifest_get_keys"] += len(hits)
             if hits:
                 values = self._reader.get(hits)
                 if len(values) != len(hits):
@@ -1076,6 +1214,8 @@ class HiSparseStore:
                     if value is None:
                         raise RuntimeError("object disappeared during resolution")
                     records[key] = json.loads(value)
+                    if sizes is not None:
+                        sizes[key] = len(value)
         return [records.get(key) for key in keys]
 
     def _delete_existing(self, keys):
@@ -1095,6 +1235,8 @@ class HiSparseStore:
             raise TypeError("supply a collection of operation IDs")
         ops = list(dict.fromkeys(op_ids))
         self._cached_read_epoch += 1
+        if self._live_manifests is not None:
+            self._live_manifests.invalidate()
         for kind in ("manifest", "object"):
             for start in range(0, len(ops), 1000):
                 batch = ops[start:start + 1000]
@@ -1442,18 +1584,40 @@ class HiSparseStore:
             raise TypeError("supply a collection of page keys")
         return list(page_keys)
 
-    def _resolve_unique(self, page_keys):
-        start = perf_counter_ns() if self._profile else 0
+    def _resolve_unique(self, page_keys, *, hits=None, sizes=None):
+        profile = self._profile
+        start = perf_counter_ns() if profile else 0
         result = dict.fromkeys(page_keys)
-        records = self._read_records([self._key("manifest", name) for name in result])
-        for page, record in zip(result, records):
-            if record is not None and record.get("page") != page:
-                raise ValueError("misaddressed page manifest")
-            result[page] = None if record is None else self._manifest_refs(record)
-        if self._profile:
-            self._profile.add(resolve_calls=1, resolve_keys=len(page_keys), resolve_unique_keys=len(result),
-                              resolve_hits=sum(value is not None for value in result.values()),
-                              resolve_ns=perf_counter_ns() - start)
+        fetch = result
+        if hits:
+            fetch = [page for page in result if page not in hits]
+            for page, entry in hits.items():
+                result[page] = entry.shards
+                sizes[page] = entry.size
+        keys = [self._key("manifest", name) for name in fetch]
+        lengths = {} if sizes is not None else None
+        samples = (Counter(resolve_manifest_fetch_calls=0, resolve_manifest_fetch_keys=0,
+                           resolve_manifest_get_calls=0, resolve_manifest_get_keys=0) if profile else None)
+        try:
+            records = self._read_records(keys, sizes=lengths, samples=samples)
+            for page, key, record in zip(fetch, keys, records):
+                if record is not None:
+                    if record.get("page") != page:
+                        raise ValueError("misaddressed page manifest")
+                    result[page] = self._manifest_refs(record)
+                    if lengths is not None:
+                        sizes[page] = lengths[key]
+        except BaseException:
+            if self._live_manifests is not None:
+                self._live_manifests.invalidate(fetch)
+            raise
+        if self._live_manifests is not None and fetch:
+            self._live_manifests.observe(fetch, result)
+        if profile:
+            profile.add(resolve_calls=1, resolve_keys=len(page_keys), resolve_unique_keys=len(result),
+                        resolve_hits=sum(value is not None for value in result.values()),
+                        resolve_manifest_hits=len(hits) if hits else 0, **samples,
+                        resolve_ns=perf_counter_ns() - start)
         return result
 
     def resolve(self, page_keys):
@@ -1484,7 +1648,12 @@ class HiSparseStore:
     def retain(self, page_key):
         """Shared manifests and dependencies use immutable, non-TTL keys."""
         shards, = self.resolve([page_key])
-        return self._retain_shards(page_key, shards, check_manifest=False)
+        try:
+            return self._retain_shards(page_key, shards, check_manifest=False)
+        except BaseException:
+            if self._live_manifests is not None and shards is not None:
+                self._live_manifests.invalidate([page_key])
+            raise
 
     def _retain_shards(self, page_key, shards, *, check_manifest):
         if shards is None:
@@ -1501,7 +1670,15 @@ class HiSparseStore:
             check = keys + [self._key("manifest", page_key)] if check_manifest else keys
             for start in range(0, len(check), _NATIVE_GET_LIMIT):
                 group = check if len(check) <= _NATIVE_GET_LIMIT else check[start:start + _NATIVE_GET_LIMIT]
-                exists = self._present(self._reader, group)
+                if self._profile:
+                    started = perf_counter_ns()
+                    try:
+                        exists = self._present(self._reader, group)
+                    finally:
+                        self._profile.add(retain_validation_calls=1, retain_validation_keys=len(group),
+                                          retain_validation_ns=perf_counter_ns() - started)
+                else:
+                    exists = self._present(self._reader, group)
                 if len(exists) != len(group):
                     raise RuntimeError("incomplete directory response")
                 if not all(exists):
@@ -1909,7 +2086,7 @@ class _PrivateStore(HiSparseStore):
                          device_read_provider=parent._device_read_provider,
                          host_cache_provider=parent._host_cache_provider, expected_owner_id=parent._expected_owner_id,
                          sparse_chunk_bytes=parent.sparse_chunk_bytes,
-                         sparse_index_max_bps=parent.sparse_index_max_bps)
+                         sparse_index_max_bps=parent.sparse_index_max_bps, live_manifest_bytes=0)
         self._window = parent._window
         self._reads = parent._reads
         self._device_gather_fault = parent._device_gather_fault

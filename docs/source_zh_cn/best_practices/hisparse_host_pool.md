@@ -107,6 +107,28 @@ if snapshot[prefix_key] is not None:
 
 快照不长期占用 worker 的分片或本机读窗口。`snapshot.retain(key)` 沿用快照内的不可变角色映射，仍经当前 reader 增加全局引用并在同一批目录查询中复查清单和依赖分片。缺页、部分成功、归还失败沿用 `retain` 的错误处理。准入后保存逻辑引用和本地页表，停止使用快照。若先前缺页而本次新发布了该页，应调用 `store.retain(key)` 取得实际胜出的版本。各进程独立解析并持有自己的逻辑引用，不能传递活句柄跨越租户、会话或命名空间轮换。离线清理仍要求全部进程先停止使用旧命名空间。
 
+### 交叠请求共享一份只读清单
+
+若连续准入的请求共享大量相同前缀，`HiSparseStore(..., live_manifest_bytes=N)` 可为同一进程、同一公共 store 中的活跃清单预留独立预算。参数优先于 `HISPARSE_LIVE_MANIFEST_BYTES`。N 为 0 到 `2**63 - 1` 的整数字节数，默认 0 关闭。每页按一次清单 GET 返回的序列化记录值字节计费，含角色映射和分块摘要表。预算不包括 Python 对象、调用方已有的准入快照、独立逻辑句柄及 KV 载荷。写入分块预算会影响此处能容纳的页数。
+
+```python
+shared = HiSparseStore(reader, 1 << 20, owner_client=owner, namespace=compatibility_id,
+                       live_manifest_bytes=8 << 20, profile=True)
+one = shared.resolve_snapshot([prefix_key])
+with one.retain(prefix_key) as first:
+    two = shared.resolve_snapshot([prefix_key])
+    with two.retain(prefix_key) as second:
+        assert first["kv"] == second["kv"]
+        active = shared.profile_snapshot()
+drained = shared.profile_snapshot()
+```
+
+1. 第一次 `resolve_snapshot` 只装配本次准入的只读角色映射。只有 `snapshot.retain` 成功增加分片全局引用并核对清单、全部依赖的目录存在性后，才能把正命中映射放入共享表。无空间时本次引用仍可用，已有活跃页保持原状。缺失页不入表。
+2. 交叠的第二次准入可跳过已命中页的初次目录查询、清单 GET 和反序列化。它仍使用已认证 reader 独立增加全局引用并复查目录。数据读取依然按不可变版本申请物理租约。表内没有 worker 地址、可写映射、DMA 注册或读取权限。常规 `resolve` 和 `store.retain` 始终强查。
+3. 最后一份参与共享的逻辑引用在发起远端减引用前移除该页。即使减引用失败也已停止共享，调用者仍须按 `IncompleteRelease` 重试。旧句柄重试不会移除后来建立的副本。已发给调用方的准入快照沿用原有不可变语义，完成准入后丢弃。持续 decode 直接使用已持有的页表，无新增逐步元数据 RPC。
+4. 目录缺失、留存失败、强查发现映射改变会失效相关副本。两份待安装的同键映射不一致时拒绝冲突项并撤销它刚取得的引用。失效前生成的快照再次申请引用须强查比对。若复查时又发生失效，当前申请会释放已取得的引用并报错。命名空间离线清理先递增代次并清空共享表，拒绝旧代快照。仍须先停用所有引用和请求，并禁止在线覆写同一清单键或按时间跳过授权。
+5. 公共 store 实例之间互不共享。切换身份、租户或命名空间时创建新会话。私有请求、交接快照沿用各自的授权边界。fork 后的子进程需要重新创建已认证 reader 与 store。仅串行请求没有跨准入复用机会，测试时应同时保留交叠组与无交叠对照。
+
 ## 确认与恢复
 
 多个框架 worker 可能同时为同一前缀计算出 KV 和 indexer。每个写者先取得独立的候选，逐个分片写入。收齐全部分片后，owner 对同一页键执行一次带依赖的 NX 发布，返回实际入选的整份清单。SDK 按角色、摘要和长度核对候选。相同内容可以来自不同的操作 ID。两份计算结果不同时，框架继续用自己的请求私有数据。网络错误和不完整的收据会向调用方传播。
@@ -280,11 +302,16 @@ samples = store.profile_snapshot()
 
 流水准入时，在每个请求首次写历史页前调用 `private.store.scope_write_snapshot()` 开始记录，首次返回空字典。历史批次成功排空后保存快照，decode 新增行和异步封页均排空后再取一次，按字段相减取得本请求的 decode 写入开销。它只累计同一个私有句柄中成功提交组的 `write_*` 指标，不回填之前的写入，不混入其他请求、共享写入或失败组。未开启 `profile` 时始终返回空字典。失败和重试分析请同时保留全局快照。
 
-`profile=True` 后按阶段读取 `store.profile_snapshot()` 的累计增量。缺失字段表示该路径未执行。失败组保留已到达阶段的计数，成功的组数和字节数另计。 表中六项索引与记录大小计数仅累计成功的对象提交组，含单次提交、批量提交和应用显式重放。查询已确认的收据不再计入。
+`profile=True` 后按阶段读取 `store.profile_snapshot()` 的累计增量。缺失字段表示该路径未执行。失败组保留已到达阶段的计数，成功的组数和字节数另计。表中六项索引与记录大小计数仅累计成功的对象提交组，含单次提交、批量提交和应用显式重放。查询已确认的收据不再计入。
 
 | 指标 | 含义与核对方式 |
 | --- | --- |
 | `resolve_calls`、`resolve_keys`、`resolve_unique_keys`、`resolve_hits`、`resolve_ns` | 成功解析次数、输入页数、批内不同页数、其中命中的不同页数、目录与清单解析总时间 |
+| `resolve_manifest_hits` | 成功解析中由本机活跃清单满足的批内不同页数。检查命中比例时按相同调用范围除以 `resolve_unique_keys` |
+| `resolve_manifest_fetch_keys`、`resolve_manifest_fetch_calls` | 仍进入清单目录查询的去重键数、目录调用批数，每批最多 1000 项，含缺页。普通强查和快照解析均计入 |
+| `resolve_manifest_get_keys`、`resolve_manifest_get_calls` | 目录判为存在后实际发起清单 GET 的键数和 SDK 批数。以上解析计数仅在整次解析成功后累计，原生 RPC 拆分另查 |
+| `live_manifest_bytes`、`live_manifest_pages`、`live_manifest_rejections` | 前两项为当前共享表序列化字节和页数，需在逻辑引用仍活跃时采样。后一项为容量不足跳过安装的累计次数 |
+| `retain_validation_calls`、`retain_validation_keys`、`retain_validation_ns` | 增加全局引用后复核目录的实际批数、键数和总耗时，含异常批次。全局增减引用时间单独核对，快照命中也必须执行目录复核 |
 | `retain_snapshot_calls` | 未过期快照上的取得尝试次数，仍需独立增加引用和查目录 |
 | `read_reservations`、`read_requested_refs`、`read_joined_refs` | 非空读预留次数、请求引用总数、其中批内重复或复用在途租约的引用数。含预取，计入预留成功后失败或取消的请求。最后一份物理租约释放后，后续读取需要重新取缓冲。实际 SDK 取数次数及键数见 `read_native_calls`、`read_native_keys` |
 | `write_indexed_objects`、`write_indexed_bytes` | 带索引对象数及其源载荷总字节。分母可用 `commits` 和 `committed_bytes` |

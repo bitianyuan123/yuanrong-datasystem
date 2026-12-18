@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 
 import json
+import multiprocessing
 import tempfile
 import threading
 import unittest
@@ -731,6 +732,254 @@ class SparseReadTest(unittest.TestCase):
         with leases[0] as lease:
             self.assertEqual(stats["materialized_bytes"], 3)
             self.assertEqual(bytes(lease.view), bytes((252, 253, 254)))
+
+
+class LiveManifestTest(unittest.TestCase):
+    def setUp(self):
+        self.kv = IntervalKV()
+        self.store = self.make_store()
+        self.a, self.b = self.store.put_batch([("a", b"ABCD"), ("b", b"EFGH")])
+        for page, ref in (("a", self.a), ("b", self.b)):
+            self.store.publish_manifest(page, {"kv": ref}, op_id="pub-" + page)
+        self.key = self.store._key("manifest", "a")
+        self.size = len(self.kv.values[self.key])
+
+    def make_store(self, limit=1 << 20, namespace="shared"):
+        return HiSparseStore(self.kv, 4096, namespace=namespace, sparse_chunk_bytes=2,
+                             live_manifest_bytes=limit, profile=True)
+
+    def assert_live(self, pages, size, store=None):
+        stats = (store or self.store).profile_snapshot()
+        self.assertEqual((stats["live_manifest_pages"], stats["live_manifest_bytes"]), (pages, size))
+
+    def test_positive_hits_only_while_held_and_each_retain_validates(self):
+        with patch.object(self.kv, "get", wraps=self.kv.get) as get:
+            a = self.store.resolve_snapshot(["a", "a"])
+            self.assert_live(0, 0)
+            first = a.retain("a")
+            self.assert_live(1, self.size)
+            b = self.store.resolve_snapshot(["a", "missing", "a"])
+            self.assertIs(a["a"], b["a"])
+            self.assertIsNone(b["missing"])
+            with self.assertRaises(TypeError):
+                b["a"]["kv"] = self.b
+            second = b.retain("a")
+            self.assertEqual(self.kv.references[self.a.key], 2)
+            first.release()
+            self.assert_live(1, self.size)
+            self.assertEqual(self.store.resolve_snapshot(["a"])["a"]["kv"], self.a)
+            self.assertEqual(get.call_count, 1)
+            second.release()
+            self.assert_live(0, 0)
+            self.assertEqual(self.store.resolve_snapshot(["a"])["a"]["kv"], self.a)
+            self.assertEqual(get.call_count, 2)
+        stats = self.store.profile_snapshot()
+        self.assertEqual((stats["resolve_manifest_hits"], stats["resolve_manifest_fetch_keys"],
+                          stats["resolve_manifest_fetch_calls"]), (2, 3, 3))
+        self.assertEqual((stats["resolve_manifest_get_keys"], stats["resolve_manifest_get_calls"]), (2, 2))
+        self.assertEqual((stats["retain_validation_calls"], stats["retain_validation_keys"]), (2, 4))
+        self.assertGreaterEqual(stats["retain_validation_ns"], 0)
+        self.assertFalse(any(self.kv.references.values()))
+
+    def test_no_install_before_successful_validation_or_for_plain_retain(self):
+        with self.store.retain("a"):
+            self.assert_live(0, 0)
+        snapshot = self.store.resolve_snapshot(["a"])
+        original = self.store._present
+
+        def check(reader, keys):
+            self.assert_live(0, 0)
+            return original(reader, keys)
+
+        with patch.object(self.store, "_present", side_effect=check):
+            held = snapshot.retain("a")
+        with held, patch.object(self.kv, "get", wraps=self.kv.get) as get:
+            raw, = self.store.resolve(["a"])
+            raw.clear()
+            self.assertEqual(self.store.resolve_snapshot(["a"])["a"]["kv"], self.a)
+            self.assertEqual(get.call_count, 1)
+        self.assert_live(0, 0)
+
+    def test_capacity_refuses_extra_pages_without_evicting_active_holder(self):
+        with patch.dict("os.environ", HISPARSE_LIVE_MANIFEST_BYTES=str(self.size)):
+            store = HiSparseStore(self.kv, 4096, namespace="shared", profile=True)
+            disabled = self.make_store(0)
+        snapshot = store.resolve_snapshot(["a", "b"])
+        with snapshot.retain("a"), snapshot.retain("b"):
+            self.assert_live(1, self.size, store)
+            self.assertEqual(store.profile_snapshot()["live_manifest_rejections"], 1)
+            with patch.object(self.kv, "get", wraps=self.kv.get) as get:
+                self.assertEqual(store.resolve_snapshot(["a", "b"])["b"]["kv"], self.b)
+                get.assert_called_once_with([store._key("manifest", "b")])
+        self.assert_live(0, 0, store)
+        with disabled.resolve_snapshot(["a"]).retain("a"):
+            disabled.resolve_snapshot(["a"])
+            self.assertEqual(disabled.profile_snapshot()["resolve_manifest_hits"], 0)
+        tiny = self.make_store(self.size - 1)
+        with tiny.resolve_snapshot(["a"]).retain("a"):
+            self.assert_live(0, 0, tiny)
+        for limit in (-1, True, 2.0, 1 << 63):
+            with self.assertRaises(ValueError):
+                self.make_store(limit)
+
+    def test_reader_namespace_and_private_scope_do_not_share_a_replica(self):
+        with self.store.resolve_snapshot(["a"]).retain("a"):
+            separate = self.make_store()
+            self.assertEqual(separate.resolve_snapshot(["a"])["a"]["kv"], self.a)
+            self.assertEqual(separate.profile_snapshot()["resolve_manifest_hits"], 0)
+            self.assertIsNone(self.make_store(namespace="other").resolve_snapshot(["a"])["a"])
+            other_reader = HiSparseStore(IntervalKV(), 4096, namespace="shared", live_manifest_bytes=4096)
+            self.assertIsNone(other_reader.resolve_snapshot(["a"])["a"])
+            private = self.store.private_request()
+            self.assertIsNone(private.store.resolve_snapshot(["a"])["a"])
+            private.close()
+            self.assert_live(1, self.size)
+
+    @unittest.skipUnless("fork" in multiprocessing.get_all_start_methods(), "requires fork")
+    def test_child_process_requires_its_own_authenticated_reader(self):
+        context = multiprocessing.get_context("fork")
+        reading, writing = context.Pipe(duplex=False)
+        snapshot = self.store.resolve_snapshot(["a"])
+
+        def child():
+            try:
+                self.store.resolve_snapshot(["a"])
+            except RuntimeError:
+                fresh = self.make_store()
+                with fresh.resolve_snapshot(["a"]).retain("a"):
+                    writing.send(fresh.profile_snapshot()["resolve_manifest_get_calls"])
+            finally:
+                writing.close()
+
+        with snapshot.retain("a"), reading:
+            task = context.Process(target=child)
+            task.start()
+            writing.close()
+            try:
+                self.assertTrue(reading.poll(5))
+                self.assertEqual(reading.recv(), 1)
+                task.join(5)
+                self.assertEqual(task.exitcode, 0)
+            finally:
+                if task.is_alive():
+                    task.terminate()
+                    task.join(5)
+            self.assert_live(1, self.size)
+            self.assertEqual(self.kv.references[self.a.key], 1)
+
+    def test_concurrent_admissions_share_metadata_and_independently_pin_shards(self):
+        ready = threading.Barrier(4, timeout=5)
+        finish = threading.Event()
+
+        def use_page():
+            with self.store.resolve_snapshot(["a"]).retain("a") as held:
+                ready.wait()
+                self.assertTrue(finish.wait(5))
+                return held["kv"]
+
+        first = self.store.resolve_snapshot(["a"]).retain("a")
+        with ThreadPoolExecutor(3) as pool:
+            tasks = [pool.submit(use_page) for _ in range(3)]
+            try:
+                ready.wait()
+                self.assertEqual(self.kv.references[self.a.key], 4)
+                first.release()
+                self.assert_live(1, self.size)
+            finally:
+                finish.set()
+            self.assertEqual([task.result(timeout=5) for task in tasks], [self.a] * 3)
+        self.assertEqual(self.store.profile_snapshot()["resolve_manifest_hits"], 3)
+        self.assert_live(0, 0)
+        self.assertFalse(any(self.kv.references.values()))
+
+    def test_release_detaches_before_rpc_and_retry_cannot_erase_new_holder(self):
+        first = self.store.resolve_snapshot(["a"]).retain("a")
+
+        def fail(keys):
+            self.assert_live(0, 0)
+            raise TimeoutError(keys)
+
+        with patch.object(self.kv, "decrease_refs", side_effect=fail), self.assertRaises(IncompleteRelease):
+            first.release()
+        with self.store.resolve_snapshot(["a"]).retain("a"):
+            first.release()
+            self.assert_live(1, self.size)
+            self.assertEqual(self.kv.references[self.a.key], 1)
+        self.assert_live(0, 0)
+
+    def test_failed_live_hit_never_masks_missing_shards_or_failed_directory(self):
+        for key in (self.a.key, self.key):
+            first = self.store.resolve_snapshot(["a"]).retain("a")
+            stale = self.store.resolve_snapshot(["a"])
+            original = self.kv.values.pop(key)
+            with self.assertRaises(PrefixUnavailableError):
+                stale.retain("a")
+            self.assert_live(0, 0)
+            self.kv.values[key] = original
+            with self.store.resolve_snapshot(["a"]).retain("a"):
+                first.release()
+                self.assert_live(1, self.size)
+                with patch.object(self.store, "_present", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+                    self.store.resolve_snapshot(["a"]).retain("a")
+                self.assert_live(0, 0)
+            self.assertFalse(any(self.kv.references.values()))
+
+    def test_permission_failure_on_local_hit_invalidates_without_returning_a_ref(self):
+        with self.store.resolve_snapshot(["a"]).retain("a"):
+            snapshot = self.store.resolve_snapshot(["a"])
+            with patch.object(self.kv, "increase_refs", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    snapshot.retain("a")
+            self.assertEqual(self.kv.references[self.a.key], 1)
+            self.assert_live(0, 0)
+        self.assertFalse(any(self.kv.references.values()))
+
+    def test_conflicting_snapshots_are_not_silently_rebound(self):
+        first = self.store.resolve_snapshot(["a"])
+        record = json.loads(self.kv.values[self.key])
+        record["shards"]["kv"] = self.b.to_dict()
+        self.kv.values[self.key] = json.dumps(record).encode()
+        second = self.store.resolve_snapshot(["a"])
+        with first.retain("a"):
+            with self.assertRaises(CommitConflict):
+                second.retain("a")
+            self.assert_live(0, 0)
+            self.assertEqual(self.kv.references[self.b.key], 0)
+            with self.assertRaises(PrefixUnavailableError):
+                first.retain("a")
+            with self.store.resolve_snapshot(["a"]).retain("a") as current:
+                self.assertEqual(current["kv"], self.b)
+        self.assertFalse(any(self.kv.references.values()))
+
+    def test_strong_resolve_detects_loss_and_cleanup_fences_inflight_retain(self):
+        with self.store.resolve_snapshot(["a"]).retain("a"):
+            data = self.kv.values.pop(self.key)
+            self.assertEqual(self.store.resolve(["a"]), [None])
+            self.assert_live(0, 0)
+            self.kv.values[self.key] = data
+        prior = self.store.resolve_snapshot(["a"])
+        original = self.store._present
+
+        def invalidate(reader, keys):
+            self.store.purge_offline([])
+            return original(reader, keys)
+
+        with patch.object(self.store, "_present", side_effect=invalidate), self.assertRaises(PrefixUnavailableError):
+            prior.retain("a")
+        self.assertFalse(any(self.kv.references.values()))
+        self.assert_live(0, 0)
+        with self.store.resolve_snapshot(["a"]).retain("a"):
+            self.store.purge_offline([])
+            self.assert_live(0, 0)
+            with self.assertRaises(PrefixUnavailableError):
+                prior.retain("a")
+
+    def test_directory_queries_count_splits_without_counting_negative_gets(self):
+        missing = [f"missing-{i}" for i in range(1000)]
+        self.store.resolve_snapshot(["a", *missing])
+        stats = self.store.profile_snapshot()
+        self.assertEqual((stats["resolve_manifest_fetch_keys"], stats["resolve_manifest_fetch_calls"]), (1001, 2))
+        self.assertEqual((stats["resolve_manifest_get_keys"], stats["resolve_manifest_get_calls"]), (1, 1))
 
 
 class HiSparseTest(unittest.TestCase):

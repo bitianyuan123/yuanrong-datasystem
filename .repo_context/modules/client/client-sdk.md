@@ -1287,6 +1287,17 @@ vector+set per failover call.
   Only identical versions and ranges join a pending read. Private request lifetimes still apply.
   Old objects and unsupported native clients use verified full reads. A short read or integrity
   failure fails the caller batch. Local binding support cannot certify remote worker compatibility.
+- `live_manifest_bytes` overrides `HISPARSE_LIVE_MANIFEST_BYTES`, default zero. A public store can
+  share positive read-only role maps while snapshot-acquired logical holders overlap. Charge the
+  serialized manifest once. Refuse over-budget admissions to the table without evicting active
+  entries. A hit skips only initial directory lookup and manifest GET. Each retain increases its
+  own authenticated references and rechecks the manifest and shards before installation. Plain
+  resolve stays authoritative. Never cache worker routes, authorization or physical leases.
+  Detach before the final decrement RPC even if release fails. Invalidate on conflicts, failed
+  validation and namespace retirement. Reopen authenticated readers after fork. The table lock
+  never spans RPCs. Sample `live_manifest_pages` and `live_manifest_bytes` while active and compare
+  `resolve_manifest_hits`, `resolve_manifest_fetch_calls`, `resolve_manifest_get_calls` and
+  `retain_validation_ns` over the same admission interval.
 - `resolve_snapshot(keys)` resolves immutable role maps once per admission. Each `snapshot.retain(key)`
   independently increments logical shard references and checks the manifest and shard directory entries.
   Retire snapshots with the admission. Namespace cleanup requires quiescence and invalidates local snapshots.
