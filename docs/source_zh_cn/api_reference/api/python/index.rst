@@ -17,8 +17,6 @@ Python
    yr.datasystem.kv_client.ReadOnlyBuffer
    yr.datasystem.kv_client.SetParam
    yr.datasystem.service_discovery.ServiceAffinityPolicy
-   yr.datasystem.service_discovery.ServiceDiscoveryOptions
-   yr.datasystem.service_discovery.ServiceDiscovery
    yr.datasystem.service_discovery.CoordinatorServiceDiscoveryOptions
    yr.datasystem.service_discovery.CoordinatorServiceDiscovery
    yr.datasystem.object_client.ObjectClient
@@ -83,7 +81,7 @@ Tensor接口
    * - :doc:`yr.datasystem.hetero_client.HeteroClient.mget_h2d_from_multi_buffers <yr.datasystem.hetero_client.HeteroClient.mget_h2d_from_multi_buffers>`
      - 通过二维地址和大小列表将 host 对象直接写入多个 device buffer。
    * - :doc:`yr.datasystem.hetero_client.HeteroClient.pre_register_device_memory <yr.datasystem.hetero_client.HeteroClient.pre_register_device_memory>`
-     - 为 RH2D over HIXL HCCS 预注册后续 MGetH2D 使用的 device 目标内存。
+     - 为 HccsBufferPool 预注册显存，其他有效传输模式跳过注册。
    * - :doc:`yr.datasystem.hetero_client.HeteroClient.mset_d2h <yr.datasystem.hetero_client.HeteroClient.mset_d2h>`
      - 将 device 的数据写入到 host 中。
    * - :doc:`yr.datasystem.hetero_client.HeteroClient.mset_d2h_from_multi_buffers <yr.datasystem.hetero_client.HeteroClient.mset_d2h_from_multi_buffers>`
@@ -166,10 +164,6 @@ KV接口
 
    * - :doc:`yr.datasystem.service_discovery.ServiceAffinityPolicy <yr.datasystem.service_discovery.ServiceAffinityPolicy>`
      - 服务发现选择 Worker 时使用的节点亲和性策略。
-   * - :doc:`yr.datasystem.service_discovery.ServiceDiscoveryOptions <yr.datasystem.service_discovery.ServiceDiscoveryOptions>`
-     - 通过 ETCD 发现 Worker 时使用的配置。
-   * - :doc:`yr.datasystem.service_discovery.ServiceDiscovery <yr.datasystem.service_discovery.ServiceDiscovery>`
-     - 通过 ETCD 获取可用 Worker。
    * - :doc:`yr.datasystem.service_discovery.CoordinatorServiceDiscoveryOptions <yr.datasystem.service_discovery.CoordinatorServiceDiscoveryOptions>`
      - 通过 Coordinator 发现 Worker 时使用的配置。
    * - :doc:`yr.datasystem.service_discovery.CoordinatorServiceDiscovery <yr.datasystem.service_discovery.CoordinatorServiceDiscovery>`

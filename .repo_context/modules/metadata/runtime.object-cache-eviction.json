@@ -37,7 +37,6 @@
     "related_modules": [
       "runtime.worker-runtime",
       "runtime.topology",
-      "runtime.etcd-metadata",
       "infra.l2cache"
     ],
     "split_signals": [

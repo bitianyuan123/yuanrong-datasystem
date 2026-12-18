@@ -139,20 +139,11 @@ class CliStartTest(unittest.TestCase):
             error=lambda *args, **kwargs: None,
         )
 
-    def test_retained_worker_backends_are_accepted(self):
-        for backend in ("etcd_address", "coordinator_address"):
-            with self.subTest(backend=backend):
-                self.command.validate_worker_backend_params({backend: "127.0.0.1:2379"})
-
-    def test_worker_backend_selection_remains_exclusive(self):
-        with self.assertRaisesRegex(ValueError, "Only one coordination backend"):
-            self.command.validate_worker_backend_params({
-                "etcd_address": "127.0.0.1:2379",
-                "coordinator_address": "127.0.0.1:31511",
-            })
+    def test_coordinator_address_is_accepted(self):
+        self.command.validate_worker_backend_params({"coordinator_address": "127.0.0.1:31511"})
 
     def test_metastore_only_configuration_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "coordinator_address or etcd_address"):
+        with self.assertRaisesRegex(ValueError, "coordinator_address"):
             self.command.validate_worker_backend_params({"metastore_address": "127.0.0.1:2379"})
 
     @staticmethod
@@ -214,12 +205,16 @@ class CliStartTest(unittest.TestCase):
         config = json.loads((START_PY.parent / "deploy/conf/worker_config.json").read_text())
         self.assertEqual(config["ascend_transfer_type"]["value"], "ROCE")
         self.assertEqual(config["ascend_hccs_buffer_pool"]["value"], "0:0")
+        self.assertIn("hixl_cs_enable", keys)
+        self.assertEqual(config["hixl_cs_enable"]["value"], "false")
         fabric_flags = ("ascend_fabric_mem_register_owner_only", "hixl_fabric_mem_enable_aicpu_unfold")
         for flag in fabric_flags:
             self.assertIn(flag, keys)
             self.assertEqual(config[flag]["value"], "true")
         for kind in ("ROCE", "HccsFabricMem", "HccsBufferPool"):
             params = {"ascend_transfer_type": kind, "ascend_device_ids": "0,1", "shared_memory_size_mb": "2048"}
+            if kind != "ROCE":
+                params["hixl_cs_enable"] = "true"
             if kind == "HccsBufferPool":
                 params["ascend_hccs_buffer_pool"] = "4:8"
             elif kind == "HccsFabricMem":

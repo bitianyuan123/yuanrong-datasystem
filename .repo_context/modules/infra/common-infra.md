@@ -24,7 +24,6 @@
   - `src/datasystem/common/shared_memory/CMakeLists.txt`
   - `src/datasystem/common/memory/CMakeLists.txt`
   - `src/datasystem/common/kvstore/CMakeLists.txt`
-  - `src/datasystem/common/kvstore/etcd/CMakeLists.txt`
   - `src/datasystem/common/kvstore/rocksdb/CMakeLists.txt`
   - `src/datasystem/common/log/CMakeLists.txt`
   - `src/datasystem/common/metrics/CMakeLists.txt`
@@ -57,7 +56,7 @@
 | `flags`                 | flag registration, validators, dynamic update                     | `common_flag_define.cpp` + `common_flags_validate.cpp` own definitions/validators (incl. strict `ValidateNodeTimeoutFlags`: `node_timeout_s >= 3`, `node_dead_timeout_s >= 3` and `> node_timeout_s`, enforced at worker/coordinator startup; these strict helpers live in `common_flags_strict.cpp`, a TU free of `DS_DEFINE_validator` registrations — never reference non-registration symbols of `common_flags_validate.cpp` from code linked into another shared library: static archives are pulled per object file and would drag all flag-validator static initializers (e.g. `encrypt_kit`) into that .so, crashing during early static init before logging is ready; `common_flags_strict.cpp` also hosts validator implementations shared by registrations and explicit checks (`ValidateSampleRateRange`, `ValidateOptionalLogName`) plus `ValidateCommonStartupFlags()`, which entries that cannot rely on registrar linkage (embedded `libdatasystem_coordinator.so` hosts) call at startup instead — such entries also re-register these validators before parsing config so rejection is atomic (same-function re-registration is a silent no-op where the registrar ran); extend it whenever a shared-runtime-consumed flag gains a validation rule); `DynamicFlagConfig::UpdateFlagParameter` is all-or-nothing (dry-run pre-validation of the whole batch, then commit; per-batch updated/skipped/failed summary log; batch rejection rolls nothing forward); the dynamically-modifiable inventory comes from `DS_DEFINE_*_dynamic` registrations, queryable via `FlagManager::GetModifiableFlagNames()` (guarded by a UT snapshot), mirrored in the k8s `datasystem.config` template (`configmap.yaml`) and the dscli dynamic-parameter doc table |
 | `shared_memory`         | shared-memory allocator, arena, mmap abstractions         | builds `common_shared_memory` and `common_shm_unit_info`                             |
 | `memory`                | reusable process-memory diagnostics                                               | builds `jemalloc_stats_bvar`; roles link and own it explicitly                       |
-| `kvstore`               | metadata/backend storage families                                                | split into `etcd`, `rocksdb`                                            |
+| `kvstore`               | metadata/backend storage families                                                | local RocksDB storage                                                  |
 | `log`                   | logging, access recording, tracing, failure handling                             | builds `common_log`                                                                  |
 | `metrics`               | resource metrics and exporters                                                   | builds `common_metrics` and exporter base                                            |
 | `rdma`                  | fast transport wrappers and optional URMA/RDMA support                           | conditional build based on feature flags                                             |
@@ -112,10 +111,7 @@ Detailed follow-up docs now exist for:
 ## Storage And Metadata Backends
 
 - Verified:
-  - `kvstore` has two current backend families:
-    - `etcd`
-    - `rocksdb`
-  - ETCD layer provides store, keep-alive, watch, health, and gRPC session pieces.
+  - `cluster/coordination_backend` handles membership leases and watches through Coordinator.
   - RocksDB layer provides local persistent store and replica-related components.
 
 ## Transport And Memory Notes
@@ -369,10 +365,10 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     Selecting HCCS without a usable plugin fails RemoteH2D initialization; it does not fall back to ROCE. Worker startup
     propagates this failure before allocator initialization, and client configuration preserves it for the first HCCS
     operation. The plugin boundary does not apply to `transfer_engine`.
-  - `ascend_transfer_type` and `DS_ASCEND_TRANSFER_TYPE` use the same case-sensitive parser (`ROCE`,
+  - Worker startup and SDK registration use the same case-sensitive `ascend_transfer_type` parser (`ROCE`,
     `HccsFabricMem`, `HccsBufferPool`). The two HIXL modes delegate network protocol selection to HIXL: without
     `HCCL_INTRA_ROCE_ENABLE`, Atlas A2 defaults to RoCE and Atlas A3 defaults to HCCS; setting the variable to `1`
-    forces RoCE. Only BufferPool consumes `ascend_hccs_buffer_pool` / `DS_ASCEND_HCCS_BUFFER_POOL`
+    forces RoCE. Only BufferPool consumes the Worker-provided `ascend_hccs_buffer_pool`
     (positive `<count>:<size>` required; empty and `0:0` both mean unconfigured). Before starting any FabricMem
     engine, validate the original `shared_memory_size_mb` against the distinct `ascend_device_ids` count times 1024 MiB.
   - `common/transfer/hixl/` owns the explicit FabricMem and BufferPool paths independently of the legacy RH2D manager.
@@ -380,15 +376,18 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     Only HIXL transfers use the engine's configured internal relay pool. Each Worker FabricMem
     arena registers only on its allocating device by default; standalone and aggregated `ShmUnit`s carry that logical
     device ID. Set `ascend_fabric_mem_register_owner_only=false` to register on all configured engines instead.
-    FabricMem engines enable AICPU unfold by default: clients read `DS_HIXL_FABRIC_MEM_ENABLE_AICPU_UNFOLD`,
-    while workers use the `hixl_fabric_mem_enable_aicpu_unfold` startup flag.
+    FabricMem engines on both sides use the Worker's `hixl_fabric_mem_enable_aicpu_unfold` startup flag (default true).
+    Both modes take `hixl_cs_enable` from Worker registration, including explicit false. The shared SDK session
+    requires matching device, local IP, memory mode, pool, AICPU and CS settings.
     The client groups HIXL object descriptors by the endpoint returned by the data Worker, not the Worker address.
     A client pool runs one synchronous plugin call per
     target engine group. Owner-only FabricMem uses the arena owner, while shared registration and BufferPool
     select by the client's physical device ID. MultiCreate, Worker batch Get and bound SDK Get index ranges into
     per-response engine tables; MultiPublish follows confirmation from all write groups.
     Worker injects the host arena backing and its alignment into the generic allocator; POSIX mappings have no
-    dependency on a transfer session. Preallocated bytes are reported separately from the six shared-memory fields.
+    dependency on a transfer session. `ArenaManager::SetReleaseableTenant` skips idle reclamation only for the
+    externally backed default tenant `MEMORY` group. FabricMem reuses this startup pool after the last object is
+    freed; allocator shutdown still destroys it. Preallocated bytes are reported separately from the six shared-memory fields.
     Allocations and reads use the ordinary shared-memory reference table and DecreaseReference on the owning worker.
     Unknown device completion quarantines the transport and its memory. The tail of the plugin
     ABI exposes optional ADXL host allocation/free; BufferPool does not require those functions. The engine grouping
@@ -432,7 +431,7 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
   - backend changes in `kvstore` can influence cluster coordination, metadata, and recovery behavior.
 - Useful debugging orientation:
   - if a problem spans modules, check whether the common layer is the real coupling point before blaming business logic;
-  - if a bug touches ETCD or RocksDB persistence, keep `common-infra` and `cluster-management` docs open together.
+  - if a bug touches Coordinator or RocksDB persistence, keep `common-infra` and `cluster-management` docs open together.
 
 ## Recommended Next Split
 
