@@ -1271,6 +1271,12 @@ vector+set per failover call.
 
 ## HiSparse immutable pages
 
+- The opt-in `HiSparseStore(packed_intervals=True)` / `HISPARSE_PACKED_INTERVALS=1` uses
+  `KVClient.read_intervals` and `ObjectClientImpl::ReadPackedIntervals` for grouped memory-only
+  indexed keys. Keep the ordinary single-range path intact. Require an acknowledged v1 response,
+  full group coverage and per-chunk verification before exposing the compact read lease.
+  Test `test_hisparse.py`, `test_kv_cache_client.py` and a real two-worker mixed-key run.
+
 - `HISPARSE_SPARSE_CHUNK_BYTES` defaults to zero. Any integer in [1, 2^63 - 1] enables immutable
   `data2` keys for multi-chunk payloads. The key binds the full digest, size, actual chunk size
   and ordered SHA-256 table, limited to 4096 chunks. The table travels with `ObjectRef` in

@@ -241,6 +241,10 @@ public:
                                  int32_t timeoutMs, UbHealthSummary &summary);
 
 private:
+    Status GetPacked(const GetReqPb &req, const std::string &tenantId,
+                     std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> api, bool allowHints);
+    Status FetchPacked(const std::string &address, BatchGetObjectRemoteReqPb &batch, std::vector<RpcMessage> &out);
+
     using TbbTransportStubTable = tbb::concurrent_hash_map<std::string, std::shared_ptr<WorkerRemoteWorkerTransApi>>;
 
     struct QueryMetadataFromMasterResult {

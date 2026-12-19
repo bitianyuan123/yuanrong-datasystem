@@ -364,6 +364,15 @@ Status UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalS
                        std::optional<UrmaLateCompletionContext> lateCompletionContext,
                        const UrmaRemoteAddrPb *urmaInfo)
 {
+    return UrmaGatherWrite(remoteInfo, objInfos, blocking, eventKeys, std::move(lateCompletionContext), urmaInfo,
+                           nullptr);
+}
+
+Status UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos, bool blocking,
+                       std::vector<uint64_t> &eventKeys,
+                       std::optional<UrmaLateCompletionContext> lateCompletionContext,
+                       const UrmaRemoteAddrPb *urmaInfo, bool *postAttempted)
+{
     (void)remoteInfo;
     (void)objInfos;
     (void)blocking;
@@ -372,7 +381,13 @@ Status UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalS
     (void)urmaInfo;
 #ifdef USE_URMA
     RETURN_IF_NOT_OK(UrmaManager::Instance().UrmaGatherWrite(remoteInfo, objInfos, blocking, eventKeys,
-                                                             std::move(lateCompletionContext), urmaInfo));
+                                                             std::move(lateCompletionContext), urmaInfo,
+                                                             postAttempted));
+#else
+    if (postAttempted != nullptr) {
+        *postAttempted = false;
+        RETURN_STATUS(K_NOT_SUPPORTED, "URMA gather write is unavailable in this build");
+    }
 #endif
     return Status::OK();
 }

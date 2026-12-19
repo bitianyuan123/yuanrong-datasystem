@@ -16,6 +16,7 @@
 State cache client python interface.
 """
 from __future__ import absolute_import
+import re
 from enum import Enum
 from typing import List
 import warnings
@@ -147,6 +148,76 @@ class ReadOnlyBuffer:
 
 class _IntervalBuffers(list):
     native_calls = 0
+
+
+class _IntervalSlice(ReadOnlyBuffer):
+    def __init__(self, buffer, start, size):
+        super().__init__(buffer)
+        self.start = start
+        self.end = start + size
+
+    def immutable_data(self, with_latch=False, timeout_sec=60):
+        view = super().immutable_data(with_latch, timeout_sec)
+        return view.cast("B")[self.start:self.end].toreadonly()
+
+
+class _PackedIntervalBuffers(_IntervalBuffers):
+    def compact_view(self, start, count):
+        """Expose a complete group in ascending source order without copying."""
+        if (type(start) is not int or type(count) is not int or start < 0
+                or count <= 0 or start + count > len(self)):
+            raise ValueError("Invalid compact interval span")
+        first = self[start]
+        if count == 1 and not isinstance(first, _IntervalSlice):
+            return first.immutable_data().cast("B").toreadonly()
+        owner = first._state_val_buffer
+        end = 0
+        for index in range(start, start + count):
+            part = self[index]
+            if not isinstance(part, _IntervalSlice) or part._state_val_buffer is not owner or part.start != end:
+                raise ValueError("Compact view requires one ordered interval group")
+            end = part.end
+        if end != owner.GetSize():
+            raise ValueError("Compact view requires the complete interval group")
+        return ReadOnlyBuffer(owner).immutable_data().cast("B").toreadonly()
+
+
+_INDEXED_MEMORY_KEY = re.compile(r"hs1\.[0-9a-f]{64}\.m\.data2\.[0-9a-f]{64}\.([1-9][0-9]{0,19})\.[0-9a-f]{64}")
+
+
+def _read_packed_intervals(client, groups):
+    batch = []
+    total = 0
+    for key, ranges in groups.items():
+        match = _INDEXED_MEMORY_KEY.fullmatch(key)
+        if not match or len(ranges) > 256:
+            raise ValueError("Packed reads require indexed memory keys and at most 256 intervals per key")
+        length = int(match.group(1))
+        end = 0
+        ranges.sort()
+        for offset, size, _ in ranges:
+            if offset < end or offset + size > length or length >= 1 << 64:
+                raise ValueError("Packed intervals overlap or exceed the indexed object")
+            end = offset + size
+            total += size
+            batch.append((key, offset, size))
+    if len(batch) > 10000 or total > 64 * 1024 * 1024:
+        raise ValueError("Packed Get exceeds 10000 intervals or 64 MiB")
+    status, buffers = client.ReadPackedIntervals(batch)
+    if status.is_error():
+        raise RuntimeError(status.to_string())
+    if len(buffers) != len(groups):
+        raise RuntimeError("Unexpected packed interval result count")
+    result = _PackedIntervalBuffers([None] * len(batch))
+    result.native_calls = 1
+    for ranges, buffer in zip(groups.values(), buffers):
+        cursor = 0
+        for _, size, index in ranges:
+            result[index] = _IntervalSlice(buffer, cursor, size)
+            cursor += size
+        if buffer is None or buffer.GetSize() != cursor:
+            raise RuntimeError("Missing object or incomplete packed interval read")
+    return result
 
 
 class KVClient:
@@ -595,30 +666,59 @@ class KVClient:
         """Check local binding support. All workers must also support partial transfers."""
         return self._interval_reads_enabled and callable(getattr(self._client, "ReadIntervals", None))
 
+    def supports_packed_intervals(self) -> bool:
+        """Check the binding and client route. The workers confirm v1 on each packed request."""
+        return self.supports_read_intervals() and callable(getattr(self._client, "ReadPackedIntervals", None))
+
+    @property
+    def packed_intervals(self) -> bool:
+        return getattr(self, "_packed_intervals", False)
+
+    def set_packed_intervals(self, enabled: bool):
+        """Select packed reads before sharing this client with readers. Disabled by default."""
+        if type(enabled) is not bool:
+            raise TypeError("Expected a boolean packed interval setting")
+        if enabled and not self.supports_packed_intervals():
+            raise RuntimeError("Packed reads require a compatible native client and local worker route")
+        self._packed_intervals = enabled
+
     def read_intervals(self, intervals) -> List[ReadOnlyBuffer]:
         """Read exact (key, offset, size) byte ranges in order from immutable objects.
 
-        A native Get can carry only one interval per key. Repeated keys use
-        independent calls, with no cross-call snapshot for mutable objects.
+        By default repeated keys use independent calls. With set_packed_intervals(True),
+        a batch containing a repeated key requires non-overlapping hs1 memory data2
+        intervals (256/key, 10000 total, 64 MiB). All-singleton batches use regular Get.
+        Packed calls fail on unsupported workers and never retry via the legacy API.
         The result exposes native_calls, excluding internal retries and RPC splits.
         A missing object or truncated interval fails the whole operation.
         """
         if not self.supports_read_intervals():
             raise RuntimeError("Interval reads require a compatible native client and local worker route")
+        packed = self.packed_intervals
         rounds = []
         occurrences = {}
+        groups = {}
         for index, (key, offset, size) in enumerate(intervals):
             if not isinstance(key, str) or not key:
                 raise ValueError("Expected a non-empty string key")
             if type(offset) is not int or type(size) is not int or offset < 0 or size <= 0 or offset + size >= 1 << 64:
                 raise ValueError("Invalid interval offset or size")
+            if packed:
+                groups.setdefault(key, []).append((offset, size, index))
+                continue
             number = occurrences.get(key, 0)
             occurrences[key] = number + 1
             if number == len(rounds):
                 rounds.append([])
             rounds[number].append((index, (key, offset, size)))
 
-        result = _IntervalBuffers([None] * sum(map(len, rounds)))
+        if packed:
+            if any(len(group) > 1 for group in groups.values()):
+                return _read_packed_intervals(self._client, groups)
+            rounds = [[(index, (key, offset, size)) for key, ((offset, size, index),) in groups.items()]]
+            result = _PackedIntervalBuffers([None] * len(groups))
+        else:
+            result = _IntervalBuffers([None] * sum(map(len, rounds)))
         batch_limit = 10000
         for items in rounds:
             for start in range(0, len(items), batch_limit):

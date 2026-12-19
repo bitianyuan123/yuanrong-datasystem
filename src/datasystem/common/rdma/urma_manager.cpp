@@ -176,6 +176,15 @@ Status BuildRemoteJetty(const UrmaJfrInfo &info, urma_rjetty_t &remoteJetty)
     return Status::OK();
 }
 
+bool GatherSpanFits(uint64_t base, uint64_t size, uint64_t address, uint64_t prefix, uint64_t offset, uint64_t length)
+{
+    if (size > UINT64_MAX - base || address < base || address - base > size) {
+        return false;
+    }
+    const auto remaining = size - (address - base);
+    return prefix <= remaining && offset <= remaining - prefix && length <= remaining - prefix - offset;
+}
+
 }  // namespace
 
 constexpr uint64_t MAX_STUB_CACHE_NUM = 2048;
@@ -3169,8 +3178,17 @@ Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::
                                     std::optional<UrmaLateCompletionContext> lateCompletionContext,
                                     const UrmaRemoteAddrPb *urmaInfo)
 {
+    return UrmaGatherWrite(remoteInfo, objInfos, blocking, eventKeys, std::move(lateCompletionContext), urmaInfo,
+                           nullptr);
+}
+
+Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos,
+                                    bool blocking, std::vector<uint64_t> &eventKeys,
+                                    std::optional<UrmaLateCompletionContext> lateCompletionContext,
+                                    const UrmaRemoteAddrPb *urmaInfo, bool *postAttempted)
+{
     return UrmaGatherWriteImpl(remoteInfo, objInfos, blocking, eventKeys, nullptr,
-                               std::move(lateCompletionContext), urmaInfo);
+                               std::move(lateCompletionContext), urmaInfo, postAttempted);
 }
 
 Status UrmaManager::UrmaGatherWriteWithLane(const RemoteSegInfo &remoteInfo,
@@ -3294,6 +3312,9 @@ Status UrmaManager::AppendGatherWriteRequest(
         const auto &element = objInfos[srcSgeIdx];
         CHECK_FAIL_RETURN_STATUS(element.writeSize <= maxWriteSize - singleDstWriteSize, K_OUT_OF_RANGE,
                                  "URMA gather write exceeds the device write size limit");
+        CHECK_FAIL_RETURN_STATUS(GatherSpanFits(element.segAddr, element.segSize, element.sgeAddr, element.metaDataSize,
+                                                element.readOffset, element.writeSize),
+                                 K_INVALID, "URMA gather source exceeds the declared segment");
         UrmaLocalSegmentMap::const_accessor localSegAccessor;
         auto segmentRc = GetOrRegisterSegment(element.segAddr, element.segSize, localSegAccessor);
         if (segmentRc.IsError()) {
@@ -3308,9 +3329,13 @@ Status UrmaManager::AppendGatherWriteRequest(
                 remoteInfo.host.empty() ? "unknown" : context.remoteAddress));
         auto &srcSge = context.srcSgeList[srcSgeIdx];
         srcSge = {};
+        srcSge.tseg = localSegAccessor->second->Raw();
+        CHECK_FAIL_RETURN_STATUS(srcSge.tseg != nullptr && srcSge.tseg->seg.ubva.va == element.segAddr
+                                     && GatherSpanFits(element.segAddr, srcSge.tseg->seg.len, element.sgeAddr,
+                                                       element.metaDataSize, element.readOffset, element.writeSize),
+                                 K_INVALID, "URMA gather source exceeds the registered segment");
         srcSge.addr = element.sgeAddr + element.metaDataSize + element.readOffset;
         srcSge.len = static_cast<uint32_t>(element.writeSize);
-        srcSge.tseg = localSegAccessor->second->Raw();
         srcSge.user_tseg = nullptr;
         singleDstWriteSize += context.srcSgeList[srcSgeIdx].len;
         if (++srcSgeIdx % wrSgeMaxNum == 0) {
@@ -3322,9 +3347,13 @@ Status UrmaManager::AppendGatherWriteRequest(
                         .num_sge = static_cast<uint32_t>(srcSgeIdx - srcSgeStart) };
     auto &dstSge = context.dstSgeList[dstSgeIdx];
     dstSge = {};
+    dstSge.tseg = context.remoteSegAccessor->second->Raw();
+    CHECK_FAIL_RETURN_STATUS(dstSge.tseg != nullptr && dstSge.tseg->seg.ubva.va == remoteInfo.segAddr
+                                 && GatherSpanFits(remoteInfo.segAddr, dstSge.tseg->seg.len, remoteInfo.segAddr,
+                                                   remoteInfo.segOffset, context.totalWriteSize, singleDstWriteSize),
+                             K_INVALID, "URMA gather destination exceeds the imported segment");
     dstSge.addr = remoteInfo.segAddr + remoteInfo.segOffset + context.totalWriteSize;
     dstSge.len = static_cast<uint32_t>(singleDstWriteSize);
-    dstSge.tseg = context.remoteSegAccessor->second->Raw();
     dstSge.user_tseg = nullptr;
     context.totalWriteSize += singleDstWriteSize;
     urma_sg_t dstSg = { .sge = &context.dstSgeList[dstSgeIdx], .num_sge = 1 };
@@ -3459,7 +3488,8 @@ size_t UrmaManager::ResolveSubmittedGatherWriteCount(const RemoteSegInfo &remote
     return context.createdEventKeys.size();
 }
 
-Status UrmaManager::PostGatherWriteRequests(const RemoteSegInfo &remoteInfo, UrmaGatherWriteContext &context)
+Status UrmaManager::PostGatherWriteRequests(const RemoteSegInfo &remoteInfo, UrmaGatherWriteContext &context,
+                                            bool *postAttempted)
 {
     auto gatherPermit = context.jetty->TryAcquirePostPermit();
     if (!gatherPermit) {
@@ -3468,6 +3498,9 @@ Status UrmaManager::PostGatherWriteRequests(const RemoteSegInfo &remoteInfo, Urm
     }
     urma_jfs_wr_t *badWr = nullptr;
     Timer timer;
+    if (postAttempted != nullptr) {
+        *postAttempted = true;
+    }
     auto ret = ds_urma_post_jetty_send_wr(gatherPermit.Raw(), &context.wrList[0].base, &badWr);
     GetWorkerTimeCost().Append("Urma gather write.", timer.ElapsedMilliSecond());
     if (ret == URMA_SUCCESS) {
@@ -3506,8 +3539,11 @@ Status UrmaManager::UrmaGatherWriteImpl(const RemoteSegInfo &remoteInfo,
                                         std::vector<uint64_t> &eventKeys,
                                         const std::shared_ptr<UrmaSendLaneLease> &externalLaneLease,
                                         std::optional<UrmaLateCompletionContext> lateCompletionContext,
-                                        const UrmaRemoteAddrPb *urmaInfo)
+                                        const UrmaRemoteAddrPb *urmaInfo, bool *postAttempted)
 {
+    if (postAttempted != nullptr) {
+        *postAttempted = false;
+    }
     eventKeys.clear();
     if (objInfos.empty()) {
         return Status::OK();
@@ -3520,7 +3556,7 @@ Status UrmaManager::UrmaGatherWriteImpl(const RemoteSegInfo &remoteInfo,
         }
     });
     RETURN_IF_NOT_OK(BuildGatherWriteRequests(remoteInfo, objInfos, lateCompletionContext, context));
-    RETURN_IF_NOT_OK(PostGatherWriteRequests(remoteInfo, context));
+    RETURN_IF_NOT_OK(PostGatherWriteRequests(remoteInfo, context, postAttempted));
 
     eventKeys = context.createdEventKeys;
     if (blocking) {

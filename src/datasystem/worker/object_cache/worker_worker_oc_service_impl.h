@@ -138,6 +138,9 @@ public:
     Status NotifyRemoteGet(const NotifyRemoteGetReqPb &req, NotifyRemoteGetRspPb &rsp) override;
 
 private:
+    Status ReadPackedSources(const BatchGetObjectRemoteReqPb &req, BatchGetObjectRemoteRspPb &rsp,
+                             std::vector<RpcMessage> &payload, bool &pending);
+
     static Status CheckRemoteGetWriteTarget(PeerUbAdmission *ubAdmission, const HostPort &localWorker,
                                             const HostPort &remotePeer);
     static void RecordProviderUbWriteFailure(const GetObjectRemoteReqPb &req, const Status &status,

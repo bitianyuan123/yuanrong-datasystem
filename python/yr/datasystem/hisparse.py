@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import CancelledError, Future
 from contextlib import ExitStack
+from copy import copy
 from dataclasses import dataclass, field
 from functools import partial
 from numbers import Integral
@@ -33,6 +34,8 @@ _MAX_CHUNK_BYTES = (1 << 63) - 1
 _DIGEST_BYTES = hashlib.sha256().digest_size
 _STAGED_ID = re.compile(r"prefix-shard/([0-9a-f]{64}/[0-9a-f]{32})/[0-9a-f]{64}")
 _logger = logging.getLogger(__name__)
+_PACKED_PER_KEY = 256
+_PACKED_BYTES = 64 * 1024 * 1024
 _NATIVE_GET_LIMIT = 10000  # OBJECT_KEYS_MAX_SIZE_LIMIT in common/util/validator.h
 
 
@@ -165,6 +168,53 @@ def _verified_part(ref, buffer, offset, length):
     except BaseException:
         view.release()
         raise
+
+
+def _interval_reader(client, enabled, durable):
+    if enabled is not None and type(enabled) is not bool:
+        raise TypeError("packed_intervals must be a bool or None")
+    if not callable(getattr(type(client), "set_packed_intervals", None)):
+        if enabled and getattr(client, "packed_intervals", False) is not True:
+            raise RuntimeError("reader lacks packed interval support")
+        return client
+    if durable and enabled:
+        raise ValueError("packed DataSystem intervals require in-memory objects")
+    if durable:
+        enabled = False
+    elif enabled is None:
+        setting = os.getenv("HISPARSE_PACKED_INTERVALS")
+        if setting is None:
+            return client
+        if setting not in ("0", "1"):
+            raise ValueError("HISPARSE_PACKED_INTERVALS must be 0 or 1")
+        enabled = setting == "1"
+    if getattr(client, "packed_intervals", False) is enabled:
+        return client
+    reader = copy(client)
+    reader.set_packed_intervals(enabled)
+    if getattr(reader, "packed_intervals", False) is not enabled:
+        raise RuntimeError("reader did not select the requested interval mode")
+    return reader
+
+
+def _packed_batches(plans):
+    seen = set()
+    start = count = size = 0
+    for pos, plan in enumerate(plans):
+        key, n = plan.ref.key, len(plan.ranges)
+        if n > _PACKED_PER_KEY or n > _NATIVE_GET_LIMIT or (n > 1 and plan.size > _PACKED_BYTES):
+            raise ValueError("one sparse plan exceeds packed Get limits")
+        # Singleton-only batches keep the regular ReadIntervals transport and its byte limits.
+        multi = count > len(seen) or n > 1
+        if key in seen or count + n > _NATIVE_GET_LIMIT or (multi and size + plan.size > _PACKED_BYTES):
+            yield plans[start:pos]
+            start, count, size = pos, 0, 0
+            seen.clear()
+        seen.add(key)
+        count += n
+        size += plan.size
+    if start < len(plans):
+        yield plans[start:] if start else plans
 
 
 def _compact_read(plan, buffers, index, stats):
@@ -1076,7 +1126,8 @@ class HiSparseStore:
 
     def __init__(self, client, window_bytes, *, owner_client=None, namespace="hisparse", durable=False, profile=False,
                  candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None, host_cache_provider=None,
-                 expected_owner_id=None, sparse_chunk_bytes=None, sparse_index_max_bps=None, live_manifest_bytes=None):
+                 expected_owner_id=None, sparse_chunk_bytes=None, sparse_index_max_bps=None, live_manifest_bytes=None,
+                 packed_intervals=None):
         if sparse_chunk_bytes is None:
             sparse_chunk_bytes = int(os.getenv("HISPARSE_SPARSE_CHUNK_BYTES", "0"))
         if type(sparse_chunk_bytes) is not int or not 0 <= sparse_chunk_bytes <= _MAX_CHUNK_BYTES:
@@ -1087,7 +1138,8 @@ class HiSparseStore:
             raise ValueError("sparse_index_max_bps must be an integer in [0, 10000]")
         self.sparse_chunk_bytes = sparse_chunk_bytes
         self.sparse_index_max_bps = sparse_index_max_bps
-        self._reader = client
+        self._reader = _interval_reader(client, packed_intervals, durable)
+        self._ds_packed = self.packed_intervals and callable(getattr(type(self._reader), "set_packed_intervals", None))
         self._writer = client if owner_client is None else owner_client
         if expected_owner_id is not None and (not isinstance(expected_owner_id, str) or not expected_owner_id.strip()):
             raise ValueError("expected_owner_id must be a nonempty directory worker ID")
@@ -1859,14 +1911,27 @@ class HiSparseStore:
         return [next(parts) if isinstance(p, _SparsePlan) else next(full) for p in entries]
 
     def _read_intervals(self, plans, stats, packed):
+        if not self._ds_packed:
+            return self._read_interval_batch(plans, stats, packed)
+        batches = list(_packed_batches(plans))
+        if len(batches) == 1:
+            return self._read_interval_batch(plans, stats, packed)
+        results = []
+        for batch in batches:
+            results.extend(self._read_interval_batch(batch, stats, packed))
+        return results
+
+    def _read_interval_batch(self, plans, stats, packed):
         requests = [(p.ref.key, start, length) for p in plans for start, length in p.ranges]
         start = perf_counter_ns()
         buffers = self._reader.read_intervals(requests)
         fetched = perf_counter_ns()
         if packed and not callable(getattr(buffers, "compact_view", None)):
             raise RuntimeError("missing packed interval view")
-        calls = getattr(buffers, "native_calls", 1)
-        if len(buffers) != len(requests) or type(calls) is not int or not 1 <= calls <= len(requests):
+        calls = getattr(buffers, "native_calls", None if self._ds_packed else 1)
+        keys = len(plans) if self._ds_packed else len(requests)
+        max_calls = 1 if self._ds_packed else len(requests)
+        if len(buffers) != len(requests) or type(calls) is not int or not 1 <= calls <= max_calls:
             raise RuntimeError("incomplete interval response or invalid native batch count")
         prior_copy = stats["sparse_copy_ns"]
         results = []
@@ -1881,12 +1946,12 @@ class HiSparseStore:
             index += len(plan.ranges)
         checked = perf_counter_ns() - fetched - (stats["sparse_copy_ns"] - prior_copy)
         stats["native_calls"] += calls
-        stats["native_keys"] += len(requests)
+        stats["native_keys"] += keys
         stats["materialized_bytes"] += size
         stats["native_ns"] += fetched - start
         stats["checksum_ns"] += checked
         if self._profile:
-            self._profile.add(read_native_calls=calls, read_native_keys=len(requests), read_native_ns=fetched - start,
+            self._profile.add(read_native_calls=calls, read_native_keys=keys, read_native_ns=fetched - start,
                               materializations=count, materialized_bytes=size, read_checksum_ns=checked,
                               read_batches=calls, read_batch_reads=len(plans))
         return results
@@ -2113,7 +2178,8 @@ class _PrivateStore(HiSparseStore):
                          device_read_provider=parent._device_read_provider,
                          host_cache_provider=parent._host_cache_provider, expected_owner_id=parent._expected_owner_id,
                          sparse_chunk_bytes=parent.sparse_chunk_bytes,
-                         sparse_index_max_bps=parent.sparse_index_max_bps, live_manifest_bytes=0)
+                         sparse_index_max_bps=parent.sparse_index_max_bps, live_manifest_bytes=0,
+                         packed_intervals=parent.packed_intervals)
         self._window = parent._window
         self._reads = parent._reads
         self._device_gather_fault = parent._device_gather_fault

@@ -469,6 +469,12 @@ public:
                            std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt,
                            const UrmaRemoteAddrPb *urmaInfo = nullptr);
 
+    // A false postAttempted result proves this call never invoked the provider post API.
+    Status UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos, bool blocking,
+                           std::vector<uint64_t> &eventKeys,
+                           std::optional<UrmaLateCompletionContext> lateCompletionContext,
+                           const UrmaRemoteAddrPb *urmaInfo, bool *postAttempted);
+
     /**
      * @brief Gather write using an already acquired Batch Get RPC lane.
      * @see UrmaWritePayloadWithLane
@@ -923,7 +929,7 @@ private:
                                bool blocking, std::vector<uint64_t> &eventKeys,
                                const std::shared_ptr<UrmaSendLaneLease> &laneLease,
                                std::optional<UrmaLateCompletionContext> lateCompletionContext,
-                               const UrmaRemoteAddrPb *urmaInfo = nullptr);
+                               const UrmaRemoteAddrPb *urmaInfo = nullptr, bool *postAttempted = nullptr);
     Status ResolveGatherWriteConnection(const UrmaRemoteAddrPb *urmaInfo, UrmaGatherWriteContext &context);
     Status InitGatherWriteContext(const RemoteSegInfo &remoteInfo, size_t sgeNum,
                                   const std::shared_ptr<UrmaSendLaneLease> &externalLaneLease,
@@ -939,7 +945,8 @@ private:
     Status BuildGatherWriteRequests(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos,
                                     const std::optional<UrmaLateCompletionContext> &lateCompletionContext,
                                     UrmaGatherWriteContext &context);
-    Status PostGatherWriteRequests(const RemoteSegInfo &remoteInfo, UrmaGatherWriteContext &context);
+    Status PostGatherWriteRequests(const RemoteSegInfo &remoteInfo, UrmaGatherWriteContext &context,
+                                   bool *postAttempted);
     size_t ResolveSubmittedGatherWriteCount(const RemoteSegInfo &remoteInfo, const urma_jfs_wr_t *badWr,
                                             const UrmaGatherWriteContext &context) const;
     Status SealGatherWriteLane(UrmaGatherWriteContext &context);

@@ -14,6 +14,7 @@
 /**
  * Description: Defines the worker service Get process.
  */
+#include "datasystem/worker/object_cache/packed_intervals.h"
 #include "datasystem/common/util/uuid_generator.h"
 #include "datasystem/worker/object_cache/interval_owner_hints.h"
 #include "datasystem/worker/object_cache/service/worker_oc_service_get_impl.h"
@@ -335,6 +336,212 @@ WorkerOcServiceGetImpl::~WorkerOcServiceGetImpl()
     }
 }
 
+Status WorkerOcServiceGetImpl::FetchPacked(const std::string &address, BatchGetObjectRemoteReqPb &batch,
+                                           std::vector<RpcMessage> &out)
+{
+    std::shared_ptr<WorkerRemoteWorkerOCApi> stub;
+    RETURN_IF_NOT_OK(CreateRemoteWorkerApi(address, localAddress_, stub));
+    const bool dma = IsUrmaEnabled();
+    std::shared_ptr<ShmUnit> destination;
+    uint64_t total = 0;
+    for (const auto &item : batch.requests()) {
+        total += item.read_size();
+    }
+    if (dma) {
+        CHECK_FAIL_RETURN_STATUS(!packed::Fence<ShmUnit>::Closed(), K_RUNTIME_ERROR, "Packed target is quarantined");
+        destination = std::make_shared<ShmUnit>();
+        RETURN_IF_NOT_OK(AllocateMemoryForObject(batch.requests(0).object_key(), total, 0, false, evictionManager_,
+                                                 *destination));
+        RETURN_IF_NOT_OK(FillRequestUrmaInfo(localAddress_, destination->GetPointer(), destination->GetOffset(), 0,
+                                            *batch.mutable_requests(0), destination->GetNumaId()));
+        std::string instance;
+        RETURN_IF_NOT_OK(GetLocalTransportInstanceId(instance));
+        batch.set_urma_instance_id(instance);
+    }
+    BatchGetObjectRemoteRspPb rsp;
+    bool exposed = false;
+    Raii retire([&] {
+        if (dma && exposed) {
+            packed::Fence<ShmUnit>::Hold(std::move(destination));
+        }
+    });
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::unique_ptr<ClientUnaryWriterReader<BatchGetObjectRemoteReqPb, BatchGetObjectRemoteRspPb>> rpc;
+        RETURN_IF_NOT_OK(stub->BatchGetObjectRemote(&rpc));
+        exposed = true;
+        RETURN_IF_NOT_OK(stub->BatchGetObjectRemoteWrite(rpc, batch));
+        auto rc = rpc->Read(rsp);
+        if (rc.IsOk() && rsp.read_interval_version() == packed::VERSION) {
+            exposed = false;
+            if (rsp.responses_size() == 1 && rsp.responses(0).error().error_code()) {
+                RETURN_IF_NOT_OK(rpc->ReceivePayload(out));
+                const auto &error = rsp.responses(0).error();
+                rc = Status(static_cast<StatusCode>(error.error_code()), error.error_msg());
+            }
+        }
+        if (rc.GetCode() == K_URMA_NEED_CONNECT) {
+            exposed = false;
+            if (attempt == 0) {
+                auto reconnect = TryReconnectRemoteWorker(address, rc);
+                if (reconnect.GetCode() == K_TRY_AGAIN) {
+                    rsp.Clear();
+                    continue;
+                }
+                return reconnect;
+            }
+        }
+        RETURN_IF_NOT_OK(rc);
+        CHECK_FAIL_RETURN_STATUS(rsp.read_interval_version() == packed::VERSION
+                                     && rsp.responses_size() == batch.requests_size(),
+                                 K_NOT_SUPPORTED, "Missing packed read acknowledgement");
+        RETURN_IF_NOT_OK(rpc->ReceivePayload(out));
+        break;
+    }
+    CHECK_FAIL_RETURN_STATUS(dma ? out.empty() : out.size() == static_cast<size_t>(batch.requests_size()),
+                             K_RUNTIME_ERROR, "Invalid packed payload count");
+    uint64_t offset = 0;
+    for (int i = 0; i < batch.requests_size(); ++i) {
+        const auto &reply = rsp.responses(i);
+        const auto &item = batch.requests(i);
+        CHECK_FAIL_RETURN_STATUS(reply.error().error_code() == 0 && reply.data_size() > 0
+                                     && static_cast<uint64_t>(reply.data_size()) == item.read_size()
+                                     && static_cast<uint64_t>(reply.create_time()) == item.version()
+                                     && reply.data_source() == (dma ? DataTransferSource::DATA_ALREADY_TRANSFERRED
+                                                                   : DataTransferSource::DATA_IN_PAYLOAD),
+                                 K_RUNTIME_ERROR, "Invalid packed payload descriptor");
+        if (dma) {
+            ShmGuard guard(destination, total, 0);
+            RETURN_IF_NOT_OK(guard.TransferTo(out, offset, item.read_size()));
+        }
+        CHECK_FAIL_RETURN_STATUS(out[i].Size() == item.read_size(), K_RUNTIME_ERROR, "Short packed payload");
+        offset += item.read_size();
+    }
+    exposed = false;
+    return Status::OK();
+}
+
+Status WorkerOcServiceGetImpl::GetPacked(const GetReqPb &req, const std::string &tenantId,
+                                         std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> api,
+                                         bool allowHints)
+{
+    CHECK_FAIL_RETURN_STATUS(req.no_query_l2cache() && req.return_object_index() && req.sub_timeout() == 0
+                                 && req.comm_id().empty() && !req.has_urma_info() && !req.pipeline_rh2d_reqids_size()
+                                 && Validator::IsBatchSizeUnderLimit(req.object_keys_size())
+                                 && !req.has_physical_device_id() && !req.routed_hixl_read(),
+                             K_NOT_SUPPORTED, "Packed reads require an immediate memory-only Get");
+    auto keys = TenantAuthManager::ConstructNamespaceUriWithTenantId(tenantId, req.object_keys());
+    std::vector<packed::Group> groups;
+    RETURN_IF_NOT_OK(packed::Validate(req.object_keys_size(), req.read_interval_counts(), req.read_offset_list(),
+                                      req.read_size_list(), [&](int i) -> const std::string & { return keys[i]; },
+                                      groups));
+    std::vector<RpcMessage> output(keys.size());
+    std::vector<IntervalOwnerTable::Value> directory(keys.size());
+    std::unordered_map<std::string, int> missing;
+    std::vector<std::string> cold;
+    size_t hits = 0;
+    for (int i = 0; i < req.object_keys_size(); ++i) {
+        packed::Source src;
+        auto rc = packed::Pin(*objectTable_, keys[i], 0, ShmEnable(), src);
+        if (rc.IsOk()) {
+            RETURN_IF_NOT_OK(packed::Copy(src, groups[i], req.read_offset_list(), req.read_size_list(), output[i]));
+            continue;
+        }
+        if (rc.GetCode() != K_WORKER_PULL_OBJECT_NOT_FOUND) {
+            return rc;
+        }
+        if (ownerHints_ && allowHints) {
+            directory[i] = ownerHints_->Find(keys[i], 0, groups[i].bytes);
+        }
+        if (directory[i]) {
+            ++hits;
+        } else {
+            cold.push_back(keys[i]);
+            missing.emplace(keys[i], i);
+        }
+    }
+    QueryMetadataFromMasterResult query;
+    if (!cold.empty()) {
+        RETURN_IF_NOT_OK(QueryMetadataFromMaster(cold, 0, query, true));
+        for (auto &info : query.queryMetas) {
+            auto it = missing.find(info.meta().object_key());
+            CHECK_FAIL_RETURN_STATUS(it != missing.end() && !directory[it->second], K_RUNTIME_ERROR,
+                                     "Unexpected packed metadata");
+            directory[it->second] = std::make_shared<const master::QueryMetaInfoPb>(std::move(info));
+        }
+    }
+    std::map<std::string, std::vector<int>> routes;
+    for (int i = 0; i < req.object_keys_size(); ++i) {
+        if (!directory[i]) {
+            CHECK_FAIL_RETURN_STATUS(output[i].Size() == groups[i].bytes, K_NOT_FOUND, "Packed source unavailable");
+            continue;
+        }
+        const auto &info = *directory[i];
+        const auto &meta = info.meta();
+        auto address = info.address().empty() ? meta.primary_address() : info.address();
+        CHECK_FAIL_RETURN_STATUS(meta.version() && IsIndexedMemoryObject(keys[i], meta.data_size())
+                                     && meta.config().write_mode() == static_cast<uint32_t>(WriteMode::NONE_L2_CACHE)
+                                     && !info.payload_indexs_size() && !address.empty() && address != localAddress_.ToString()
+                                     && !meta.is_append(),
+                                 K_NOT_FOUND, "No eligible packed owner");
+        routes[address].emplace_back(i);
+    }
+    if (FLAGS_hisparse_owner_hint_trace) {
+        LOG(INFO) << "HiSparse packed keys=" << keys.size() << " intervals=" << req.read_size_list_size()
+                  << " hits=" << hits << " cold=" << cold.size() << " owners=" << routes.size();
+    }
+    for (const auto &[address, indices] : routes) {
+        BatchGetObjectRemoteReqPb batch;
+        for (int i : indices) {
+            const auto &meta = directory[i]->meta();
+            const auto &group = groups[i];
+            auto *item = batch.add_requests();
+            item->set_object_key(keys[i]);
+            item->set_version(meta.version());
+            item->set_data_size(meta.data_size());
+            // Legacy peers must reject the nonempty read at EOF before any transfer.
+            item->set_read_offset(meta.data_size());
+            item->set_read_size(group.bytes);
+            batch.add_read_interval_counts(group.count);
+            for (int j = group.first; j < group.first + group.count; ++j) {
+                batch.add_interval_offsets(req.read_offset_list(j));
+                batch.add_interval_sizes(req.read_size_list(j));
+            }
+        }
+        std::vector<RpcMessage> payload;
+        auto rc = FetchPacked(address, batch, payload);
+        if (rc.IsError()) {
+            if (ownerHints_) {
+                for (int i : indices) {
+                    ownerHints_->Invalidate(keys[i]);
+                }
+            }
+            if (hits && rc.GetCode() == K_WORKER_PULL_OBJECT_NOT_FOUND) {
+                return GetPacked(req, tenantId, api, false);
+            }
+            return rc;
+        }
+        size_t part = 0;
+        for (int i : indices) {
+            output[i] = std::move(payload[part++]);
+            if (ownerHints_ && missing.count(keys[i])) {
+                ownerHints_->Remember(*directory[i]);
+            }
+        }
+    }
+    GetRspPb rsp;
+    rsp.set_read_interval_version(packed::VERSION);
+    for (int i = 0; i < req.object_keys_size(); ++i) {
+        auto *item = rsp.add_payload_info();
+        item->set_object_index(i);
+        item->set_data_size(groups[i].bytes);
+        item->add_part_index(i);
+    }
+    RETURN_IF_NOT_OK(api->Write(rsp));
+    RETURN_IF_NOT_OK(api->SendPayload(output));
+    api->SetRequestComplete();
+    return Status::OK();
+}
+
 Status WorkerOcServiceGetImpl::Get(std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> &serverApi)
 {
     PerfPoint point(PerfKey::WORKER_GET_OBJECT);
@@ -377,6 +584,30 @@ Status WorkerOcServiceGetImpl::Get(std::shared_ptr<ServerUnaryWriterReader<GetRs
         FormatString("RPC deadline exceeded before dispatch, remaining %ld us.", remainingUs));
     CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(Validator::IsInNonNegativeInt32(subTimeout), K_RUNTIME_ERROR,
                                          "SubTimeout is out of range.");
+
+    if (req.read_interval_counts_size()) {
+        if (!serverApi->EnableMsgQ()) {
+            auto rc = GetPacked(req, tenantId, serverApi, true);
+            request->RecordPackedAccess(req, rc);
+            return rc;
+        }
+        auto traceContext = Trace::Instance().GetContext();
+        auto cost = GetWorkerTimeCost();
+        threadPool_->Execute([=, req = std::move(req)]() mutable {
+            ScopedRequestContext ctx;
+            GetWorkerTimeCost() = cost;
+            TraceGuard traceGuard = Trace::Instance().SetTraceContext(traceContext);
+            auto rc = InitTimeoutsFromDispatch(remainingUs, dispatchTime);
+            if (rc.IsOk()) {
+                rc = GetPacked(req, tenantId, serverApi, true);
+            }
+            request->RecordPackedAccess(req, rc);
+            if (rc.IsError()) {
+                LOG_IF_ERROR(serverApi->SendStatus(rc), "Send packed read status failed");
+            }
+        });
+        return Status::OK();
+    }
 
     PerfPoint p(PerfKey::WORKER_GET_REQUEST_INIT);
     RETURN_IF_NOT_OK_PRINT_ERROR_MSG(request->Init(tenantId, req, memoryRefTable_, serverApi, threadPool_, clientId),

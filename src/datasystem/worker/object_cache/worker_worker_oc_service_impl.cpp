@@ -14,6 +14,7 @@
 /**
  * Description: Defines the worker worker service processing main class.
  */
+#include "datasystem/worker/object_cache/packed_intervals.h"
 #include "datasystem/worker/object_cache/worker_worker_oc_service_impl.h"
 #include "datasystem/worker/object_cache/interval_owner_hints.h"
 
@@ -1443,12 +1444,129 @@ Status WorkerWorkerOCServiceImpl::PrepareBatchGetObjectRemoteReq(BatchGetObjectR
     return CheckConnectionStable(*singleReq);
 }
 
+Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteReqPb &req,
+                                                    BatchGetObjectRemoteRspPb &rsp, std::vector<RpcMessage> &payload,
+                                                    bool &pending)
+{
+    std::vector<packed::Group> groups;
+    RETURN_IF_NOT_OK(packed::Validate(req.requests_size(), req.read_interval_counts(), req.interval_offsets(),
+                                      req.interval_sizes(), [&](int i) -> const std::string & {
+                                          return req.requests(i).object_key();
+                                      }, groups));
+    const bool dma = req.requests(0).has_urma_info();
+    const bool tracing = VLOG_IS_ON(1);
+    Timer packedTimer;
+    using Sources = std::vector<packed::Source>;
+    CHECK_FAIL_RETURN_STATUS(req.comm_id().empty() && (!dma || (IsUrmaEnabled() && !packed::Fence<Sources>::Closed())),
+                             K_INVALID, "Unsupported packed read transport");
+    auto pinned = std::make_shared<Sources>(groups.size());
+    for (int i = 0; i < req.requests_size(); ++i) {
+        const auto &item = req.requests(i);
+        CHECK_FAIL_RETURN_STATUS(item.version() && item.data_size() == IndexedMemorySize(item.object_key())
+                                     && item.read_offset() == item.data_size() && item.read_size() == groups[i].bytes
+                                     && item.comm_id().empty() && !item.has_ucp_info() && (!i || !item.has_urma_info())
+                                     && !item.has_hixl_reader(),
+                                 K_INVALID, "Invalid packed source request");
+        RETURN_IF_NOT_OK(packed::Pin(*ocClientWorkerSvc_->objectTable_, item.object_key(), item.version(),
+                                     WorkerOcServiceCrudCommonApi::ShmEnable(), (*pinned)[i]));
+    }
+    auto pinUs = tracing ? packedTimer.ElapsedMicroSecond() : 0;
+    std::vector<LocalSgeInfo> spans;
+    if (dma) {
+        spans.reserve(req.interval_sizes_size());
+    }
+    for (int i = 0; i < req.requests_size(); ++i) {
+        const auto &src = (*pinned)[i];
+        const auto &group = groups[i];
+        auto *result = rsp.add_responses();
+        result->set_data_size(group.bytes);
+        result->set_create_time(src.version);
+        if (!dma) {
+            RETURN_IF_NOT_OK(packed::Copy(src, group, req.interval_offsets(), req.interval_sizes(),
+                                          payload.emplace_back()));
+            result->set_data_source(DataTransferSource::DATA_IN_PAYLOAD);
+            continue;
+        }
+        uint64_t segment;
+        uint64_t length;
+        auto address = reinterpret_cast<uintptr_t>(src.unit->GetPointer());
+        GetSegmentInfoFromShmUnit(src.unit, address, segment, length);
+        for (int j = group.first; j < group.first + group.count; ++j) {
+            spans.push_back({ segment, length, address, req.interval_offsets(j), req.interval_sizes(j), src.meta,
+                              NumaIdToChipId(src.unit->GetNumaId()) });
+        }
+        result->set_data_source(DataTransferSource::DATA_ALREADY_TRANSFERRED);
+    }
+    auto planUs = tracing ? packedTimer.ElapsedMicroSecond() : 0;
+    if (dma) {
+        const auto &target = req.requests(0).urma_info();
+        RemoteSegInfo remote{ target.seg_va(), target.seg_data_offset(), target.request_address().host(),
+                              target.request_address().port(),
+                              target.has_chip_id() ? static_cast<uint8_t>(target.chip_id()) : INVALID_CHIP_ID };
+        auto *admission = ocClientWorkerSvc_->GetUbAdmission();
+        HostPort peer(remote.host, remote.port);
+        RETURN_IF_NOT_OK(CheckRemoteGetWriteTarget(admission, localAddress_, peer));
+        auto context = admission == nullptr ? std::nullopt
+            : admission->BuildLateCompletionContext(UbOperationKind::WORKER_REMOTE_GET_WRITEBACK, peer);
+        uint64_t end = remote.segOffset;
+        for (const auto &span : spans) {
+            CHECK_FAIL_RETURN_STATUS(end <= UINT64_MAX - remote.segAddr
+                                         && span.writeSize <= UINT64_MAX - remote.segAddr - end,
+                                     K_INVALID, "Packed target overflow");
+            end += span.writeSize;
+        }
+        constexpr size_t maxSpans = 256;
+        for (size_t i = 0; i < spans.size(); i += maxSpans) {
+            std::vector<uint64_t> events;
+            std::vector<LocalSgeInfo> part;
+            if (spans.size() > maxSpans) {
+                part.assign(spans.begin() + i, spans.begin() + std::min(i + maxSpans, spans.size()));
+            }
+            const auto &batch = part.empty() ? spans : part;
+            bool posted = false;
+            auto rc = UrmaGatherWrite(remote, batch, true, events, context, nullptr, &posted);
+            pending = rc.IsError() && posted;
+            if (pending) {
+                packed::Fence<Sources>::Hold(std::move(pinned));
+                RETURN_STATUS(K_URMA_WAIT_TIMEOUT, "Packed write completion unconfirmed");
+            }
+            RETURN_IF_NOT_OK(rc);
+            for (const auto &span : batch) {
+                remote.segOffset += span.writeSize;
+            }
+        }
+    }
+    rsp.set_read_interval_version(packed::VERSION);
+    VLOG(1) << "HiSparse packed source keys=" << groups.size() << " intervals=" << req.interval_sizes_size()
+            << " dma=" << dma << " pin_us=" << pinUs << " copy_or_plan_us=" << planUs - pinUs
+            << " post_wait_us=" << (dma ? packedTimer.ElapsedMicroSecond() - planUs : 0);
+    return Status::OK();
+}
+
 Status WorkerWorkerOCServiceImpl::BatchGetObjectRemoteImpl(BatchGetObjectRemoteReqPb &req,
                                                            BatchGetObjectRemoteRspPb &rsp,
                                                            std::vector<RpcMessage> &payload,
                                                            std::vector<HitSource> &stagedHits,
                                                            BatchRh2dContext &batchTransportContext)
 {
+    if (req.read_interval_counts_size()) {
+        CHECK_FAIL_RETURN_STATUS(!req.has_hixl_reader() && !batchTransportContext.IsUrmaTcpFallback(),
+                                 K_INVALID, "Packed reads require an explicit supported transport");
+        bool pending = false;
+        auto rc = ReadPackedSources(req, rsp, payload, pending);
+        if (rc.IsOk() || pending) {
+            return rc;
+        }
+        // The acknowledged error certifies that no DMA can still reach the target.
+        payload.clear();
+        rsp.Clear();
+        rsp.set_read_interval_version(packed::VERSION);
+        VLOG(1) << "HiSparse packed rejected code=" << static_cast<int>(rc.GetCode());
+        auto *error = rsp.add_responses()->mutable_error();
+        error->set_error_code(rc.GetCode());
+        error->set_error_msg(rc.GetMsg());
+        return Status::OK();
+    }
     PerfPoint point(PerfKey::WORKER_SERVER_BATCH_GET_REMOTE);
     batchTransportContext.hixlReader = req.has_hixl_reader() ? &req.hixl_reader() : nullptr;
     if (IsUrmaEnabled() && !batchTransportContext.IsUrmaTcpFallback()) {

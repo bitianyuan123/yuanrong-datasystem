@@ -312,6 +312,9 @@ public:
 
     Status Read(const std::vector<ReadRangeParam> &readParams, std::vector<Optional<Buffer>> &buffers);
 
+    Status ReadPackedIntervals(const std::vector<ReadRangeParam> &intervals,
+                               std::vector<Optional<Buffer>> &buffers);
+
     /**
      * @brief Invoke worker client to get an object.
      * @param[in] objectKeys The vector of the object key.

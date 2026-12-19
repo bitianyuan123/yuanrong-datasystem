@@ -552,7 +552,7 @@ Status ClientWorkerRemoteApi::Get(const GetParam &getParam, uint32_t &version, G
         RETURN_IF_NOT_OK(UrmaManager::Instance().FillRemoteAddr(*handle, urmaInfo));
         req.set_ub_buffer_size(handle->GetSegmentSize());
         *req.mutable_urma_info() = urmaInfo;
-    } else {
+    } else if (req.read_interval_counts_size() == 0) {
         RETURN_IF_NOT_OK(PrepareGetUrmaBuffer(getParam, req, ubBufferHandle, ubBufferPtr, ubBufferSize));
     }
     if (getParam.actualTransportKind != nullptr) {

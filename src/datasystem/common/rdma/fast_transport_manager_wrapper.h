@@ -205,6 +205,12 @@ Status UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalS
                        std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt,
                        const UrmaRemoteAddrPb *urmaInfo = nullptr);
 
+// A false postAttempted result proves this call never invoked the provider post API.
+Status UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos, bool blocking,
+                       std::vector<uint64_t> &eventKeys,
+                       std::optional<UrmaLateCompletionContext> lateCompletionContext,
+                       const UrmaRemoteAddrPb *urmaInfo, bool *postAttempted);
+
 /**
  * @brief Gather write using an already acquired Batch Get RPC send lane.
  */

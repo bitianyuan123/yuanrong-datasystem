@@ -391,6 +391,29 @@ new_owner.close()
 
 原生读取器若声明 `packed_intervals = True`，每批回应必须提供 `compact_view(index, count)`，按请求顺序返回这些区间紧密相接的可导出缓冲。缓冲本身必须持有物理租约。SDK 先校验总长和每段在原页中的块摘要，成功后只暴露只读视图。多段可只预留一次有效字节。缺接口或校验失败时释放窗口并报错。原有分离缓冲仍预留临时拼接空间。分别统计 `sparse_contiguous_bytes` 和 `sparse_copy_bytes`，二者都不计入跨机实发字节。
 
+### 同对象多区间 Get v1
+
+先在隔离租户升级 worker、master、client、pybind、Python SDK 和读写端。默认保持原有逐段读取。确认本机路由支持 `KVClient.supports_packed_intervals()` 后，在独立 session 启用。该检查只覆盖本机绑定。所有参与远端的 worker 必须同版，旧 peer 缺确认时整批失败。
+
+```python
+store = HiSparseStore(reader, 8 << 20, owner_client=writer, namespace=tenant_workload,
+                      sparse_chunk_bytes=576, packed_intervals=True, profile=True)
+leases, stats = store.acquire_sparse_reads([(ref, [(0, 576), (1728, 576)])])
+with leases[0] as lease:
+    assert lease.ranges == ((0, 576), (1728, 576))
+    assert len(lease.view) == 1152
+    # Finish the device copy before leaving the context.
+```
+
+示例假定 ref 是该命名空间中已按 576 B 建索引、大小超过 2304 B 的内存分片。也可设置 `HISPARSE_PACKED_INTERVALS=1`，构造参数优先。关闭用显式 false 或环境变量 0。切换前停止新任务并排空在途传输。持久化存储不支持显式开启。SDK 子请求沿用已选的读取器，普通读写不变。
+
+- 上层提交原页偏移和长度。SDK 对齐校验块、取并集，每个计划只申请一份紧凑窗口。低层 `KVClient.read_intervals` 接受分散顺序并还原结果，重叠、无效长度、越界和重复的低层区间会失败。低层接口只搬运字节，消费 KV 请用带摘要校验的 SDK。
+- 同一批存在多段键时用 `ReadPackedIntervals`。每键最多 256 段，每批最多 10000 段、64 MiB。不同计划重复同一键或遇整批预算时按计划切批。单个超限多段计划报错。所有键各一段时使用原生单区间入口。区间与全页混合时分两组。
+- A 使用完整本机副本或一次批量目录操作，跨分区可分发多个 RPC。位置提示只跳过查目录，B 仍按键核对版本并固定源。按 owner 分组，各发送一次 BatchGetObjectRemote。TCP 由 B 打包，URMA 用原始源 offset 和不带对象头的连续临时目的区。每轮最多 256 个源项，底层按每 WR 至多 13 个源 SGE 分组。RPC payload 仍经过本机 client 边界，不承诺全路径零复制。
+- 整批可见前验证版本、对象序号、分片长度及逐块摘要。已证实的旧版拒绝可丢弃位置提示再查一次。已下发且结果未知时停止复用目标，保留可能在用的源和目的，禁止自动重放。隔离后须按现场流程排空并重启相关进程。
+- 诊断时用 `--hisparse_owner_hint_trace=true` 观察 A 的 `HiSparse packed keys=`、`hits/cold/owners`，用 VLOG 1 看 B 的 `HiSparse packed source keys=` 与 `dma`。计时关闭详细日志。核对 `native_calls`、`native_keys`、`sparse_ranges`、`materialized_bytes`、`sparse_contiguous_bytes`、`sparse_copy_bytes`、窗口峰值及归零。只有独立的端口和 CQ 证据能说明实际链路。
+- B 端为外部设备直写 provider 准备数据时，可在 B 本地 SDK 使用同一协议。外部目的地址授权、设备 DMA、CQ 排空和设备可见性归 provider 管理。Get v1 自身不接收 GPU 地址、HIXL 读描述或流水线请求。
+
 ## 开发验证
 
 在安装与源码匹配的 SDK 后，于仓库根目录执行 `python -m unittest discover -s tests/python -p test_hisparse.py -v`。该测试使用受控 KV fixture 检查失去提交应答、容量耗尽、并发条件写、取消订阅和回收重试。

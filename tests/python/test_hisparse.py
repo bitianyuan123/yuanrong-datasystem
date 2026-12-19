@@ -377,6 +377,136 @@ class IntervalKV(MemoryKV):
         return Reply(self.filter(buffers))
 
 
+class PackedKV(IntervalKV):
+    packed_intervals = False
+
+    def set_packed_intervals(self, enabled):
+        if enabled and not self.supported:
+            raise RuntimeError("incompatible binding")
+        self.packed_intervals = enabled
+
+    def read_intervals(self, requests):
+        result = super().read_intervals(requests)
+        if self.packed_intervals:
+            result.native_calls = 1
+            result.compact_view = lambda first, n: b"".join(part.data for part in result[first:first+n])
+        return result
+
+
+class PackedIntervalTest(unittest.TestCase):
+    def setUp(self):
+        self.client = PackedKV()
+        self.store = HiSparseStore(self.client, 64, sparse_chunk_bytes=4, packed_intervals=True)
+        self.a = self.store.put("a", b"abcdefghijklmnop")
+        self.b = self.store.put("b", b"ABCDEFGHIJKLMNOP")
+        self.items = [(self.a, [(0, 1), (8, 1)]), (self.b, [(4, 1), (12, 1)])]
+
+    def test_mode_scoped_to_reader_and_inherited_by_private_requests(self):
+        self.assertFalse(self.client.packed_intervals)
+        with patch.dict("os.environ", HISPARSE_PACKED_INTERVALS="0"):
+            self.assertTrue(self.store.packed_intervals)
+            request = self.store.private_request()
+            try:
+                self.assertTrue(request.store.packed_intervals)
+                self.assertTrue(self.store.shares_read_session(request.store))
+            finally:
+                request.close()
+            self.assertFalse(HiSparseStore(self.client, 64).packed_intervals)
+        with patch.dict("os.environ", HISPARSE_PACKED_INTERVALS="1"):
+            self.assertTrue(HiSparseStore(self.client, 64).packed_intervals)
+            self.assertFalse(HiSparseStore(self.client, 64, packed_intervals=False).packed_intervals)
+            self.assertFalse(HiSparseStore(self.client, 64, durable=True).packed_intervals)
+            independent = IntervalKV()
+            self.assertFalse(HiSparseStore(independent, 64).packed_intervals)
+            independent.packed_intervals = True
+            self.assertTrue(HiSparseStore(independent, 64, packed_intervals=False).packed_intervals)
+        self.assertFalse(self.client.packed_intervals)
+
+    def test_invalid_or_unsupported_mode_fails_before_read(self):
+        with self.assertRaises(TypeError):
+            HiSparseStore(self.client, 64, packed_intervals=1)
+        with self.assertRaises(ValueError):
+            HiSparseStore(self.client, 64, durable=True, packed_intervals=True)
+        with patch.dict("os.environ", HISPARSE_PACKED_INTERVALS="yes"), self.assertRaises(ValueError):
+            HiSparseStore(self.client, 64)
+        with self.assertRaisesRegex(RuntimeError, "lacks packed"):
+            HiSparseStore(IntervalKV(), 64, packed_intervals=True)
+        self.client.supported = False
+        with self.assertRaisesRegex(RuntimeError, "incompatible"):
+            HiSparseStore(self.client, 64, packed_intervals=True)
+        self.assertFalse(self.client.requests)
+
+    def test_same_key_distinct_plans_split_and_exact_duplicates_join(self):
+        again = (self.a, [(4, 1), (12, 1)])
+        reader = HiSparseStore(self.client, 24, packed_intervals=True)
+        leases, stats = reader.acquire_sparse_reads(self.items + [again, self.items[0]])
+        try:
+            self.assertEqual([bytes(lease.view) for lease in leases],
+                             [b"abcdijkl", b"EFGHMNOP", b"efghmnop", b"abcdijkl"])
+            self.assertEqual([len(batch) for batch in self.client.requests], [4, 2])
+            self.assertEqual((stats["native_keys"], stats["native_calls"], stats["sparse_ranges"]), (3, 2, 8))
+            self.assertEqual((stats["sparse_copy_bytes"], stats["sparse_contiguous_bytes"]), (0, 24))
+            self.assertEqual(reader.peak_window_bytes, 24)
+        finally:
+            for lease in leases:
+                lease.release()
+        self.assertEqual(reader.window_used, 0)
+
+    def test_exact_limit_is_allowed_and_smaller_batches_preserve_order(self):
+        for limit, boundary in (("_PACKED_BYTES", 16), ("_NATIVE_GET_LIMIT", 4)):
+            for value, calls in ((boundary, 1), (boundary - 1, 2)):
+                with patch(f"yr.datasystem.hisparse.{limit}", value):
+                    leases, stats = self.store.acquire_sparse_reads(self.items)
+                with leases[0] as a, leases[1] as b:
+                    self.assertEqual((bytes(a.view), bytes(b.view)), (b"abcdijkl", b"EFGHMNOP"))
+                    self.assertEqual((stats["native_calls"], stats["native_keys"]), (calls, 2))
+                self.assertEqual(self.store.window_used, 0)
+
+    def test_singletons_use_regular_get_even_above_the_vector_limit(self):
+        singles = [(self.a, [(0, 12)]), (self.b, [(4, 12)])]
+        with patch("yr.datasystem.hisparse._PACKED_BYTES", 8):
+            leases, stats = self.store.acquire_sparse_reads(singles)
+            with leases[0] as a, leases[1] as b:
+                self.assertEqual((bytes(a.view), bytes(b.view)), (b"abcdefghijkl", b"EFGHIJKLMNOP"))
+                self.assertEqual((stats["native_calls"], stats["native_keys"]), (1, 2))
+            for items in ([singles[0], self.items[1]], [self.items[1], singles[0]]):
+                leases, stats = self.store.acquire_sparse_reads(items)
+                with leases[0], leases[1]:
+                    self.assertEqual((stats["native_calls"], stats["native_keys"]), (2, 2))
+        self.assertEqual(self.store.window_used, 0)
+
+    def test_unsplittable_plan_rejected_without_window_leak_or_partial_io(self):
+        for limit, value in (("_PACKED_BYTES", 7), ("_PACKED_PER_KEY", 1)):
+            with patch(f"yr.datasystem.hisparse.{limit}", value), self.assertRaisesRegex(ValueError, "limits"):
+                self.store.acquire_sparse_reads([(self.b, [(0, 1)])] + self.items)
+            self.assertEqual(self.store.window_used, 0)
+        self.assertFalse(self.client.requests)
+        self.assertFalse(self.client.reads)
+
+    def test_late_bad_batch_releases_earlier_results_and_can_retry(self):
+        reader = self.store._reader
+        original = reader.read_intervals
+        for bad in (None, False, 2, -1, "no_view", "short"):
+            def read(items):
+                result = original(items)
+                if items[0][0] == self.b.key:
+                    if bad == "no_view":
+                        result.compact_view = None
+                    elif bad == "short":
+                        result.pop()
+                    else:
+                        result.native_calls = bad
+                return result
+            with patch("yr.datasystem.hisparse._PACKED_BYTES", 8), \
+                    patch.object(reader, "read_intervals", read), self.assertRaises(RuntimeError):
+                self.store.acquire_sparse_reads(self.items)
+            self.assertEqual(self.store.window_used, 0)
+        leases, stats = self.store.acquire_sparse_reads(self.items)
+        with leases[0], leases[1]:
+            self.assertEqual(stats["native_calls"], 1)
+        self.assertEqual(self.store.window_used, 0)
+
+
 class SparseReadTest(unittest.TestCase):
     def setUp(self):
         self.kv = IntervalKV()
