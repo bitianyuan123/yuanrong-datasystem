@@ -401,6 +401,83 @@ class PackedIntervalTest(unittest.TestCase):
         self.b = self.store.put("b", b"ABCDEFGHIJKLMNOP")
         self.items = [(self.a, [(0, 1), (8, 1)]), (self.b, [(4, 1), (12, 1)])]
 
+    def test_scoped_exact_ranges_share_one_get_and_pin_each_private_store(self):
+        with patch.object(self.client, "supports_exact_packed_intervals", return_value=True, create=True):
+            store = HiSparseStore(self.client, 64, packed_intervals=True, integrity_mode="standard")
+            left, right = store.private_request(), store.private_request()
+            alias = store.private_request(left.secret)
+        a, b = left.put("op", b"abcdefghij"), right.put("op", b"ABCDEFGHIJ")
+        public = store.put("op", b"0123456789")
+        self.assertEqual(self.client.reads, [a.key, b.key, public.key])
+        self.client.reads.clear()
+        ranges = ((8, 2), (1, 1))
+        items = [(left.store, a, ranges), (right.store, b, ranges), (store, public, ranges),
+                 (alias.store, a, ranges)]
+        leases, stats = left.store.acquire_scoped_sparse_reads(iter(items))
+        self.assertEqual([bytes(lease.view) for lease in leases], [b"bij", b"BIJ", b"189", b"bij"])
+        self.assertEqual([lease.ranges for lease in leases], [((1, 1), (8, 2))] * 4)
+        self.assertEqual((stats["native_calls"], stats["native_keys"], stats["exact_bytes"]), (1, 3, 9))
+        self.assertEqual((stats["sparse_selected_bytes"], stats["sparse_copy_bytes"], store.window_used), (12, 0, 9))
+        self.assertFalse(self.client.reads)
+        for private in left, right, alias:
+            with self.assertRaises(BufferError):
+                private.close()
+        leases[0].release()
+        self.assertFalse(left.store._active)
+        self.assertEqual(store.window_used, 9)
+        with self.assertRaises(BufferError):
+            alias.close()
+        for lease in leases:
+            lease.release()
+        self.assertEqual(store.window_used, 0)
+        alias.close()
+        left.close()
+        right.close()
+
+    def test_scoped_sparse_rejects_bad_ref_range_session_or_window_before_fetch(self):
+        store = HiSparseStore(self.client, 16, sparse_chunk_bytes=4, packed_intervals=True)
+        left, right = store.private_request(), store.private_request()
+        a, b = left.put("a", b"abcdefghijklmnop"), right.put("b", b"ABCDEFGHIJKLMNOP")
+        first = (left.store, a, [(0, 1), (8, 1)])
+        for second, error in (((self.store, self.a, [(0, 1)]), ValueError),
+                              ((right.store, a, [(0, 1)]), ValueError),
+                              ((right.store, b, [(16, 1)]), ValueError),
+                              ((right.store, b, [(0, 9)]), ReadWindowFull)):
+            with self.assertRaises(error):
+                store.acquire_scoped_sparse_reads([first, second])
+            self.assertFalse(left.store._active)
+            self.assertFalse(right.store._active)
+            self.assertEqual(store.window_used, 0)
+        right.close()
+        with self.assertRaisesRegex(ValueError, "closed"):
+            store.acquire_scoped_sparse_reads([first, (right.store, b, [(0, 1)])])
+        self.assertEqual(store.acquire_scoped_sparse_reads([])[0], [])
+        self.assertFalse(self.client.requests)
+        self.assertFalse(self.client.reads)
+        left.close()
+
+    def test_scoped_sparse_partial_failure_preserves_existing_lease_and_allows_retry(self):
+        left, right = self.store.private_request(), self.store.private_request()
+        a, b = left.put("a", b"abcdefghijklmnop"), right.put("b", b"ABCDEFGHIJKLMNOP")
+        ranges = ((0, 1), (8, 1))
+        items = [(left.store, a, ranges), (right.store, b, ranges), (self.store, self.a, [(0, 16)])]
+        held, _ = left.store.acquire_sparse_reads([(a, ranges)])
+        with held[0]:
+            with patch.object(self.store._reader, "filter", lambda rows: rows[:1] + [Buffer(b"xxxx")]):
+                with self.assertRaises(ValueError):
+                    self.store.acquire_scoped_sparse_reads(items)
+            self.assertEqual(self.store.window_used, 8)
+            self.assertFalse(right.store._active)
+            self.assertEqual(bytes(held[0].view), b"abcdijkl")
+            leases, stats = self.store.acquire_scoped_sparse_reads(items)
+            with leases[0], leases[1], leases[2]:
+                self.assertEqual([bytes(lease.view) for lease in leases],
+                                 [b"abcdijkl", b"ABCDIJKL", b"abcdefghijklmnop"])
+                self.assertEqual((stats["verified_bytes"], stats["native_calls"]), (24, 2))
+        self.assertEqual(self.store.window_used, 0)
+        left.close()
+        right.close()
+
     def test_mode_scoped_to_reader_and_inherited_by_private_requests(self):
         self.assertFalse(self.client.packed_intervals)
         with patch.dict("os.environ", HISPARSE_PACKED_INTERVALS="0"):
@@ -1547,6 +1624,12 @@ class HiSparseTest(unittest.TestCase):
         direct = HiSparseStore(self.kv, 8, rh2d_mode="required")
         with self.assertRaisesRegex(ValueError, "staged"):
             direct.acquire_scoped_reads([(direct, direct.put("direct", b"x"))])
+        with self.assertRaisesRegex(ValueError, "staged"):
+            direct.acquire_scoped_sparse_reads([(direct, direct.put("direct", b"x"), [(0, 1)])])
+        with self.assertRaisesRegex(ValueError, "staged"):
+            self.store.acquire_scoped_sparse_reads([(claim.store, allowed, [(0, 1)])])
+        with self.assertRaisesRegex(RuntimeError, "sealed"):
+            self.store.acquire_scoped_sparse_reads([(req.store, allowed, [(0, 1)])])
         self.assertFalse(self.kv.reads)
         claim.ack()
         req.finish_handoff("ticket")

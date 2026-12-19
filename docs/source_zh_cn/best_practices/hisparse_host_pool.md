@@ -268,6 +268,20 @@ with ExitStack() as held:
 
 例中的同步消费者须在返回或抛错前确认设备访问全部结束。异步消费者持有租约直到完成，未知完成时隔离受影响的目标和租约。SDK 对每项验证命名空间、键、长度、摘要与持久化策略，并在原私有作用域登记活跃访问。全部通过后按不同对象预留一次窗口，对尚未读取的对象按 native GET 上限分批，逐个校验整页。返回顺序包括重复项，每个租约独立释放。失败时撤销本次预留和引用，其他订阅者继续持有自己的引用。只允许对尚未发起传输的窗口预留失败做拆分重试。
 
+同一会话需要读取离散行时，改用 `store.acquire_scoped_sparse_reads(items)`。每项为 `(scope, ref, ranges)`，区间是源对象内的字节偏移和长度。沿用 `acquire_sparse_reads` 的校验策略和统计口径，返回按输入顺序排列的租约以及本次统计。每个私有作用域单独登记活跃读取，所有作用域都通过检查后才预留共享窗口。交接快照、已封存的写端、跨会话和直通模式均不能并入本批。
+
+```python
+items = [(left.store, left_ref, [(0, 576), (1728, 576)]),
+         (right.store, right_ref, [(576, 576)])]
+leases, stats = store.acquire_scoped_sparse_reads(items)
+with ExitStack() as held:
+    for lease in leases:
+        held.enter_context(lease)
+    consume_ranges_synchronously([(lease.view, lease.ranges) for lease in leases])
+```
+
+若支持区间读，且第一项为 `standard` 模式或 `sample` 模式未抽中的 `data3`，原始偏移 1728 对应紧凑视图中的偏移 576。分块校验或全页读取可能扩展实际区间，消费时要按返回的 `lease.ranges` 定位。相同版本且归一化区间相同的读取可共同使用一份物化结果，仍须逐项释放。一次 SDK 调用可能按键、大小、原生批量限制或全页回退拆成多次读取。对照 `native_calls`、`materialized_bytes` 与 `sparse_selected_bytes` 时，注意前两项仅计本批新取数据，最后一项包含重复消费。对比时固定校验策略和访问轨迹，关闭合批即可回退到各作用域独立读取。
+
 配套框架在 `HISPARSE_SCOPED_READS=1`、批读已启用、纯 staged 且无进程热缓存时使用该接口。回放先固定 `io_workers=1`，按相同访问轨迹对照开关，核对 `read_scoped_batches`、`read_scoped_pages`、`read_scoped_window_splits` 和 SDK `read_native_calls`、`read_native_keys`、`read_native_ns`。合并只减少调用，实际取回的页数和字节依赖共享与驻留情况。并发或热点负载需与独立请求并行读另测。
 
 ### 私有尾页与回收

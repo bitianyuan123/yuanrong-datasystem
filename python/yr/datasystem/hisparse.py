@@ -2065,6 +2065,14 @@ class HiSparseStore:
 
     def acquire_sparse_reads(self, items):
         """Gather verified byte ranges in source order. Use lease.ranges to address each compact view."""
+        return self._acquire_sparse_reads(items, scoped=False)
+
+    def acquire_scoped_sparse_reads(self, items):
+        """Read ordered (store, ref, ranges) triples in one staged session, with one lease per item."""
+        return self._acquire_sparse_reads(items, scoped=True)
+
+    def _acquire_sparse_reads(self, items, *, scoped):
+        scopes = [] if scoped else None
         stats = dict(native_calls=0, native_keys=0, materialized_bytes=0, native_ns=0, checksum_ns=0,
                      verified_bytes=0, exact_bytes=0, sparse_sampled_pages=0, sparse_split_plans=0, sparse_split_bytes=0,
                      sparse_pages=0, sparse_ranges=0, sparse_selected_bytes=0, sparse_fallback_pages=0,
@@ -2073,14 +2081,21 @@ class HiSparseStore:
         plans = []
         supported = self.supports_read_intervals()
         shared = {}
-        for ref, ranges in items:
-            self._check_ref(ref)
+        for item in items:
+            if scoped:
+                scope, ref, ranges = item
+                self._check_read_scope(scope)
+                scopes.append(scope)
+            else:
+                scope = self
+                ref, ranges = item
+            scope._check_ref(ref)
             # Multiple destinations may refer to the same immutable union in this batch.
-            key = (ref, id(ranges)) if type(ranges) is tuple and len(ranges) > 1 else None
+            key = (scope if scoped else None, ref, id(ranges)) if type(ranges) is tuple and len(ranges) > 1 else None
             cached = shared.get(key)
             if cached is None:
                 prior = stats["sparse_selected_bytes"]
-                plan = self._read_plan(ref, ranges, supported, stats)
+                plan = scope._read_plan(ref, ranges, supported, stats)
                 if key and isinstance(plan, _SparsePlan):
                     shared[key] = (ranges, plan, stats["sparse_selected_bytes"] - prior)
             else:
@@ -2089,9 +2104,9 @@ class HiSparseStore:
                 stats["sparse_pages"] += 1
                 stats["sparse_ranges"] += len(plan.ranges)
             plans.append(plan)
-        entries, fresh = self._reserve_reads(plans)
+        entries, fresh = self._reserve_scoped_reads(scopes, plans) if scoped else self._reserve_reads(plans)
         load = partial(self._load_sparse_batch, stats=stats)
-        leases = self._reads.acquire_batch(entries, fresh, load, self._end_read)
+        leases = self._reads.acquire_batch(entries, fresh, load, self._end_read, scopes)
         for lease, plan in zip(leases, plans):
             lease.ranges = plan.ranges if isinstance(plan, _SparsePlan) else ((0, plan.size),)
         if self._profile:
@@ -2237,22 +2252,32 @@ class HiSparseStore:
     def acquire_scoped_reads(self, items):
         """Read ordered (store, ref) pairs together while pinning each source's private lifetime."""
         refs, scopes = [], []
+        for scope, ref in items:
+            self._check_read_scope(scope)
+            scope._check_ref(ref)
+            scopes.append(scope)
+            refs.append(ref)
+        entries, fresh = self._reserve_scoped_reads(scopes, refs)
+        return self._reads.acquire_batch(entries, fresh, self._load_read_batch, None, scopes)
+
+    def _check_read_scope(self, scope):
+        if not self.shares_read_session(scope):
+            raise ValueError("scoped reads require the same staged reader and window")
+
+    def _reserve_scoped_reads(self, scopes, refs):
+        entered = 0
         try:
-            for scope, ref in items:
-                if not self.shares_read_session(scope):
-                    raise ValueError("scoped reads require the same staged reader and window")
-                scope._check_ref(ref)
+            for scope, ref in zip(scopes, refs, strict=True):
                 if type(scope) is _PrivateStore:
                     scope._enter_op(ref.op_id, writing=False)
-                scopes.append(scope)
-                refs.append(ref)
-            entries, fresh = self._reads.reserve(refs)
+                entered += 1
+            return self._reads.reserve(refs)
         except BaseException:
-            for scope, ref in zip(scopes, refs):
+            for index in range(entered):
+                scope = scopes[index]
                 if scope._end_read is not None:
-                    scope._end_read(ref)
+                    scope._end_read(refs[index])
             raise
-        return self._reads.acquire_batch(entries, fresh, self._load_read_batch, None, scopes)
 
     def acquire_read(self, ref):
         self._check_ref(ref)
