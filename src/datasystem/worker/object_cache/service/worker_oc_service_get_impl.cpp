@@ -97,6 +97,7 @@ DS_DECLARE_bool(enable_transport_fallback);
 DS_DECLARE_uint32(data_migrate_rate_limit_mb);
 DS_DEFINE_uint32(hisparse_owner_hint_entries, 0, "Indexed memory object owner slots per Get service, 0 disables.");
 DS_DEFINE_uint32(hisparse_owner_hint_ttl_ms, 10000, "Fixed lifetime of owner hints, at most 60000 ms.");
+DS_DEFINE_uint32(packed_read_parallelism, 1, "Maximum concurrent owner groups per packed read, capped at 8.");
 DS_DEFINE_bool(hisparse_owner_hint_trace, false, "Log aggregate interval owner hint counts per request.");
 DS_DEFINE_bool(enable_l2_cache_fallback, true, "Control whether enable fallback to L2 cache when worker failed.");
 using namespace datasystem::worker;
@@ -337,8 +338,10 @@ WorkerOcServiceGetImpl::~WorkerOcServiceGetImpl()
 }
 
 Status WorkerOcServiceGetImpl::FetchPacked(const std::string &address, BatchGetObjectRemoteReqPb &batch,
-                                           std::vector<RpcMessage> &out)
+                                           std::vector<RpcMessage> &out, bool &rejected)
 {
+    rejected = false;
+    out.reserve(batch.requests_size());
     std::shared_ptr<WorkerRemoteWorkerOCApi> stub;
     RETURN_IF_NOT_OK(CreateRemoteWorkerApi(address, localAddress_, stub));
     const bool dma = IsUrmaEnabled();
@@ -377,6 +380,7 @@ Status WorkerOcServiceGetImpl::FetchPacked(const std::string &address, BatchGetO
                 RETURN_IF_NOT_OK(rpc->ReceivePayload(out));
                 const auto &error = rsp.responses(0).error();
                 rc = Status(static_cast<StatusCode>(error.error_code()), error.error_msg());
+                rejected = rc.GetCode() == K_WORKER_PULL_OBJECT_NOT_FOUND;
             }
         }
         if (rc.GetCode() == K_URMA_NEED_CONNECT) {
@@ -421,8 +425,7 @@ Status WorkerOcServiceGetImpl::FetchPacked(const std::string &address, BatchGetO
 }
 
 Status WorkerOcServiceGetImpl::GetPacked(const GetReqPb &req, const std::string &tenantId,
-                                         std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> api,
-                                         bool allowHints)
+                                         std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> api)
 {
     CHECK_FAIL_RETURN_STATUS(req.no_query_l2cache() && req.return_object_index() && req.sub_timeout() == 0
                                  && req.comm_id().empty() && !req.has_urma_info() && !req.pipeline_rh2d_reqids_size()
@@ -435,13 +438,36 @@ Status WorkerOcServiceGetImpl::GetPacked(const GetReqPb &req, const std::string 
                                       req.read_size_list(), [&](int i) -> const std::string & { return keys[i]; },
                                       groups));
     std::vector<RpcMessage> output(keys.size());
+    RETURN_IF_NOT_OK(LoadPacked(req, keys, groups, output, true));
+    GetRspPb rsp;
+    rsp.set_read_interval_version(packed::VERSION);
+    rsp.mutable_payload_info()->Reserve(req.object_keys_size());
+    for (int i = 0; i < req.object_keys_size(); ++i) {
+        auto *item = rsp.add_payload_info();
+        item->set_object_index(i);
+        item->set_data_size(groups[i].bytes);
+        item->add_part_index(i);
+    }
+    RETURN_IF_NOT_OK(api->Write(rsp));
+    RETURN_IF_NOT_OK(api->SendPayload(output));
+    api->SetRequestComplete();
+    return Status::OK();
+}
+
+Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector<std::string> &keys,
+                                          const std::vector<packed::Group> &groups, std::vector<RpcMessage> &output,
+                                          bool allowHints)
+{
     std::vector<IntervalOwnerTable::Value> directory(keys.size());
-    std::unordered_map<std::string, int> missing;
+    std::unordered_map<std::string_view, int> missing;
     std::vector<std::string> cold;
     size_t hits = 0;
     for (int i = 0; i < req.object_keys_size(); ++i) {
+        if (!allowHints && output[i].Size()) {
+            continue;
+        }
         packed::Source src;
-        auto rc = packed::Pin(*objectTable_, keys[i], 0, ShmEnable(), src);
+        auto rc = packed::Pin(*objectTable_, keys[i], groups[i], 0, ShmEnable(), src);
         if (rc.IsOk()) {
             RETURN_IF_NOT_OK(packed::Copy(src, groups[i], req.read_offset_list(), req.read_size_list(), output[i]));
             continue;
@@ -455,12 +481,16 @@ Status WorkerOcServiceGetImpl::GetPacked(const GetReqPb &req, const std::string 
         if (directory[i]) {
             ++hits;
         } else {
+            if (cold.empty()) {
+                cold.reserve(keys.size());
+                missing.reserve(keys.size());
+            }
             cold.push_back(keys[i]);
             missing.emplace(keys[i], i);
         }
     }
-    QueryMetadataFromMasterResult query;
     if (!cold.empty()) {
+        QueryMetadataFromMasterResult query;
         RETURN_IF_NOT_OK(QueryMetadataFromMaster(cold, 0, query, true));
         for (auto &info : query.queryMetas) {
             auto it = missing.find(info.meta().object_key());
@@ -469,7 +499,11 @@ Status WorkerOcServiceGetImpl::GetPacked(const GetReqPb &req, const std::string 
             directory[it->second] = std::make_shared<const master::QueryMetaInfoPb>(std::move(info));
         }
     }
-    std::map<std::string, std::vector<int>> routes;
+    struct Owner {
+        std::vector<int> indices;
+        bool refresh = false;
+    };
+    std::map<std::string, Owner> routes;
     for (int i = 0; i < req.object_keys_size(); ++i) {
         if (!directory[i]) {
             CHECK_FAIL_RETURN_STATUS(output[i].Size() == groups[i].bytes, K_NOT_FOUND, "Packed source unavailable");
@@ -477,20 +511,32 @@ Status WorkerOcServiceGetImpl::GetPacked(const GetReqPb &req, const std::string 
         }
         const auto &info = *directory[i];
         const auto &meta = info.meta();
-        auto address = info.address().empty() ? meta.primary_address() : info.address();
-        CHECK_FAIL_RETURN_STATUS(meta.version() && IsIndexedMemoryObject(keys[i], meta.data_size())
+        const auto &address = info.address().empty() ? meta.primary_address() : info.address();
+        CHECK_FAIL_RETURN_STATUS(meta.version() && groups[i].objectSize == meta.data_size()
                                      && meta.config().write_mode() == static_cast<uint32_t>(WriteMode::NONE_L2_CACHE)
                                      && !info.payload_indexs_size() && !address.empty() && address != localAddress_.ToString()
                                      && !meta.is_append(),
                                  K_NOT_FOUND, "No eligible packed owner");
-        routes[address].emplace_back(i);
+        routes[address].indices.emplace_back(i);
     }
+    const auto parallelism = workerBatchRemoteGetThreadPool_ ? FLAGS_packed_read_parallelism : 1U;
     if (FLAGS_hisparse_owner_hint_trace) {
         LOG(INFO) << "HiSparse packed keys=" << keys.size() << " intervals=" << req.read_size_list_size()
-                  << " hits=" << hits << " cold=" << cold.size() << " owners=" << routes.size();
+                  << " hits=" << hits << " cold=" << cold.size() << " owners=" << routes.size()
+                  << " refresh=" << !allowHints;
     }
-    for (const auto &[address, indices] : routes) {
+    auto pull = [&](auto &route) -> Status {
+        const auto &address = route.first;
+        const auto &indices = route.second.indices;
         BatchGetObjectRemoteReqPb batch;
+        batch.mutable_requests()->Reserve(indices.size());
+        batch.mutable_read_interval_counts()->Reserve(indices.size());
+        int ranges = 0;
+        for (int i : indices) {
+            ranges += groups[i].count;
+        }
+        batch.mutable_interval_offsets()->Reserve(ranges);
+        batch.mutable_interval_sizes()->Reserve(ranges);
         for (int i : indices) {
             const auto &meta = directory[i]->meta();
             const auto &group = groups[i];
@@ -508,15 +554,21 @@ Status WorkerOcServiceGetImpl::GetPacked(const GetReqPb &req, const std::string 
             }
         }
         std::vector<RpcMessage> payload;
-        auto rc = FetchPacked(address, batch, payload);
+        bool rejected = false;
+        auto rc = FetchPacked(address, batch, payload, rejected);
         if (rc.IsError()) {
-            if (ownerHints_) {
+            bool hinted = false;
+            if (ownerHints_ && hits) {
                 for (int i : indices) {
-                    ownerHints_->Invalidate(keys[i]);
+                    if (!missing.count(keys[i])) {
+                        ownerHints_->Invalidate(keys[i], directory[i]);
+                        hinted = true;
+                    }
                 }
             }
-            if (hits && rc.GetCode() == K_WORKER_PULL_OBJECT_NOT_FOUND) {
-                return GetPacked(req, tenantId, api, false);
+            if (hinted && rejected) {
+                route.second.refresh = true;
+                return Status::OK();
             }
             return rc;
         }
@@ -524,21 +576,45 @@ Status WorkerOcServiceGetImpl::GetPacked(const GetReqPb &req, const std::string 
         for (int i : indices) {
             output[i] = std::move(payload[part++]);
             if (ownerHints_ && missing.count(keys[i])) {
-                ownerHints_->Remember(*directory[i]);
+                ownerHints_->Remember(directory[i]);
             }
         }
+        return Status::OK();
+    };
+    if (parallelism <= 1 || routes.size() < 2) {
+        for (auto &route : routes) {
+            RETURN_IF_NOT_OK(pull(route));
+        }
+    } else {
+        auto context = Trace::Instance().GetContext();
+        auto remaining = GetRequestContext()->reqTimeoutDuration.CalcRealRemainingTimeUs();
+        auto dispatched = std::chrono::steady_clock::now();
+        size_t dispatchedGroups = 0;
+        auto enqueue = [&](auto work) {
+            bool accepted = workerBatchRemoteGetThreadPool_->ExecuteNoWait(std::move(work));
+            dispatchedGroups += accepted;
+            return accepted;
+        };
+        auto fetch = [&](auto &route, bool worker) -> Status {
+            if (!worker) {
+                return pull(route);
+            }
+            ScopedRequestContext ctx;
+            TraceGuard guard = Trace::Instance().SetTraceContext(context, true);
+            RETURN_IF_NOT_OK(InitTimeoutsFromDispatch(remaining, dispatched));
+            return pull(route);
+        };
+        auto rc = packed::FetchOwners(routes, parallelism, enqueue, fetch);
+        if (FLAGS_hisparse_owner_hint_trace) {
+            LOG(INFO) << "Packed owner dispatch groups=" << routes.size() << " helpers=" << dispatchedGroups
+                      << " limit=" << std::min<size_t>(parallelism, packed::MAX_PARALLEL_OWNERS)
+                      << " code=" << static_cast<int>(rc.GetCode());
+        }
+        RETURN_IF_NOT_OK(rc);
     }
-    GetRspPb rsp;
-    rsp.set_read_interval_version(packed::VERSION);
-    for (int i = 0; i < req.object_keys_size(); ++i) {
-        auto *item = rsp.add_payload_info();
-        item->set_object_index(i);
-        item->set_data_size(groups[i].bytes);
-        item->add_part_index(i);
+    if (allowHints && std::any_of(routes.begin(), routes.end(), [](const auto &r) { return r.second.refresh; })) {
+        return LoadPacked(req, keys, groups, output, false);
     }
-    RETURN_IF_NOT_OK(api->Write(rsp));
-    RETURN_IF_NOT_OK(api->SendPayload(output));
-    api->SetRequestComplete();
     return Status::OK();
 }
 
@@ -587,7 +663,7 @@ Status WorkerOcServiceGetImpl::Get(std::shared_ptr<ServerUnaryWriterReader<GetRs
 
     if (req.read_interval_counts_size()) {
         if (!serverApi->EnableMsgQ()) {
-            auto rc = GetPacked(req, tenantId, serverApi, true);
+            auto rc = GetPacked(req, tenantId, serverApi);
             request->RecordPackedAccess(req, rc);
             return rc;
         }
@@ -599,7 +675,7 @@ Status WorkerOcServiceGetImpl::Get(std::shared_ptr<ServerUnaryWriterReader<GetRs
             TraceGuard traceGuard = Trace::Instance().SetTraceContext(traceContext);
             auto rc = InitTimeoutsFromDispatch(remainingUs, dispatchTime);
             if (rc.IsOk()) {
-                rc = GetPacked(req, tenantId, serverApi, true);
+                rc = GetPacked(req, tenantId, serverApi);
             }
             request->RecordPackedAccess(req, rc);
             if (rc.IsError()) {

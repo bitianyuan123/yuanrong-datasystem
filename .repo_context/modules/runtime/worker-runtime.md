@@ -22,6 +22,10 @@
   the Get and BatchGetObjectRemote protobuf fields. Validate all source groups before posting.
   Only an acknowledged terminal result permits destination reuse. Keep uncertain buffers
   quarantined and exercise `tests/ut/worker/object_cache/packed_intervals_test.cpp`.
+- For cross-owner packed reads, `packed_read_parallelism` defaults to one and is capped at eight.
+  Use the separate BatchRemoteGet pool with nonblocking submission and caller fallback.
+  Join every accepted task before returning. Retry only explicitly rejected stale groups once.
+  Do not invalidate a concurrent replacement hint or reissue an already completed sibling.
 
 ## URMA polling log configuration
 

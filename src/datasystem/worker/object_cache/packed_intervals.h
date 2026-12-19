@@ -14,7 +14,10 @@
 #ifndef DATASYSTEM_WORKER_OBJECT_CACHE_PACKED_INTERVALS_H
 #define DATASYSTEM_WORKER_OBJECT_CACHE_PACKED_INTERVALS_H
 
+#include <array>
 #include <atomic>
+#include <future>
+#include <iterator>
 #include <cstring>
 #include <unordered_set>
 #include "datasystem/common/object_cache/shm_guard.h"
@@ -33,7 +36,50 @@ struct Group {
     int first;
     int count;
     uint64_t bytes;
+    uint64_t objectSize;
 };
+
+constexpr size_t MAX_PARALLEL_OWNERS = 8;
+
+template <typename Routes, typename Enqueue, typename Fetch>
+Status FetchOwners(Routes &routes, size_t limit, Enqueue enqueue, Fetch fetch)
+{
+    limit = std::min(limit, MAX_PARALLEL_OWNERS);
+    std::array<std::future<Status>, MAX_PARALLEL_OWNERS - 1> pending;
+    try {
+        auto it = routes.begin();
+        while (it != routes.end()) {
+            size_t count = 0;
+            while (count + 1 < limit && std::next(it) != routes.end()) {
+                auto work = std::make_shared<std::packaged_task<Status()>>([&fetch, it] { return fetch(*it, true); });
+                pending[count] = work->get_future();
+                if (!enqueue([work] { (*work)(); })) {
+                    pending[count] = {};
+                    break;
+                }
+                ++count;
+                ++it;
+            }
+            auto rc = fetch(*it++, false);
+            for (size_t i = 0; i < count; ++i) {
+                auto remote = pending[i].get();
+                if (rc.IsOk()) {
+                    rc = std::move(remote);
+                }
+            }
+            RETURN_IF_NOT_OK(rc);
+        }
+        return Status::OK();
+    } catch (...) {
+        // Posted work borrows request buffers. Even enqueue can throw after transferring ownership.
+        for (auto &task : pending) {
+            if (task.valid()) {
+                task.wait();
+            }
+        }
+        RETURN_STATUS(K_RUNTIME_ERROR, "Packed owner dispatch failed");
+    }
+}
 
 template <typename Counts, typename Values, typename Key>
 Status Validate(int keys, const Counts &counts, const Values &offsets, const Values &sizes, Key key,
@@ -44,7 +90,9 @@ Status Validate(int keys, const Counts &counts, const Values &offsets, const Val
                              K_INVALID, "Invalid interval counts");
     int pos = 0;
     uint64_t total = 0;
+    groups.reserve(keys);
     std::unordered_set<std::string_view> unique;
+    unique.reserve(keys);
     for (int i = 0; i < keys; ++i) {
         std::string_view name = key(i);
         auto bound = IndexedMemorySize(name);
@@ -52,7 +100,7 @@ Status Validate(int keys, const Counts &counts, const Values &offsets, const Val
         CHECK_FAIL_RETURN_STATUS(bound && unique.insert(name).second && n > 0 && n <= MAX_PER_KEY
                                      && static_cast<int>(n) <= offsets.size() - pos,
                                  K_INVALID, "Invalid packed key or group size");
-        Group group{ pos, static_cast<int>(n), 0 };
+        Group group{ pos, static_cast<int>(n), 0, bound };
         uint64_t end = 0;
         for (int j = 0; j < group.count; ++j, ++pos) {
             auto start = offsets[pos];
@@ -77,7 +125,8 @@ struct Source {
     uint64_t meta = 0;
 };
 
-inline Status Pin(ObjectTable &table, const std::string &key, uint64_t version, bool latch, Source &source)
+inline Status Pin(ObjectTable &table, const std::string &key, const Group &group, uint64_t version, bool latch,
+                  Source &source)
 {
     std::shared_ptr<SafeObjType> entry;
     auto found = table.Get(key, entry);
@@ -89,7 +138,7 @@ inline Status Pin(ObjectTable &table, const std::string &key, uint64_t version, 
                                  && !object->stateInfo.IsCacheInvalid() && object->IsShmUnitExistsAndComplete()
                                  && object->modeInfo.GetWriteMode() == WriteMode::NONE_L2_CACHE
                                  && (!version || version == object->GetCreateTime())
-                                 && IsIndexedMemoryObject(key, object->GetDataSize()),
+                                 && object->GetDataSize() == group.objectSize,
                              K_WORKER_PULL_OBJECT_NOT_FOUND, "Invalid or stale packed source");
     source.version = object->GetCreateTime();
     source.meta = object->GetMetadataSize();

@@ -21,6 +21,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <google/protobuf/repeated_field.h>
@@ -193,6 +194,95 @@ TEST(PackedIntervalsTest, ByteBudgetIsSharedAcrossKeys)
     ASSERT_TRUE(req.Validate().IsOk());
     req.sizes.Set(1, 2);
     EXPECT_EQ(req.Validate().GetCode(), K_INVALID);
+}
+
+TEST(PackedIntervalsTest, BoundsHelpersAndExecutesTheTailOnTheCaller)
+{
+    std::vector<size_t> visits(17);
+    size_t submitted = 0;
+    auto submit = [&](auto work) {
+        ++submitted;
+        work();
+        return true;
+    };
+    auto fetch = [](size_t &visit, bool helper) {
+        visit += helper ? 1 : 2;
+        return Status::OK();
+    };
+    ASSERT_TRUE(packed::FetchOwners(visits, 100, submit, fetch).IsOk());
+    EXPECT_EQ(submitted, 14u);
+    EXPECT_EQ(std::count(visits.begin(), visits.end(), 1), 14);
+    EXPECT_EQ(std::count(visits.begin(), visits.end(), 2), 3);
+}
+
+TEST(PackedIntervalsTest, SaturatedPoolDoesNotDropOrDuplicateAnOwner)
+{
+    std::vector<int> routes{ 0, 1, 2, 3, 4 };
+    std::vector<int> order;
+    size_t attempts = 0;
+    auto submit = [&](auto work) {
+        if (++attempts == 1) {
+            work();
+            return true;
+        }
+        return false;
+    };
+    auto fetch = [&](int index, bool helper) {
+        EXPECT_EQ(helper, index == 0);
+        order.push_back(index);
+        return Status::OK();
+    };
+    ASSERT_TRUE(packed::FetchOwners(routes, 4, submit, fetch).IsOk());
+    EXPECT_EQ(order, routes);
+}
+
+TEST(PackedIntervalsTest, DrainsConcurrentOwnersBeforeReturningLocalFailure)
+{
+    std::vector<int> routes{ 0, 1, 2 };
+    std::promise<void> release;
+    auto ready = release.get_future();
+    std::thread runner;
+    bool finished = false;
+    auto submit = [&](auto work) {
+        runner = std::thread(std::move(work));
+        return true;
+    };
+    auto fetch = [&](int index, bool helper) {
+        if (helper) {
+            ready.wait();
+            finished = true;
+            return Status::OK();
+        }
+        EXPECT_EQ(index, 1);
+        release.set_value();
+        return Status(K_INVALID, "caller failed");
+    };
+    auto result = packed::FetchOwners(routes, 2, submit, fetch);
+    EXPECT_TRUE(finished);
+    runner.join();
+    EXPECT_EQ(result.GetCode(), K_INVALID);
+}
+
+TEST(PackedIntervalsTest, DrainsAfterExceptionAndStopsBeforeTheNextWave)
+{
+    std::vector<int> routes{ 0, 1, 2, 3 };
+    std::vector<int> order;
+    auto submit = [](auto work) {
+        work();
+        return true;
+    };
+    auto fetch = [&](int index, bool helper) {
+        order.push_back(index);
+        if (helper) {
+            throw std::runtime_error("owner failed");
+        }
+        return Status::OK();
+    };
+    EXPECT_EQ(packed::FetchOwners(routes, 2, submit, fetch).GetCode(), K_RUNTIME_ERROR);
+    EXPECT_EQ(order, std::vector<int>({ 0, 1 }));
+    auto stop = [](auto) -> bool { throw std::runtime_error("shutdown"); };
+    EXPECT_EQ(packed::FetchOwners(routes, 2, stop, fetch).GetCode(), K_RUNTIME_ERROR);
+    EXPECT_EQ(order.size(), 2u);
 }
 }  // namespace
 }  // namespace test

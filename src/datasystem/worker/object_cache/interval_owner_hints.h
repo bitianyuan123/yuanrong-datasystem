@@ -107,19 +107,17 @@ public:
 
     void Remember(const Info &info, Time now = Clock::now())
     {
-        const auto &meta = info.meta();
-        if (slots_.empty() || !meta.version() || meta.ttl_second() || meta.is_recovered()
-            || info.payload_indexs_size() || info.address().empty() || info.address() != meta.primary_address()
-            || info.ByteSizeLong() > MAX_RECORD || !IsIndexedMemoryObject(meta.object_key(), meta.data_size())) {
-            return;
-        }
-        auto copy = std::make_shared<const Info>(info);
-        auto i = Index(meta.object_key());
-        std::lock_guard<std::mutex> lock(locks_[i % STRIPES].mutex);
-        slots_[i] = { std::move(copy), now + ttl_ };
+        Remember(info, {}, now);
     }
 
-    void Invalidate(const std::string &key)
+    void Remember(const Value &info, Time now = Clock::now())
+    {
+        if (info) {
+            Remember(*info, info, now);
+        }
+    }
+
+    void Invalidate(const std::string &key, const Value &expected = {})
     {
         if (slots_.empty()) {
             return;
@@ -127,12 +125,26 @@ public:
         auto i = Index(key);
         std::lock_guard<std::mutex> lock(locks_[i % STRIPES].mutex);
         auto &slot = slots_[i];
-        if (slot.info && slot.info->meta().object_key() == key) {
+        if (slot.info && (!expected || slot.info == expected) && slot.info->meta().object_key() == key) {
             slot.info.reset();
         }
     }
 
 private:
+    void Remember(const Info &info, const Value &shared, Time now)
+    {
+        const auto &meta = info.meta();
+        if (slots_.empty() || !meta.version() || meta.ttl_second() || meta.is_recovered()
+            || info.payload_indexs_size() || info.address().empty() || info.address() != meta.primary_address()
+            || info.ByteSizeLong() > MAX_RECORD || !IsIndexedMemoryObject(meta.object_key(), meta.data_size())) {
+            return;
+        }
+        auto copy = shared ? shared : std::make_shared<const Info>(info);
+        auto i = Index(meta.object_key());
+        std::lock_guard<std::mutex> lock(locks_[i % STRIPES].mutex);
+        slots_[i] = { std::move(copy), now + ttl_ };
+    }
+
     static constexpr size_t MAX_ENTRIES = 1 << 20;
     static constexpr size_t MAX_RECORD = 1024;
     static constexpr uint32_t MAX_TTL_MS = 60000;

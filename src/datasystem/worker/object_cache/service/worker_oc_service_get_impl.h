@@ -49,6 +49,9 @@ namespace object_cache {
 using QueryMetaMap = std::unordered_map<std::string, master::QueryMetaInfoPb>;
 
 class IntervalOwnerTable;
+namespace packed {
+struct Group;
+}
 
 class WorkerOcServiceGetImpl : public WorkerOcServiceCrudCommonApi,
                                public std::enable_shared_from_this<WorkerOcServiceGetImpl> {
@@ -242,8 +245,11 @@ public:
 
 private:
     Status GetPacked(const GetReqPb &req, const std::string &tenantId,
-                     std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> api, bool allowHints);
-    Status FetchPacked(const std::string &address, BatchGetObjectRemoteReqPb &batch, std::vector<RpcMessage> &out);
+                     std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> api);
+    Status LoadPacked(const GetReqPb &req, const std::vector<std::string> &keys,
+                      const std::vector<packed::Group> &groups, std::vector<RpcMessage> &output, bool allowHints);
+    Status FetchPacked(const std::string &address, BatchGetObjectRemoteReqPb &batch, std::vector<RpcMessage> &out,
+                       bool &rejected);
 
     using TbbTransportStubTable = tbb::concurrent_hash_map<std::string, std::shared_ptr<WorkerRemoteWorkerTransApi>>;
 
