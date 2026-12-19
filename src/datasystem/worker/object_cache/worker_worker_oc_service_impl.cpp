@@ -939,14 +939,18 @@ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteRe
     auto pinned = std::make_shared<Sources>(groups.size());
     for (int i = 0; i < req.requests_size(); ++i) {
         const auto &item = req.requests(i);
-        CHECK_FAIL_RETURN_STATUS(item.version() && item.data_size() == IndexedMemorySize(item.object_key())
+        CHECK_FAIL_RETURN_STATUS(item.version() && item.data_size() == groups[i].objectSize
                                      && item.read_offset() == item.data_size() && item.read_size() == groups[i].bytes
                                      && item.comm_id().empty() && !item.has_ucp_info() && (!i || !item.has_urma_info()),
                                  K_INVALID, "Invalid packed source request");
-        RETURN_IF_NOT_OK(packed::Pin(*ocClientWorkerSvc_->objectTable_, item.object_key(), item.version(),
+        RETURN_IF_NOT_OK(packed::Pin(*ocClientWorkerSvc_->objectTable_, item.object_key(), groups[i], item.version(),
                                      WorkerOcServiceCrudCommonApi::ShmEnable(), (*pinned)[i]));
     }
     auto pinUs = tracing ? packedTimer.ElapsedMicroSecond() : 0;
+    rsp.mutable_responses()->Reserve(req.requests_size());
+    if (!dma) {
+        payload.reserve(groups.size());
+    }
     std::vector<LocalSgeInfo> spans;
     if (dma) {
         spans.reserve(req.interval_sizes_size());

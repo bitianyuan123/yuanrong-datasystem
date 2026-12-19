@@ -281,6 +281,20 @@ TEST(IntervalOwnerHintsTest, ConcurrentReplacementAndInvalidationKeepSnapshotsCo
     EXPECT_FALSE(hints.Find("tenant-a$" + IndexedKey(), 0, 1, START));
     EXPECT_FALSE(hints.Find("tenant-b$" + IndexedKey(), 0, 1, START));
 }
+
+TEST(IntervalOwnerHintsTest, StaleReplyCannotPurgeARefreshedHintForTheSameKey)
+{
+    Hints hints(8, HINT_TTL_MS);
+    auto old = std::make_shared<const OwnerInfo>();
+    hints.Remember(old, START);
+    EXPECT_EQ(hints.Find(old->key, 0, 1, START), old);
+    auto replacement = std::make_shared<const OwnerInfo>();
+    hints.Remember(replacement, START);
+    hints.Invalidate(old->key, old);
+    EXPECT_EQ(hints.Find(old->key, 0, 1, START), replacement);
+    hints.Invalidate(old->key, replacement);
+    EXPECT_EQ(hints.Find(old->key, 0, 1, START), nullptr);
+}
 }  // namespace
 }  // namespace test
 }  // namespace datasystem
