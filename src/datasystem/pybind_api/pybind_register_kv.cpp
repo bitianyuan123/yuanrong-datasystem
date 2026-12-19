@@ -208,6 +208,7 @@ int64_t StateValueBuffer::GetSize() const
 namespace {
 using ByteInterval = std::tuple<std::string, uint64_t, uint64_t>;
 
+template <bool packed>
 std::pair<Status, std::vector<std::shared_ptr<StateValueBuffer>>> ReadIntervals(
     ObjectClientImpl &client, const std::vector<ByteInterval> &intervals)
 {
@@ -216,7 +217,8 @@ std::pair<Status, std::vector<std::shared_ptr<StateValueBuffer>>> ReadIntervals(
     params.reserve(intervals.size());
     std::unordered_set<std::string> seen;
     for (const auto &[key, offset, size] : intervals) {
-        if (size == 0 || offset > std::numeric_limits<uint64_t>::max() - size || !seen.emplace(key).second) {
+        if (size == 0 || offset > std::numeric_limits<uint64_t>::max() - size
+            || (!packed && !seen.emplace(key).second)) {
             throw py::value_error("Invalid byte range or duplicate key in native interval batch");
         }
         params.push_back({ key, offset, size });
@@ -225,7 +227,7 @@ std::pair<Status, std::vector<std::shared_ptr<StateValueBuffer>>> ReadIntervals(
     std::vector<std::shared_ptr<StateValueBuffer>> result;
     uint64_t totalSize = 0;
     auto access = AccessRecorder::Object(AccessRecorderKey::DS_KV_CLIENT_GET);
-    auto rc = client.Read(params, buffers);
+    auto rc = packed ? client.ReadPackedIntervals(params, buffers) : client.Read(params, buffers);
     if (rc.IsOk()) {
         result.reserve(buffers.size());
         for (auto &buffer : buffers) {
@@ -495,7 +497,8 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
                 }
                 return std::make_pair(lastRc, std::move(vals));
              })
-        .def("ReadIntervals", &ReadIntervals, py::call_guard<py::gil_scoped_release>())
+        .def("ReadIntervals", &ReadIntervals<false>, py::call_guard<py::gil_scoped_release>())
+        .def("ReadPackedIntervals", &ReadIntervals<true>, py::call_guard<py::gil_scoped_release>())
         .def("GetReadOnlyBuffers",
              [](ObjectClientImpl &client, const std::vector<std::string> &keys, uint32_t timeout_ms) {
                 TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();

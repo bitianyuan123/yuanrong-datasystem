@@ -3044,6 +3044,104 @@ Status ObjectClientImpl::Get(const std::vector<std::string> &objectKeys, int64_t
     return rc;
 }
 
+namespace {
+Status BuildPackedRead(const std::vector<ReadParam> &intervals, std::vector<std::string> &keys,
+                       std::vector<uint64_t> &sizes)
+{
+    constexpr size_t maxPerKey = 256;
+    constexpr uint64_t maxBytes = 64 * 1024 * 1024;
+    CHECK_FAIL_RETURN_STATUS(!intervals.empty() && Validator::IsBatchSizeUnderLimit(intervals.size()), K_INVALID,
+                             "Invalid packed interval count");
+    std::unordered_set<std::string> seen;
+    uint64_t total = 0;
+    uint64_t end = 0;
+    size_t count = 0;
+    for (const auto &part : intervals) {
+        if (keys.empty() || keys.back() != part.key) {
+            CHECK_FAIL_RETURN_STATUS(seen.emplace(part.key).second, K_INVALID, "Intervals must be grouped by key");
+            keys.emplace_back(part.key);
+            sizes.emplace_back(0);
+            count = 0;
+            end = 0;
+        }
+        ++count;
+        CHECK_FAIL_RETURN_STATUS(count <= maxPerKey && part.offset >= end && part.size > 0
+                                     && part.size <= maxBytes - total && part.offset <= UINT64_MAX - part.size,
+                                 K_INVALID, "Invalid or oversized packed intervals");
+        end = part.offset + part.size;
+        total += part.size;
+        sizes.back() += part.size;
+    }
+    CHECK_FAIL_RETURN_STATUS(keys.size() < intervals.size(), K_INVALID, "Packed read needs a multi-interval object");
+    return Status::OK();
+}
+
+Status CheckPackedReply(const GetRspPb &rsp, const std::vector<RpcMessage> &payloads,
+                        const std::vector<std::string> &keys, const std::vector<uint64_t> &sizes)
+{
+    constexpr uint32_t packedVersion = 1;
+    RETURN_IF_NOT_OK(Status(static_cast<StatusCode>(rsp.last_rc().error_code()), rsp.last_rc().error_msg()));
+    CHECK_FAIL_RETURN_STATUS(rsp.read_interval_version() == packedVersion, K_NOT_SUPPORTED,
+                             "Worker did not acknowledge packed interval protocol v1");
+    CHECK_FAIL_RETURN_STATUS(rsp.objects_size() == 0 && static_cast<size_t>(rsp.payload_info_size()) == keys.size(),
+                             K_RUNTIME_ERROR, "Incomplete packed interval response");
+    std::vector<bool> used(payloads.size());
+    size_t received = 0;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto &info = rsp.payload_info(static_cast<int>(i));
+        CHECK_FAIL_RETURN_STATUS(info.object_index() == i && (info.object_key().empty() || info.object_key() == keys[i])
+                                     && info.data_size() == static_cast<int64_t>(sizes[i]),
+                                 K_RUNTIME_ERROR, "Packed interval identity or size mismatch");
+        uint64_t remaining = sizes[i];
+        for (uint32_t part : info.part_index()) {
+            CHECK_FAIL_RETURN_STATUS(part < payloads.size() && !used[part] && payloads[part].Size() <= remaining,
+                                     K_RUNTIME_ERROR, "Invalid packed interval payload part");
+            used[part] = true;
+            ++received;
+            remaining -= payloads[part].Size();
+        }
+        CHECK_FAIL_RETURN_STATUS(remaining == 0, K_RUNTIME_ERROR, "Truncated packed interval payload");
+    }
+    CHECK_FAIL_RETURN_STATUS(received == payloads.size(), K_RUNTIME_ERROR, "Unexpected packed interval payload");
+    return Status::OK();
+}
+}  // namespace
+
+Status ObjectClientImpl::ReadPackedIntervals(const std::vector<ReadParam> &intervals,
+                                             std::vector<Optional<Buffer>> &buffers)
+{
+    PerfPoint perfPoint(PerfKey::CLIENT_READ_OBJECT);
+    buffers.clear();
+    RETURN_IF_NOT_OK(IsClientReady());
+    std::vector<std::string> keys;
+    std::vector<uint64_t> sizes;
+    RETURN_IF_NOT_OK(BuildPackedRead(intervals, keys, sizes));
+    RETURN_IF_NOT_OK(CheckValidObjectKeyVector(keys));
+    ApiDeadlineGuard deadlineGuard(requestTimeoutMs_);
+    std::shared_ptr<IClientWorkerApi> workerApi;
+    std::unique_ptr<Raii> raii;
+    RETURN_IF_NOT_OK(GetAvailableWorkerApi(workerApi, raii));
+    CHECK_FAIL_RETURN_STATUS(!workerApi->isUseStandbyWorker_, K_NOT_SUPPORTED,
+                             "Packed intervals cannot use a standby worker");
+    GetParam params{ .objectKeys = keys, .subTimeoutMs = 0, .readParams = intervals, .queryL2Cache = false };
+    GetRspPb rsp;
+    std::vector<RpcMessage> payloads;
+    uint32_t version = 0;
+    RETURN_IF_NOT_OK(workerApi->Get(params, version, rsp, payloads));
+    RETURN_IF_NOT_OK(CheckPackedReply(rsp, payloads, keys, sizes));
+    std::vector<Optional<Buffer>> result;
+    result.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        std::shared_ptr<Buffer> buffer;
+        RETURN_IF_NOT_OK(SetNonShmObjectBuffer(keys[i], rsp.payload_info(static_cast<int>(i)), version, payloads,
+                                              buffer));
+        result.emplace_back(std::move(*buffer));
+    }
+    buffers.swap(result);
+    perfPoint.Record();
+    return Status::OK();
+}
+
 Status ObjectClientImpl::Read(const std::vector<ReadParam> &readParams, std::vector<Optional<Buffer>> &buffers)
 {
     PerfPoint perfPoint(PerfKey::CLIENT_READ_OBJECT);

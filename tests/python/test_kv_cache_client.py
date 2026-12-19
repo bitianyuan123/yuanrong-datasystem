@@ -30,6 +30,7 @@ from yr.datasystem.object_client import WriteMode, ObjectClient
 from yr.datasystem.kv_client import KVClient, ExistenceOpt, ReadParam
 from yr.datasystem.hisparse import CommitConflict, HiSparseStore
 from yr.datasystem.util import Context
+from yr.datasystem.lib import libds_client_py as ds
 
 is_torch_exist = True
 try:
@@ -128,6 +129,150 @@ class TestReadIntervalBatches(unittest.TestCase):
         self.assertFalse(self.client.supports_read_intervals())
         with self.assertRaises(RuntimeError):
             self.client.read_intervals([("a", 0, 1)])
+
+    @staticmethod
+    def indexed_key(tag="a", size=16):
+        return f"hs1.{'a' * 64}.m.data2.{tag * 64}.{size}.{'f' * 64}"
+
+    @staticmethod
+    def native_buffer(data):
+        buffer = Mock(spec=ds.StateValueBuffer)
+        buffer.ImmutableData.return_value = memoryview(data)
+        buffer.GetSize.return_value = len(data)
+        return buffer
+
+    def test_packed_multiple_keys_mixed_shapes_and_owner_lifetime(self):
+        self.assertFalse(self.client.packed_intervals)
+        self.client.set_packed_intervals(True)
+        a, b = self.indexed_key(), self.indexed_key("b")
+        items = [(a, 0, 2), (a, 6, 1), (a, 14, 2), (b, 9, 3)]
+        payload = bytearray(b"abgop")
+        native = self.client._client.ReadPackedIntervals
+        native.return_value = self.status, [self.native_buffer(payload), self.native_buffer(b"jkl")]
+        result = self.client.read_intervals(iter(items))
+        native.assert_called_once_with(items)
+        self.client._client.ReadIntervals.assert_not_called()
+        self.assertEqual(result.native_calls, 1)
+        self.assertEqual([bytes(part.immutable_data()) for part in result], [b"ab", b"g", b"op", b"jkl"])
+        self.assertEqual(bytes(result.compact_view(3, 1)), b"jkl")
+        view = result.compact_view(0, 3)
+        self.assertTrue(view.readonly)
+        self.assertIs(view.obj, payload)
+        for span in [(0, 1), (0, 4), (1, 3), (1, 2), (-1, 1), (0, 0), (0, 5), (True, 1)]:
+            with self.assertRaises(ValueError):
+                result.compact_view(*span)
+        del result
+        self.assertEqual(bytes(view), b"abgop")
+
+    def test_packed_view_is_checked_by_the_sdk_before_exposing_a_lease(self):
+        self.client.set_packed_intervals(True)
+        store = HiSparseStore(self.client, 12, sparse_chunk_bytes=4, sparse_index_max_bps=0)
+        payload = memoryview(b"abcdefghijklmnop")
+        a, b = store._payload_ref("a", payload), store._payload_ref("b", payload)
+        items = [(a, [(0, 1), (8, 1)]), (b, [(4, 1)])]
+        native = self.client._client.ReadPackedIntervals
+        compact = b"abcdijkl"
+        native.return_value = self.status, [self.native_buffer(compact), self.native_buffer(b"efgh")]
+        leases, stats = store.acquire_sparse_reads(items)
+        with leases[0] as first, leases[1] as second:
+            self.assertIs(first.view.obj, compact)
+            self.assertEqual(bytes(second.view), b"efgh")
+            self.assertEqual(store.window_used, 12)
+            self.assertEqual((stats["native_calls"], stats["sparse_copy_bytes"]), (1, 0))
+        self.assertEqual(store.window_used, 0)
+        native.return_value = self.status, [self.native_buffer(b"ijklabcd"), self.native_buffer(b"efgh")]
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            store.acquire_sparse_reads(items)
+        self.assertEqual(store.window_used, 0)
+
+    def test_packed_restores_interleaved_input_without_claiming_an_unordered_view(self):
+        self.client.set_packed_intervals(True)
+        a, b = self.indexed_key(), self.indexed_key("b")
+        items = [(a, 7, 1), (b, 0, 2), (a, 0, 2), (b, 12, 1)]
+        native = self.client._client.ReadPackedIntervals
+        native.return_value = self.status, [self.native_buffer(b"abh"), self.native_buffer(b"ABM")]
+        result = self.client.read_intervals(items)
+        native.assert_called_once_with([items[2], items[0], items[1], items[3]])
+        self.assertEqual([bytes(part.immutable_data()) for part in result], [b"h", b"AB", b"ab", b"M"])
+        with self.assertRaises(ValueError):
+            result.compact_view(0, 2)
+
+    def test_packed_requires_binding_but_preserves_ordinary_single_range_calls(self):
+        native = self.client._client
+        native.ReadPackedIntervals = None
+        self.assertFalse(self.client.supports_packed_intervals())
+        with self.assertRaises(RuntimeError):
+            self.client.set_packed_intervals(True)
+        self.assertFalse(self.client.packed_intervals)
+        with self.assertRaises(TypeError):
+            self.client.set_packed_intervals(1)
+        native.ReadPackedIntervals = Mock()
+        self.client.set_packed_intervals(True)
+        native.ReadIntervals.return_value = self.status, [self.native_buffer(b"Z")]
+        result = self.client.read_intervals([("ordinary", 0, 1)])
+        self.assertEqual(result.native_calls, 1)
+        self.assertEqual(bytes(result.compact_view(0, 1)), b"Z")
+        self.assertEqual(self.client.read_intervals(iter(())).native_calls, 0)
+        self.client.set_packed_intervals(False)
+        result = self.client.read_intervals([("ordinary", 0, 1), ("ordinary", 2, 1)])
+        self.assertEqual(result.native_calls, 2)
+        self.assertFalse(hasattr(result, "compact_view"))
+        native.ReadPackedIntervals.assert_not_called()
+
+    def test_singleton_batches_and_explicit_legacy_sessions_share_only_native_connection(self):
+        native = self.client._client
+        native.ReadIntervals.return_value = self.status, [self.native_buffer(b"xy"), self.native_buffer(b"Z")]
+        self.client.set_packed_intervals(True)
+        legacy = HiSparseStore(self.client, 16, packed_intervals=False)
+        self.assertFalse(legacy.packed_intervals)
+        self.assertTrue(self.client.packed_intervals)
+        self.assertIs(legacy._reader._client, native)
+        items = [("ordinary", 7, 2), ("another", 9, 1)]
+        for reader in (self.client, legacy._reader):
+            buffers = reader.read_intervals(iter(items))
+            self.assertEqual([bytes(b.immutable_data()) for b in buffers], [b"xy", b"Z"])
+            self.assertEqual(buffers.native_calls, 1)
+            self.assertEqual(hasattr(buffers, "compact_view"), reader.packed_intervals)
+            native.ReadIntervals.assert_called_with(items)
+        self.assertEqual(native.ReadIntervals.call_count, 2)
+        native.ReadPackedIntervals.assert_not_called()
+
+    def test_packed_rejects_invalid_scope_overlap_limits_before_dispatch(self):
+        self.client.set_packed_intervals(True)
+        key = self.indexed_key()
+        durable = key.replace(".m.", ".p.")
+        wide = self.indexed_key(size=1 << 30)
+        batches = [
+            [(durable, 0, 1), (durable, 8, 1)],
+            [(key, 0, 4), (key, 3, 4)],
+            [(key, 0, 4), (key, 13, 4)],
+            [(key, 0, 4), (key, 4, 4), ("ordinary", 0, 1)],
+            [(wide, 0, 64 * 1024 * 1024), (wide, 64 * 1024 * 1024, 1)],
+            [(wide, i, 1) for i in range(257)],
+            [(self.indexed_key(size=512 + i), j, 1) for i in range(40) for j in range(251)],
+        ]
+        for items in batches:
+            with self.assertRaises(ValueError):
+                self.client.read_intervals(items)
+        self.client._client.ReadIntervals.assert_not_called()
+        self.client._client.ReadPackedIntervals.assert_not_called()
+
+    def test_packed_fails_entire_batch_without_legacy_retry(self):
+        self.client.set_packed_intervals(True)
+        key = self.indexed_key()
+        requests = [(key, 0, 2), (key, 9, 1), (self.indexed_key("b"), 0, 1)]
+        native = self.client._client.ReadPackedIntervals
+        a, b = self.native_buffer(b"abc"), self.native_buffer(b"d")
+        for reply in [[], [a], [a, None], [a, a], [b, b], [a, b, b]]:
+            native.return_value = self.status, reply
+            with self.assertRaises(RuntimeError):
+                self.client.read_intervals(requests)
+        self.status.is_error.return_value = True
+        self.status.to_string.return_value = "worker rejected v1"
+        native.return_value = self.status, [a, b]
+        with self.assertRaisesRegex(RuntimeError, "worker rejected v1"):
+            self.client.read_intervals(requests)
+        self.client._client.ReadIntervals.assert_not_called()
 
 
 class TestKVClientMethods(unittest.TestCase):

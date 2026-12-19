@@ -537,6 +537,7 @@ ds_cc_library(
     ],
     deps = [
         ":interval_owner_hints",
+        ":packed_intervals",
         ":worker_oc_service_impl",
         ":worker_worker_oc_service_impl_header",
         "//src/datasystem/common/flags:ds_flags",
@@ -645,4 +646,14 @@ ds_cc_library(
 ds_cc_library(
     name = "interval_owner_hints",
     hdrs = ["interval_owner_hints.h"],
+)
+
+ds_cc_library(
+    name = "packed_intervals",
+    hdrs = ["packed_intervals.h"],
+    deps = [
+        ":interval_owner_hints",
+        ":object_kv",
+        "//src/datasystem/common/object_cache:shm_guard",
+    ],
 )

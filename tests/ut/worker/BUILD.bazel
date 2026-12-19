@@ -11,6 +11,18 @@ ds_cc_test(
     deps = ["//src/datasystem/worker/object_cache:interval_owner_hints"],
 )
 
+ds_cc_test(
+    name = "packed_intervals_test",
+    srcs = ["object_cache/packed_intervals_test.cpp"],
+    deps = [
+        "//src/datasystem/common/rpc:rpc_message",
+        "//src/datasystem/common/shared_memory:common_shared_memory",
+        "//src/datasystem/common/util:raii",
+        "//src/datasystem/worker/object_cache:packed_intervals",
+        "@com_google_protobuf//:protobuf",
+    ],
+)
+
 # 驱逐管理器测试公共辅助库
 ds_cc_test_library(
     name = "eviction_manager_common",

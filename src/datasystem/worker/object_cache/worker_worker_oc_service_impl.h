@@ -123,6 +123,9 @@ public:
     Status NotifyRemoteGet(const NotifyRemoteGetReqPb &req, NotifyRemoteGetRspPb &rsp) override;
 
 private:
+    Status ReadPackedSources(const BatchGetObjectRemoteReqPb &req, BatchGetObjectRemoteRspPb &rsp,
+                             std::vector<RpcMessage> &payload, bool &pending);
+
     friend class WorkerGatherResponseTest;
     static Status ApplyTransportFallback(BatchGetObjectRemoteRspPb &rsp, uint64_t first, uint64_t count,
                                          const Status &transportStatus, const Status &fallbackStatus,

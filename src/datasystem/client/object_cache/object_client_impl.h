@@ -356,6 +356,9 @@ public:
      */
     Status Read(const std::vector<ReadParam> &readParams, std::vector<Optional<Buffer>> &buffers);
 
+    Status ReadPackedIntervals(const std::vector<ReadParam> &intervals,
+                               std::vector<Optional<Buffer>> &buffers);
+
     /**
      * @brief Delete the given objects.
      * @param[in] objectKeys The vector of the object key.

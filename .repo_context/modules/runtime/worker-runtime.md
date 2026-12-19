@@ -17,6 +17,11 @@
   object version check, range validation and transport completion path. Never advertise partial SHM.
   Check mixed hit/miss batches, a stale version after re-creation, fixed TTL and the no-hints baseline.
   See `tests/ut/worker/object_cache/interval_owner_hints_test.cpp` and the HiSparse host pool guide.
+- The opt-in packed Get v1 path is separate from whole-object gather. Keep
+  `GetPacked`, `FetchPacked`, `ReadPackedSources` and `packed_intervals.h` in sync with
+  the Get and BatchGetObjectRemote protobuf fields. Validate all source groups before posting.
+  Only an acknowledged terminal result permits destination reuse. Keep uncertain buffers
+  quarantined and exercise `tests/ut/worker/object_cache/packed_intervals_test.cpp`.
 
 ## Scope
 

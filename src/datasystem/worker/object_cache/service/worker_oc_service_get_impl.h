@@ -203,6 +203,10 @@ public:
     Status NotifyRemoteGet(const NotifyRemoteGetReqPb &req, QueryMetaMap queryMetas, NotifyRemoteGetRspPb &rsp);
 
 private:
+    Status GetPacked(const GetReqPb &req, const std::string &tenantId,
+                     std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> api, bool allowHints);
+    Status FetchPacked(const std::string &address, BatchGetObjectRemoteReqPb &batch, std::vector<RpcMessage> &out);
+
 
     using ObjectKeysQueryMetaFailed = std::tuple<std::unordered_set<std::string>, std::unordered_set<std::string>>;
     using TbbTransportStubTable = tbb::concurrent_hash_map<std::string, std::shared_ptr<WorkerRemoteWorkerTransApi>>;

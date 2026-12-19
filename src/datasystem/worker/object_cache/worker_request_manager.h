@@ -184,6 +184,19 @@ public:
      */
     void SetTimer(std::unique_ptr<TimerQueue::TimerImpl> timer);
 
+    void RecordPackedAccess(const GetReqPb &req, const Status &rc)
+    {
+        recorder_->ObjectKeysRef(req.object_keys()).SubTimeoutMs(0).DataSizeProvider([&req, &rc] {
+            uint64_t bytes = 0;
+            if (rc.IsOk()) {
+                for (auto size : req.read_size_list()) {
+                    bytes += size;
+                }
+            }
+            return bytes;
+        }).Result(rc).Record();
+    }
+
     const std::vector<ObjectKey> &GetRawObjectKeys() const;
     std::unordered_map<ObjectKey, GetObjInfo> &GetObjects();
     void SetStatus(const Status &rc);

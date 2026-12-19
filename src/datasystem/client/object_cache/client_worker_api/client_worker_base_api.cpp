@@ -371,24 +371,35 @@ Status ClientWorkerBaseApi::PreGet(const GetParam &getParam, int64_t subTimeoutM
     CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(
         Validator::IsInNonNegativeInt32(subTimeoutMs), K_INVALID,
         FormatString("subTimeoutMs %lld is out of range, which should be between[%d, %d]", subTimeoutMs, 0, INT32_MAX));
-    CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(objectKeys.size() == readParams.size() || readParams.empty(), K_INVALID,
-                                         FormatString("Invalid offset read param, object count %zu, params count %zu",
-                                                      objectKeys.size(), readParams.size()));
-    // the max count of objectKeys is 10000.
-    auto size = static_cast<int>(objectKeys.size());
-    if (size > 0) {
-        req.mutable_object_keys()->Reserve(size);
-        if (!readParams.empty()) {
-            req.mutable_read_offset_list()->Reserve(size);
-            req.mutable_read_size_list()->Reserve(size);
+    const bool packed = readParams.size() > objectKeys.size();
+    CHECK_FAIL_RETURN_STATUS(readParams.empty() || readParams.size() >= objectKeys.size(), K_INVALID,
+                             "Missing interval for object");
+    if (packed) {
+        CHECK_FAIL_RETURN_STATUS(!getParam.isRH2DSupported && !getParam.ubPreAllocHandle && subTimeoutMs == 0,
+                                 K_INVALID, "Packed intervals require an immediate payload Get");
+        req.mutable_read_interval_counts()->Reserve(static_cast<int>(objectKeys.size()));
+    }
+    req.mutable_object_keys()->Reserve(static_cast<int>(objectKeys.size()));
+    if (!readParams.empty()) {
+        req.mutable_read_offset_list()->Reserve(static_cast<int>(readParams.size()));
+        req.mutable_read_size_list()->Reserve(static_cast<int>(readParams.size()));
+    }
+    size_t index = 0;
+    for (const auto &key : objectKeys) {
+        req.add_object_keys(key);
+        if (packed) {
+            const size_t start = index;
+            while (index < readParams.size() && readParams[index].key == key) {
+                ++index;
+            }
+            CHECK_FAIL_RETURN_STATUS(index > start, K_INVALID, "Missing packed intervals for object");
+            req.add_read_interval_counts(static_cast<uint32_t>(index - start));
         }
     }
-    for (int i = 0; i < size; i++) {
-        req.add_object_keys(objectKeys[i]);
-        if (!readParams.empty()) {
-            req.add_read_offset_list(readParams[i].offset);
-            req.add_read_size_list(readParams[i].size);
-        }
+    CHECK_FAIL_RETURN_STATUS(!packed || index == readParams.size(), K_INVALID, "Ungrouped intervals");
+    for (const auto &param : readParams) {
+        req.add_read_offset_list(param.offset);
+        req.add_read_size_list(param.size);
     }
     req.set_no_query_l2cache(!getParam.queryL2Cache);
     req.set_sub_timeout(ClientGetRequestTimeout(subTimeoutMs));

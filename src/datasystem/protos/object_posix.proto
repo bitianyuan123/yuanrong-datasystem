@@ -178,6 +178,9 @@ message GetReqPb {
 
   repeated uint32 pipeline_rh2d_reqids = 14;
 
+  // One entry per unique key. Offsets and sizes are flat and grouped by key.
+  repeated uint32 read_interval_counts = 40;
+
   // put to the end, the previous data is used to generate AK and SK signatures.
   uint64 timestamp = 100;
   string signature = 101;
@@ -220,6 +223,7 @@ message GetRspPb {
   ErrorInfoPb last_rc = 3;
   repeated uint32 latency_phase_us = 20;
   uint32 latency_tick_dropped_count = 21; // Stores total dropped tick+phase count. See FormatLatencySummary for breakdown.
+  uint32 read_interval_version = 40;
 }
 
 message DecreaseReferenceRequest {
