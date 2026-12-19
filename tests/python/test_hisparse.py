@@ -643,7 +643,15 @@ class SparseReadTest(unittest.TestCase):
             self.assertEqual(reader.window_used, 0)
         data = b"abcdijkl"
         response.compact_view = lambda index, count: data
+        response.native_calls = 1
+        for invalid in (0, True, 3):
+            response.native_keys = invalid
+            with self.assertRaisesRegex(RuntimeError, "native batch count"):
+                reader.acquire_sparse_reads(requests)
+            self.assertEqual(reader.window_used, 0)
+        response.native_keys = 1
         leases, stats = reader.acquire_sparse_reads(requests)
+        self.assertEqual((stats["native_calls"], stats["native_keys"], stats["sparse_ranges"]), (1, 1, 2))
         with leases[0] as lease:
             self.assertIs(lease.view.obj, data)
             self.assertTrue(lease.view.readonly)

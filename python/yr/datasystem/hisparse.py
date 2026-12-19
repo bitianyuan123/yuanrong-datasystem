@@ -1929,9 +1929,10 @@ class HiSparseStore:
         if packed and not callable(getattr(buffers, "compact_view", None)):
             raise RuntimeError("missing packed interval view")
         calls = getattr(buffers, "native_calls", None if self._ds_packed else 1)
-        keys = len(plans) if self._ds_packed else len(requests)
+        keys = len(plans) if self._ds_packed else getattr(buffers, "native_keys", len(requests))
         max_calls = 1 if self._ds_packed else len(requests)
-        if len(buffers) != len(requests) or type(calls) is not int or not 1 <= calls <= max_calls:
+        if (len(buffers) != len(requests) or type(calls) is not int or not 1 <= calls <= max_calls
+                or type(keys) is not int or not calls <= keys <= len(requests)):
             raise RuntimeError("incomplete interval response or invalid native batch count")
         prior_copy = stats["sparse_copy_ns"]
         results = []
