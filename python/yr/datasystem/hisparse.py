@@ -116,6 +116,13 @@ class _SparsePlan:
     ref: ObjectRef
     ranges: tuple
     size: int
+    _hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "_hash", hash((self.ref, self.ranges, self.size)))
+
+    def __hash__(self):
+        return self._hash
 
     @property
     def op_id(self):
@@ -151,6 +158,10 @@ def _verify_slice(ref, view, offset, length):
     if view.nbytes != length:
         raise ValueError("short sparse read")
     chunk = ref.chunk_bytes
+    if not chunk:
+        if ".m.data3." not in ref.key:
+            raise ValueError("unindexed range outside the memory protocol")
+        return
     for pos in range(0, length, chunk):
         index = (offset + pos) // chunk * _DIGEST_BYTES
         expected = ref.chunk_digests[index:index + _DIGEST_BYTES]
@@ -195,6 +206,16 @@ def _interval_reader(client, enabled, durable):
     if getattr(reader, "packed_intervals", False) is not enabled:
         raise RuntimeError("reader did not select the requested interval mode")
     return reader
+
+
+def _packed_fragments(ranges):
+    start = size = 0
+    for pos, (_, length) in enumerate(ranges):
+        if pos > start and (pos - start == _PACKED_PER_KEY or size + length > _PACKED_BYTES):
+            yield start, pos, size
+            start, size = pos, 0
+        size += length
+    yield start, len(ranges), size
 
 
 def _packed_batches(plans):
@@ -251,11 +272,12 @@ def _compact_read(plan, buffers, index, stats):
         try:
             if view.nbytes != plan.size:
                 raise ValueError("wrong packed sparse size")
-            offset = 0
-            for start, length in plan.ranges:
-                _verify_slice(plan.ref, view[offset:offset + length], start, length)
-                offset += length
-            stats["sparse_contiguous_bytes"] += offset
+            if plan.ref.chunk_bytes:
+                offset = 0
+                for start, length in plan.ranges:
+                    _verify_slice(plan.ref, view[offset:offset + length], start, length)
+                    offset += length
+            stats["sparse_contiguous_bytes"] += plan.size
             return owner, view
         except BaseException:
             view.release()
@@ -1193,7 +1215,18 @@ class HiSparseStore:
     def __init__(self, client, window_bytes, *, owner_client=None, namespace="hisparse", durable=False, profile=False,
                  candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None, host_cache_provider=None,
                  expected_owner_id=None, sparse_chunk_bytes=None, sparse_index_max_bps=None, live_manifest_bytes=None,
-                 packed_intervals=None):
+                 packed_intervals=None, integrity_mode=None, integrity_sample_bps=None):
+        if integrity_mode is None:
+            integrity_mode = os.getenv("HISPARSE_INTEGRITY_MODE", "strict")
+        mode = {"0": "strict", "1": "standard", "2": "sample"}.get(integrity_mode, integrity_mode)
+        if mode not in ("strict", "standard", "sample"):
+            raise ValueError("expected integrity_mode strict, standard or sample")
+        if integrity_sample_bps is None:
+            integrity_sample_bps = int(os.getenv("HISPARSE_INTEGRITY_SAMPLE_BPS", "100"))
+        if type(integrity_sample_bps) is not int or not 1 <= integrity_sample_bps <= 10000:
+            raise ValueError("integrity_sample_bps must be in [1, 10000]")
+        self.integrity_mode = mode
+        self.integrity_sample_bps = integrity_sample_bps
         if sparse_chunk_bytes is None:
             sparse_chunk_bytes = int(os.getenv("HISPARSE_SPARSE_CHUNK_BYTES", "0"))
         if type(sparse_chunk_bytes) is not int or not 0 <= sparse_chunk_bytes <= _MAX_CHUNK_BYTES:
@@ -1202,6 +1235,8 @@ class HiSparseStore:
             sparse_index_max_bps = int(os.getenv("HISPARSE_CHUNK_INDEX_MAX_BPS", "0"))
         if type(sparse_index_max_bps) is not int or not 0 <= sparse_index_max_bps <= 10000:
             raise ValueError("sparse_index_max_bps must be an integer in [0, 10000]")
+        if mode != "strict" and (durable or sparse_chunk_bytes or sparse_index_max_bps):
+            raise ValueError("standard/sample require volatile memory without a chunk index or index budget")
         self.sparse_chunk_bytes = sparse_chunk_bytes
         self.sparse_index_max_bps = sparse_index_max_bps
         self._reader = _interval_reader(client, packed_intervals, durable)
@@ -1210,6 +1245,10 @@ class HiSparseStore:
             raise ValueError("HISPARSE_PACKED_REORDER must be 0 or 1")
         self._packed_reorder = reorder == "1"
         self._ds_packed = self.packed_intervals and callable(getattr(type(self._reader), "set_packed_intervals", None))
+        if self._ds_packed and mode != "strict":
+            supports = getattr(self._reader, "supports_exact_packed_intervals", None)
+            if not callable(supports) or supports() is not True:
+                raise NotImplementedError("data3 requires an exact-capable packed reader")
         self._writer = client if owner_client is None else owner_client
         if expected_owner_id is not None and (not isinstance(expected_owner_id, str) or not expected_owner_id.strip()):
             raise ValueError("expected_owner_id must be a nonempty directory worker ID")
@@ -1303,6 +1342,9 @@ class HiSparseStore:
 
     def _payload_ref(self, op_id, data):
         size, digest = data.nbytes, _digest(data)
+        if self.integrity_mode != "strict":
+            key = f"{self._key('data3', op_id)}.{size}.{digest}"
+            return ObjectRef(key, size, digest, False, op_id)
         chunk = self.sparse_chunk_bytes
         limit = _MAX_CHUNKS
         if chunk and self.sparse_index_max_bps:
@@ -1318,12 +1360,16 @@ class HiSparseStore:
         return ObjectRef(key, size, digest, self.durable, op_id, chunk, table)
 
     def _check_ref(self, ref):
-        if (type(ref) is not ObjectRef or type(ref.size) is not int or ref.size <= 0
+        if (type(ref) is not ObjectRef or not isinstance(ref.key, str) or type(ref.size) is not int or ref.size <= 0
                 or type(ref.durable) is not bool or not isinstance(ref.digest, str)
                 or not _DIGEST.fullmatch(ref.digest)):
             raise ValueError("invalid HiSparse object reference")
-        key = (f"{self._key('data2', ref.op_id)}.{ref.size}.{ref._binding}" if ref.chunk_bytes
-               else self._data_key(ref.op_id, ref.digest, ref.size))
+        if ref.chunk_bytes:
+            key = f"{self._key('data2', ref.op_id)}.{ref.size}.{ref._binding}"
+        elif not self.durable and ".m.data3." in ref.key:
+            key = f"{self._key('data3', ref.op_id)}.{ref.size}.{ref.digest}"
+        else:
+            key = self._data_key(ref.op_id, ref.digest, ref.size)
         if ref.durable != self.durable or key != ref.key:
             raise ValueError("object reference outside store scope or confirmation policy")
 
@@ -1420,8 +1466,42 @@ class HiSparseStore:
     def _payload_keys(self, op_id, target):
         return [target] if self._data_receipt else [target, self._key("receipt", op_id)]
 
-    def _commit_bytes(self, op_id, data):
+    def _verify_memory_commit(self, refs):
+        # NX can report an existing key as a successful put. Validate before publishing its receipt.
+        read = getattr(self._writer, "get_commit_buffers", None) or self._writer.get_read_only_buffers
+        start = perf_counter_ns() if self._profile else 0
+        calls = done = 0
+        budget = min(self.window_bytes, _PACKED_BYTES)
+        while done < len(refs):
+            end, size = done, 0
+            while end < min(done + _NATIVE_GET_LIMIT, len(refs)):
+                length = refs[end].size
+                if end > done and size + length > budget:
+                    break
+                size += length
+                end += 1
+            chunk = refs[done:end]
+            calls += 1
+            done = end
+            buffers = read([ref.key for ref in chunk])
+            if len(buffers) != len(chunk):
+                raise CommitConflict("incomplete memory write confirmation")
+            for ref, buffer in zip(chunk, buffers):
+                if buffer is None:
+                    raise CommitConflict("missing immutable memory payload")
+                with buffer.immutable_data().cast("B") as view:
+                    if view.nbytes != ref.size or _digest(view) != ref.digest:
+                        raise CommitConflict("immutable memory payload conflict")
+            del buffer, buffers
         if self._profile:
+            sample = dict(write_confirm_calls=calls, write_confirm_bytes=sum(ref.size for ref in refs),
+                          write_confirm_ns=perf_counter_ns() - start)
+            self._profile.add(**sample)
+            if self._scope_write_profile is not None:
+                self._scope_write_profile.add(**sample)
+
+    def _commit_bytes(self, op_id, data):
+        if self._profile or self.integrity_mode != "strict":
             return self._commit_group({op_id: data}, None, batch=False)[0]
         ref = self._payload_ref(op_id, data)
         record = _encode({"type": "object", "ref": ref.to_dict()})
@@ -1570,6 +1650,8 @@ class HiSparseStore:
             self._write_group(intents, executor, "intent", samples)
             sending = perf_counter_ns() if profile else 0
             self._write_group([(ref.key, pending[ref.op_id]) for ref in refs], executor, "data", samples)
+            if self.integrity_mode != "strict":
+                self._verify_memory_commit(refs)
             received = perf_counter_ns() if profile else 0
             if not self._data_receipt:
                 self._write_group(receipts, executor, "receipt", samples)
@@ -1877,7 +1959,7 @@ class HiSparseStore:
         fetched = perf_counter_ns() if profile else 0
         result = self._verified_buffer(ref, buffer)
         if profile:
-            profile.add(materializations=1, materialized_bytes=ref.size,
+            profile.add(materializations=1, materialized_bytes=ref.size, read_verified_bytes=ref.size,
                         read_checksum_ns=perf_counter_ns() - fetched)
         return result
 
@@ -1899,10 +1981,12 @@ class HiSparseStore:
             stats["checksum_ns"] += perf_counter_ns() - fetched
             stats["native_calls"] += 1
             stats["native_keys"] += len(refs)
-            stats["materialized_bytes"] += sum(ref.size for ref in refs)
+            total = sum(ref.size for ref in refs)
+            stats["materialized_bytes"] += total
+            stats["verified_bytes"] += total
         if profile:
             sizes = [ref.size for ref, result in zip(refs, results) if not isinstance(result, BaseException)]
-            profile.add(materializations=len(sizes), materialized_bytes=sum(sizes),
+            profile.add(materializations=len(sizes), materialized_bytes=sum(sizes), read_verified_bytes=sum(sizes),
                         read_checksum_ns=perf_counter_ns() - fetched, read_batches=1, read_batch_reads=len(refs))
         return results
 
@@ -1917,12 +2001,13 @@ class HiSparseStore:
 
     def acquire_reads_with_stats(self, refs):
         """Attribute fresh SDK reads to this call, excluding joined reads and concurrent callers."""
-        stats = dict(native_calls=0, native_keys=0, materialized_bytes=0, native_ns=0, checksum_ns=0)
+        stats = dict(native_calls=0, native_keys=0, materialized_bytes=0, native_ns=0, checksum_ns=0,
+                     verified_bytes=0, exact_bytes=0)
         leases = self._acquire_reads(refs, partial(self._load_read_batch, stats=stats))
         return leases, stats
 
     def supports_read_intervals(self):
-        """Advertise interval RPC support. Each reference must still carry a verified chunk index."""
+        """Advertise native range support independently of the object format."""
         supports = getattr(self._reader, "supports_read_intervals", None)
         return (callable(supports) and supports() is True
                 and callable(getattr(self._reader, "read_intervals", None)))
@@ -1931,26 +2016,43 @@ class HiSparseStore:
     def packed_intervals(self):
         return getattr(self._reader, "packed_intervals", False) is True
 
-    def sparse_read_granularity(self, ref):
-        """Return zero for legacy objects and clients without verified interval support."""
-        self._check_ref(ref)
-        return ref.chunk_bytes if ref.chunk_bytes and self.supports_read_intervals() else 0
+    def is_sampled(self, ref):
+        return (self.integrity_mode == "sample" and ".m.data3." in ref.key
+                and int(ref.key.rsplit(".", 3)[1][:16], 16) % 10000 < self.integrity_sample_bps)
 
-    @staticmethod
-    def _read_plan(ref, ranges, supported, stats):
+    def requires_full_verification(self, ref):
+        return not ref.chunk_bytes and (self.integrity_mode == "strict" or ".m.data3." not in ref.key
+                                        or self.is_sampled(ref))
+
+    def sparse_read_granularity(self, ref):
+        self._check_ref(ref)
+        if self.requires_full_verification(ref) or not self.supports_read_intervals():
+            return 0
+        return ref.chunk_bytes or 1
+
+    def sparse_read_scratch(self, ranges):
+        if len(ranges) < 2:
+            return 0
+        if not self.packed_intervals:
+            return sum(n for _, n in ranges)
+        if self._ds_packed and (len(ranges) > _PACKED_PER_KEY or sum(n for _, n in ranges) > _PACKED_BYTES):
+            return max(size for _, _, size in _packed_fragments(ranges))
+        return 0
+
+    def _read_plan(self, ref, ranges, supported, stats):
         requested = _requested_intervals(ref, ranges)
         selected = sum(end - start for start, end in requested)
         stats["sparse_selected_bytes"] += selected
         if selected == ref.size:
             return ref
         chunk = ref.chunk_bytes
-        if not chunk:
-            stats["sparse_unindexed_pages"] += 1
+        if self.requires_full_verification(ref):
+            stats["sparse_sampled_pages" if self.is_sampled(ref) else "sparse_unindexed_pages"] += 1
         elif not supported:
             stats["sparse_backend_missing_pages"] += 1
         else:
-            aligned = _merge_intervals((a // chunk * chunk, min(ref.size, (b + chunk - 1) // chunk * chunk))
-                                       for a, b in requested)
+            aligned = (_merge_intervals((a // chunk * chunk, min(ref.size, (b + chunk - 1) // chunk * chunk))
+                                        for a, b in requested) if chunk else requested)
             intervals = tuple((a, b - a) for a, b in aligned)
             size = sum(n for _, n in intervals)
             if size < ref.size:
@@ -1964,14 +2066,29 @@ class HiSparseStore:
     def acquire_sparse_reads(self, items):
         """Gather verified byte ranges in source order. Use lease.ranges to address each compact view."""
         stats = dict(native_calls=0, native_keys=0, materialized_bytes=0, native_ns=0, checksum_ns=0,
+                     verified_bytes=0, exact_bytes=0, sparse_sampled_pages=0, sparse_split_plans=0, sparse_split_bytes=0,
                      sparse_pages=0, sparse_ranges=0, sparse_selected_bytes=0, sparse_fallback_pages=0,
                      sparse_unindexed_pages=0, sparse_backend_missing_pages=0, sparse_aligned_full_pages=0,
                      sparse_copy_bytes=0, sparse_copy_ns=0, sparse_contiguous_bytes=0)
         plans = []
         supported = self.supports_read_intervals()
+        shared = {}
         for ref, ranges in items:
             self._check_ref(ref)
-            plans.append(self._read_plan(ref, ranges, supported, stats))
+            # Multiple destinations may refer to the same immutable union in this batch.
+            key = (ref, id(ranges)) if type(ranges) is tuple and len(ranges) > 1 else None
+            cached = shared.get(key)
+            if cached is None:
+                prior = stats["sparse_selected_bytes"]
+                plan = self._read_plan(ref, ranges, supported, stats)
+                if key and isinstance(plan, _SparsePlan):
+                    shared[key] = (ranges, plan, stats["sparse_selected_bytes"] - prior)
+            else:
+                _, plan, selected = cached
+                stats["sparse_selected_bytes"] += selected
+                stats["sparse_pages"] += 1
+                stats["sparse_ranges"] += len(plan.ranges)
+            plans.append(plan)
         entries, fresh = self._reserve_reads(plans)
         load = partial(self._load_sparse_batch, stats=stats)
         leases = self._reads.acquire_batch(entries, fresh, load, self._end_read)
@@ -1986,7 +2103,8 @@ class HiSparseStore:
         if not partials:
             return self._load_read_batch(entries, stats=stats)
         packed = self.packed_intervals
-        temporary = 0 if packed else sum(p.size for p in partials if len(p.ranges) > 1)
+        budgets = (self.sparse_read_scratch(p.ranges) for p in partials)
+        temporary = max(budgets) if self._ds_packed else sum(budgets)
         if temporary:
             self._window.reserve(temporary)
         try:
@@ -2003,6 +2121,21 @@ class HiSparseStore:
     def _read_intervals(self, plans, stats, packed):
         if not self._ds_packed:
             return self._read_interval_batch(plans, stats, packed)
+        if any(len(p.ranges) > _PACKED_PER_KEY or (len(p.ranges) > 1 and p.size > _PACKED_BYTES)
+               for p in plans):
+            results = []
+            pending = []
+            for plan in plans:
+                if len(plan.ranges) <= _PACKED_PER_KEY and (len(plan.ranges) == 1 or plan.size <= _PACKED_BYTES):
+                    pending.append(plan)
+                    continue
+                if pending:
+                    results.extend(self._read_intervals(pending, stats, packed))
+                    pending.clear()
+                results.append(self._read_split_plan(plan, stats))
+            if pending:
+                results.extend(self._read_intervals(pending, stats, packed))
+            return results
         batches = list(_packed_batches(plans))
         if len(batches) == 1:
             return self._read_interval_batch(plans, stats, packed)
@@ -2022,6 +2155,27 @@ class HiSparseStore:
             return restored
         return results
 
+    def _read_split_plan(self, plan, stats):
+        packed = bytearray(plan.size)
+        offset = 0
+        contiguous = stats["sparse_contiguous_bytes"]
+        stats["sparse_split_plans"] += 1
+        for start, end, size in _packed_fragments(plan.ranges):
+            part = _SparsePlan(plan.ref, plan.ranges[start:end], size)
+            result, = self._read_interval_batch([part], stats, True)
+            if isinstance(result, BaseException):
+                raise result
+            with result[1] as view, memoryview(packed) as target:
+                before = perf_counter_ns()
+                target[offset:offset + size] = view
+                stats["sparse_copy_ns"] += perf_counter_ns() - before
+            del result
+            offset += size
+        stats["sparse_contiguous_bytes"] = contiguous
+        stats["sparse_split_bytes"] += offset
+        stats["sparse_copy_bytes"] += offset
+        return packed, memoryview(packed).toreadonly()
+
     def _read_interval_batch(self, plans, stats, packed):
         requests = [(p.ref.key, start, length) for p in plans for start, length in p.ranges]
         start = perf_counter_ns()
@@ -2037,11 +2191,13 @@ class HiSparseStore:
             raise RuntimeError("incomplete interval response or invalid native batch count")
         prior_copy = stats["sparse_copy_ns"]
         results = []
-        index = size = count = 0
+        index = size = count = exact = 0
         for plan in plans:
             try:
                 results.append(_compact_read(plan, buffers, index, stats))
                 size += plan.size
+                if not plan.ref.chunk_bytes:
+                    exact += plan.size
                 count += 1
             except Exception as exc:
                 results.append(exc.with_traceback(None))
@@ -2051,10 +2207,13 @@ class HiSparseStore:
         stats["native_keys"] += keys
         stats["materialized_bytes"] += size
         stats["native_ns"] += fetched - start
+        stats["exact_bytes"] += exact
+        stats["verified_bytes"] += size - exact
         stats["checksum_ns"] += checked
         if self._profile:
             self._profile.add(read_native_calls=calls, read_native_keys=keys, read_native_ns=fetched - start,
                               materializations=count, materialized_bytes=size, read_checksum_ns=checked,
+                              read_verified_bytes=size - exact, read_exact_bytes=exact,
                               read_batches=calls, read_batch_reads=len(plans))
         return results
 
@@ -2108,6 +2267,10 @@ class HiSparseStore:
         return self._open_device_read(ref)
 
     @property
+    def device_read_policy(self):
+        return getattr(self._device_read_backend, "device_read_policy", None)
+
+    @property
     def device_gather_limit(self):
         provider = self._device_read_backend
         limit = getattr(provider, "device_gather_limit", 0)
@@ -2125,7 +2288,12 @@ class HiSparseStore:
         items = tuple(items)
         if not 1 <= len(items) <= limit:
             raise ValueError("invalid device gather batch size")
-        gather = self._device_read_backend.gather_verified_device_batch
+        provider = self._device_read_backend
+        if (getattr(provider, "integrity_mode", "strict") != self.integrity_mode
+                or (self.integrity_mode == "sample" and
+                    getattr(provider, "integrity_sample_bps", None) != self.integrity_sample_bps)):
+            raise ValueError("device provider and SDK integrity modes differ")
+        gather = provider.gather_verified_device_batch
         guards, batch, intervals = [], [], []
         try:
             for ref, spans in items:
@@ -2281,7 +2449,8 @@ class _PrivateStore(HiSparseStore):
                          host_cache_provider=parent._host_cache_provider, expected_owner_id=parent._expected_owner_id,
                          sparse_chunk_bytes=parent.sparse_chunk_bytes,
                          sparse_index_max_bps=parent.sparse_index_max_bps, live_manifest_bytes=0,
-                         packed_intervals=parent.packed_intervals)
+                         packed_intervals=parent.packed_intervals, integrity_mode=parent.integrity_mode,
+                         integrity_sample_bps=parent.integrity_sample_bps)
         self._window = parent._window
         self._reads = parent._reads
         self._device_gather_fault = parent._device_gather_fault
@@ -2483,6 +2652,10 @@ class _PrivateStore(HiSparseStore):
                 raise CommitConflict("private payload length differs from immutable intent")
             elif owner is not None and owner not in workers:
                 raise RuntimeError("private payload is missing from the fixed owner")
+        if confirmed:
+            memory = [ref for ref in refs if ".m.data3." in ref.key]
+            if memory:
+                self._verify_memory_commit(memory)
         return confirmed
 
     def query_commit(self, op_id):
@@ -2727,6 +2900,25 @@ class _SnapshotReader:
     def packed_intervals(self):
         return self._store.packed_intervals
 
+    @property
+    def integrity_mode(self):
+        return self._store.integrity_mode
+
+    @property
+    def integrity_sample_bps(self):
+        return self._store.integrity_sample_bps
+
+    def is_sampled(self, ref):
+        self._checked_refs([ref])
+        return self._store.is_sampled(ref)
+
+    def requires_full_verification(self, ref):
+        self._checked_refs([ref])
+        return self._store.requires_full_verification(ref)
+
+    def sparse_read_scratch(self, ranges):
+        return self._store.sparse_read_scratch(ranges)
+
     def sparse_read_granularity(self, ref):
         self._checked_refs([ref])
         return self._store.sparse_read_granularity(ref)
@@ -2753,6 +2945,10 @@ class _SnapshotReader:
         if ref not in self._allowed:
             raise ValueError("shard outside claimed snapshot")
         return self._store.acquire_device_read(ref)
+
+    @property
+    def device_read_policy(self):
+        return self._store.device_read_policy
 
     @property
     def device_gather_limit(self):

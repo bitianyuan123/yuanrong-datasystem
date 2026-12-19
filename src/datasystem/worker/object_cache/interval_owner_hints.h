@@ -56,8 +56,8 @@ inline uint64_t IndexedMemorySize(std::string_view key)
         key.remove_prefix(digestSize);
         return true;
     };
-    if (!consume("hs1.") || !digest() || !consume(".m.data2.") || !digest() || !consume(".") || key.empty()
-        || key.front() == '0') {
+    if (!consume("hs1.") || !digest() || !(consume(".m.data2.") || consume(".m.data3.")) || !digest()
+        || !consume(".") || key.empty() || key.front() == '0') {
         return 0;
     }
     uint64_t recorded = 0;

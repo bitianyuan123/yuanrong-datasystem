@@ -182,22 +182,22 @@ class _PackedIntervalBuffers(_IntervalBuffers):
         return ReadOnlyBuffer(owner).immutable_data().cast("B").toreadonly()
 
 
-_INDEXED_MEMORY_KEY = re.compile(r"hs1\.[0-9a-f]{64}\.m\.data2\.[0-9a-f]{64}\.([1-9][0-9]{0,19})\.[0-9a-f]{64}")
+_PACKED_MEMORY_KEY = re.compile(r"hs1\.[0-9a-f]{64}\.m\.data[23]\.[0-9a-f]{64}\.([1-9][0-9]{0,19})\.[0-9a-f]{64}")
 
 
 def _read_packed_intervals(client, groups):
     batch = []
     total = 0
     for key, ranges in groups.items():
-        match = _INDEXED_MEMORY_KEY.fullmatch(key)
+        match = _PACKED_MEMORY_KEY.fullmatch(key)
         if not match or len(ranges) > 256:
-            raise ValueError("Packed reads require indexed memory keys and at most 256 intervals per key")
+            raise ValueError("Packed reads require data2 or data3 memory keys and at most 256 intervals per key")
         length = int(match.group(1))
         end = 0
         ranges.sort()
         for offset, size, _ in ranges:
             if offset < end or offset + size > length or length >= 1 << 64:
-                raise ValueError("Packed intervals overlap or exceed the indexed object")
+                raise ValueError("Packed intervals overlap or exceed the recorded object size")
             end = offset + size
             total += size
             batch.append((key, offset, size))
@@ -670,6 +670,10 @@ class KVClient:
         """Check the binding and client route. The workers confirm v1 on each packed request."""
         return self.supports_read_intervals() and callable(getattr(self._client, "ReadPackedIntervals", None))
 
+    def supports_exact_packed_intervals(self) -> bool:
+        """Check local data3 support. Each packed request still needs updated workers."""
+        return self.supports_packed_intervals()
+
     @property
     def packed_intervals(self) -> bool:
         return getattr(self, "_packed_intervals", False)
@@ -686,7 +690,7 @@ class KVClient:
         """Read exact (key, offset, size) byte ranges in order from immutable objects.
 
         By default repeated keys use independent calls. With set_packed_intervals(True),
-        a batch containing a repeated key requires non-overlapping hs1 memory data2
+        a batch containing a repeated key requires disjoint hs1 memory data2 or data3
         intervals (256/key, 10000 total, 64 MiB). All-singleton batches use regular Get.
         Packed calls fail on unsupported workers and never retry via the legacy API.
         The result exposes native_calls, excluding internal retries and RPC splits.

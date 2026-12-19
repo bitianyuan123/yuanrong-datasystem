@@ -97,6 +97,29 @@ TEST(PackedIntervalsTest, CopyUsesOnlyItsOwnGroupAndSkipsMetadata)
     EXPECT_EQ(std::string(static_cast<const char *>(payload.Data()), payload.Size()), "abcop");
 }
 
+TEST(PackedIntervalsTest, MixedIndexedAndExactMemoryObjectsRequireCanonicalBounds)
+{
+    PackedRequest req;
+    req.AddKey(16, 1);
+    req.AddSpan(0, 2);
+    req.AddKey(16, 2);
+    req.AddSpan(1, 1);
+    req.AddSpan(13, 3);
+    auto &key = req.keys.back();
+    const auto pos = key.find(".m.data2.");
+    ASSERT_NE(pos, std::string::npos);
+    key.replace(pos, sizeof(".m.data2.") - 1, ".m.data3.");
+    ASSERT_TRUE(req.Validate().IsOk());
+    EXPECT_EQ(req.groups.back().bytes, 4u);
+    req.sizes.Set(2, 4);
+    EXPECT_EQ(req.Validate().GetCode(), K_INVALID);
+    req.sizes.Set(2, 3);
+    for (const auto *bad : { ".p.data3.", ".m.data4.", ".m.data1." }) {
+        key.replace(pos, sizeof(".m.data3.") - 1, bad);
+        EXPECT_EQ(req.Validate().GetCode(), K_INVALID);
+    }
+}
+
 TEST(PackedIntervalsTest, RejectsMissingTrailingOrMismatchedFields)
 {
     PackedRequest req;

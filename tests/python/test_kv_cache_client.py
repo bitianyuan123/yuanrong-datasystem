@@ -204,10 +204,38 @@ class TestReadIntervalBatches(unittest.TestCase):
         with self.assertRaises(ValueError):
             result.compact_view(0, 2)
 
+    def test_exact_packed_mixed_groups_reject_old_workers_without_retry(self):
+        self.assertTrue(self.client.supports_exact_packed_intervals())
+        self.client.set_packed_intervals(True)
+        a = self.indexed_key().replace(".m.data2.", ".m.data3.")
+        b = self.indexed_key("b")
+        items = [(a, 1, 1), (a, 13, 3), (b, 0, 1)]
+        native = self.client._client.ReadPackedIntervals
+        native.return_value = self.status, [self.native_buffer(b"bnop"), self.native_buffer(b"z")]
+        result = self.client.read_intervals(items)
+        native.assert_called_once_with(items)
+        self.assertEqual(bytes(result.compact_view(0, 2)), b"bnop")
+        self.assertTrue(result.compact_view(0, 2).readonly)
+        self.assertEqual(bytes(result.compact_view(2, 1)), b"z")
+        for tag in (".p.data3.", ".m.data4.", ".m.data1."):
+            bad = a.replace(".m.data3.", tag)
+            with self.assertRaises(ValueError):
+                self.client.read_intervals([(bad, 0, 1), (bad, 3, 2)])
+        with self.assertRaises(ValueError):
+            self.client.read_intervals([(a, 0, 1), (a, 15, 2)])
+        native.assert_called_once_with(items)
+        self.status.is_error.return_value = True
+        self.status.to_string.return_value = "Invalid packed key or group size"
+        with self.assertRaisesRegex(RuntimeError, "Invalid packed key"):
+            self.client.read_intervals(items)
+        self.assertEqual(native.call_count, 2)
+        self.client._client.ReadIntervals.assert_not_called()
+
     def test_packed_requires_binding_but_preserves_ordinary_single_range_calls(self):
         native = self.client._client
         native.ReadPackedIntervals = None
         self.assertFalse(self.client.supports_packed_intervals())
+        self.assertFalse(self.client.supports_exact_packed_intervals())
         with self.assertRaises(RuntimeError):
             self.client.set_packed_intervals(True)
         self.assertFalse(self.client.packed_intervals)
@@ -329,6 +357,68 @@ class TestKVClientMethods(unittest.TestCase):
                     client.read_intervals(invalid)
         finally:
             client.delete([a, b])
+
+    def test_hisparse_exact_packed_memory(self):
+        reader = KVClient(self.host, self.port)
+        writer = KVClient(self.host, self.port, enable_local_cache=False)
+        reader.init()
+        writer.init()
+        opts = dict(owner_client=writer, namespace=self.random_str(), packed_intervals=True, sparse_chunk_bytes=0)
+        store = HiSparseStore(reader, 1 << 20, integrity_mode="standard", profile=True, **opts)
+        payload = bytes(range(256)) * 144
+        pages = [payload, payload[::-1]]
+        intervals = ((1, 5), (1795, 37), (len(payload) - 1, 1))
+        try:
+            refs = store.put_batch([("a", pages[0]), ("b", pages[1])])
+            self.assertEqual(store.put("a", payload), refs[0])
+            self.assertEqual(store.profile_snapshot()["write_confirm_bytes"], len(payload) * 3)
+            self.assertTrue(all(".m.data3." in ref.key and not ref.chunk_digests for ref in refs))
+            items = [(ref, intervals) for ref in refs]
+            leases, stats = store.acquire_sparse_reads(items)
+            try:
+                self.assertEqual(stats["native_calls"], 1)
+                self.assertEqual(stats["verified_bytes"], 0)
+                self.assertEqual(stats["materialized_bytes"], 86)
+                self.assertEqual(stats["exact_bytes"], 86)
+                self.assertEqual(len(leases), len(pages))
+                for lease, page in zip(leases, pages):
+                    self.assertEqual(lease.ranges, intervals)
+                    self.assertEqual(lease.view, b"".join(page[i:i + n] for i, n in intervals))
+            finally:
+                for lease in leases:
+                    lease.release()
+            self.assertEqual(store.window_used, 0)
+            fragments = tuple((2 * i, 1) for i in range(259))
+            leases, stats = store.acquire_sparse_reads([(refs[0], fragments)])
+            with leases[0] as lease:
+                self.assertEqual(lease.ranges, fragments)
+                self.assertEqual(lease.view, payload[:518:2])
+                self.assertEqual(stats["sparse_split_plans"], 1)
+                self.assertEqual(stats["sparse_split_bytes"], 259)
+                self.assertEqual(stats["exact_bytes"], 259)
+                self.assertEqual(stats["native_calls"], 2)
+            self.assertEqual(store.window_used, 0)
+            for mode in ("sample", "strict"):
+                checked = HiSparseStore(reader, 1 << 20, integrity_mode=mode, integrity_sample_bps=10000, **opts)
+                leases, stats = checked.acquire_sparse_reads(items)
+                try:
+                    self.assertEqual(stats["verified_bytes"], 2 * len(payload))
+                    self.assertEqual(stats["exact_bytes"], 0)
+                    self.assertEqual(stats["sparse_sampled_pages"], 2 if mode == "sample" else 0)
+                    self.assertEqual(len(leases), len(pages))
+                    for lease, page in zip(leases, pages):
+                        self.assertEqual(lease.view, page)
+                finally:
+                    for lease in leases:
+                        lease.release()
+                self.assertEqual(checked.window_used, 0)
+            wrong = store._payload_ref("conflict", memoryview(payload))
+            writer.set_immutable(wrong.key, pages[1])
+            with self.assertRaises(CommitConflict):
+                store.put("conflict", payload)
+            self.assertIsNone(store.query_commit("conflict"))
+        finally:
+            store.purge_offline(["a", "b", "conflict"])
 
     def test_hisparse_fixed_owner_batch_and_private_receipts(self):
         writer = KVClient(self.host, self.port, enable_local_cache=False)
