@@ -115,6 +115,23 @@ TEST(IntervalOwnerHintsTest, AcceptsOnlyIndexedMemoryKeysWithExactCanonicalSize)
     EXPECT_TRUE(IsIndexedMemoryObject(IndexedKey(std::to_string(max)), max));
 }
 
+TEST(IntervalOwnerHintsTest, ExactRangesKeepTenantExpiryAndGenerationBoundaries)
+{
+    OwnerInfo info;
+    info.key = "tenant$" + info.key;
+    info.key.replace(info.key.find("data2"), sizeof("data2") - 1, "data3");
+    Hints hints(1, HINT_TTL_MS);
+    EXPECT_TRUE(IsIndexedMemoryObject(info.key, PAGE_BYTES));
+    EXPECT_FALSE(IsIndexedMemoryObject(info.key, PAGE_BYTES - 1));
+    hints.Remember(info, START);
+    EXPECT_TRUE(hints.Find(info.key, PAGE_BYTES - 1, 1, START));
+    EXPECT_FALSE(hints.Find(info.key, PAGE_BYTES - 1, 2, START));
+    EXPECT_FALSE(hints.Find(info.key, 0, 1, START + std::chrono::milliseconds(HINT_TTL_MS)));
+    info.revision = 0;
+    hints.Remember(info, START);
+    EXPECT_FALSE(hints.Find(info.key, 0, 1, START));
+}
+
 TEST(IntervalOwnerHintsTest, RejectsMalformedNamespaceObjectTypeAndDigests)
 {
     const auto key = IndexedKey();

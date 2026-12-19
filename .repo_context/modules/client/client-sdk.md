@@ -267,6 +267,13 @@
   partial-success contract.
 - Private P/D transfer uses `seal_handoff` and `claim_handoff` in the same authenticated tenant. The
   explicit owner arbitrates via NX and cleanup waits for a drained-consumer acknowledgement.
+- HiSparse memory-only packed v1 accepts indexed `data2` and exact `data3` keys. The
+  `KVClient.supports_exact_packed_intervals()` check is local. A probe with two ranges of one
+  `data3` key must reach both upgraded workers. All-singleton requests use ordinary ReadIntervals.
+  Worker bounds, versions and source pins stay mandatory. Python verifies the data3 NX result
+  before committing and applies the configured integrity policy when reading. See
+  `src/datasystem/worker/object_cache/{interval_owner_hints,packed_intervals}.h` and
+  `TestKVClientMethods.test_hisparse_exact_packed_memory`.
 - End-to-end usage, memory accounting, recovery and validation commands are in
   `docs/source_zh_cn/best_practices/hisparse_host_pool.md`. The SDK unit tests are in
   `tests/python/test_hisparse.py` and the live-worker test is part of `test_kv_cache_client.py`.

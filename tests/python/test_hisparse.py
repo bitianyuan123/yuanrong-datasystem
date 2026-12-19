@@ -499,13 +499,45 @@ class PackedIntervalTest(unittest.TestCase):
                     self.assertEqual((stats["native_calls"], stats["native_keys"]), (2, 2))
         self.assertEqual(self.store.window_used, 0)
 
-    def test_unsplittable_plan_rejected_without_window_leak_or_partial_io(self):
+    def test_split_plan_keeps_original_offsets_and_reserves_scratch_before_io(self):
         for limit, value in (("_PACKED_BYTES", 7), ("_PACKED_PER_KEY", 1)):
-            with patch(f"yr.datasystem.hisparse.{limit}", value), self.assertRaisesRegex(ValueError, "limits"):
-                self.store.acquire_sparse_reads([(self.b, [(0, 1)])] + self.items)
-            self.assertEqual(self.store.window_used, 0)
-        self.assertFalse(self.client.requests)
+            with patch(f"yr.datasystem.hisparse.{limit}", value):
+                tiny = HiSparseStore(self.client, 11, sparse_chunk_bytes=4, packed_intervals=True)
+                requests = len(self.client.requests)
+                with self.assertRaises(ReadWindowFull):
+                    tiny.acquire_sparse_reads(self.items[:1])
+                self.assertEqual(len(self.client.requests), requests)
+                self.assertEqual(tiny.window_used, 0)
+                leases, stats = self.store.acquire_sparse_reads([(self.b, [(0, 1)])] + self.items)
+                with leases[0], leases[1], leases[2]:
+                    self.assertEqual([bytes(lease.view) for lease in leases],
+                                     [b"ABCD", b"abcdijkl", b"EFGHMNOP"])
+                    self.assertEqual(stats["native_calls"], 5)
+                    self.assertEqual(stats["sparse_split_plans"], 2)
+                    self.assertEqual(stats["sparse_split_bytes"], 16)
+                    self.assertEqual(stats["verified_bytes"], 20)
+                self.assertEqual(self.store.peak_window_bytes, 24)
+                self.assertEqual(self.store.window_used, 0)
         self.assertFalse(self.client.reads)
+
+    def test_trusted_volatile_ranges_and_strict_consumer(self):
+        store = HiSparseStore(self.client, 64, integrity_mode="standard", profile=True)
+        ref = store.put("memory", b"0123456789")
+        self.assertIn(".m.data3.", ref.key)
+        self.assertEqual(store.profile_snapshot()["write_confirm_bytes"], 10)
+        leases, stats = store.acquire_sparse_reads([(ref, [(1, 1), (8, 2)])])
+        with leases[0]:
+            self.assertEqual(bytes(leases[0].view), b"189")
+            self.assertEqual(stats["exact_bytes"], 3)
+            self.assertEqual(stats["verified_bytes"], 0)
+        for reader in (self.store, HiSparseStore(self.client, 64, integrity_mode="sample",
+                                                 integrity_sample_bps=10000)):
+            leases, stats = reader.acquire_sparse_reads([(ref, [(1, 1)])])
+            with leases[0]:
+                self.assertEqual(bytes(leases[0].view), b"0123456789")
+                self.assertEqual(stats["verified_bytes"], 10)
+            self.assertEqual(reader.window_used, 0)
+        self.assertEqual(store.window_used, 0)
 
     def test_late_bad_batch_releases_earlier_results_and_can_retry(self):
         reader = self.store._reader
@@ -2127,7 +2159,7 @@ class HiSparseTest(unittest.TestCase):
             HiSparseStore(self.kv, 8, device_read_provider=object())
 
     def test_device_gather_batch_guards_snapshot_and_visibility(self):
-        provider = Mock(device_gather_limit=2)
+        provider = Mock(device_gather_limit=2, integrity_mode="strict")
         store = HiSparseStore(self.kv, 8, rh2d_mode="required", device_read_provider=provider)
         source = store.private_request()
         a, b = source.put("a", b"abcd"), source.put("b", b"efgh")
@@ -2147,6 +2179,9 @@ class HiSparseTest(unittest.TestCase):
 
         provider.gather_verified_device_batch.side_effect = gather
         self.assertEqual(source.store.device_gather_limit, 2)
+        with patch.object(provider, "integrity_mode", "standard"), self.assertRaisesRegex(ValueError, "integrity"):
+            source.store.gather_device_batch(items, dst, stream=stream)
+        provider.gather_verified_device_batch.assert_not_called()
         self.assertEqual(source.store.gather_device_batch(items, dst, stream=stream), 5)
         self.assertEqual(dst, b"efbc\x00g\x00\x00")
         self.assertEqual(self.kv.reads, [])
@@ -2171,7 +2206,7 @@ class HiSparseTest(unittest.TestCase):
         source.finish_handoff("ticket")
 
     def test_device_gather_batch_local_rejection_does_not_submit_or_leak(self):
-        provider = Mock(device_gather_limit=2)
+        provider = Mock(device_gather_limit=2, integrity_mode="strict")
         store = HiSparseStore(self.kv, 8, rh2d_mode="required", device_read_provider=provider)
         source = store.private_request()
         ref = source.put("a", b"abcd")
@@ -2194,7 +2229,7 @@ class HiSparseTest(unittest.TestCase):
     def test_device_gather_batch_uncertain_pins_sources_and_destination(self):
         for result in (None, True, 1, 3, TimeoutError("owner timeout")):
             with self.subTest(result=result), patch("yr.datasystem.hisparse._device_gather_quarantine", []) as held:
-                provider = Mock(device_gather_limit=2)
+                provider = Mock(device_gather_limit=2, integrity_mode="strict")
                 provider.gather_verified_device_batch.side_effect = [result]
                 store = HiSparseStore(self.kv, 8, rh2d_mode="required", device_read_provider=provider)
                 source = store.private_request()
