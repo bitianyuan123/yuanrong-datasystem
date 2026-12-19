@@ -1271,6 +1271,13 @@ vector+set per failover call.
 
 ## HiSparse immutable pages
 
+- Use `resolve_snapshot(...).retain_group(keys)` for a common release boundary. Distinct immutable
+  dependencies are held once and validated with all manifests in bounded groups. Independent eviction
+  still requires `retain(key)`. Packed range reads interleave distinct keys only if this reduces
+  calls, then restore result order and preserve per-plan checksum and coverage. Offline purge requires
+  a complete inventory and drained readers. Delete manifest payloads before objects, and delete
+  intents only after their batch succeeds. Keep `tests/python/test_hisparse.py` in both SDK branches.
+
 - The opt-in `HiSparseStore(packed_intervals=True)` / `HISPARSE_PACKED_INTERVALS=1` uses
   `KVClient.read_intervals` and `ObjectClientImpl::ReadPackedIntervals` for grouped memory-only
   indexed keys. Keep the ordinary single-range path intact. Require an acknowledged v1 response,

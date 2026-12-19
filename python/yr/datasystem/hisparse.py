@@ -17,7 +17,7 @@ import weakref
 from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import CancelledError, Future
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from dataclasses import dataclass, field
 from functools import partial
@@ -215,6 +215,29 @@ def _packed_batches(plans):
         size += plan.size
     if start < len(plans):
         yield plans[start:] if start else plans
+
+
+def _packed_rounds(plans, batches):
+    # A native batch accepts a key only once. Interleave repeated keys without widening any lease.
+    if len(batches) <= 2:
+        return batches, None
+    depth, rounds = {}, []
+    for i, plan in enumerate(plans):
+        key = plan.ref.key
+        level = depth.get(key, 0)
+        if level + 1 >= len(batches):
+            return batches, None
+        if level == len(rounds):
+            rounds.append([])
+        rounds[level].append(i)
+        depth[key] = level + 1
+    if len(rounds) == 1:
+        return batches, None
+    order = [i for group in rounds for i in group]
+    interleaved = list(_packed_batches([plans[i] for i in order]))
+    if len(interleaved) >= len(batches):
+        return batches, None
+    return interleaved, order
 
 
 def _compact_read(plan, buffers, index, stats):
@@ -913,6 +936,49 @@ class _ResolvedPages(Mapping):
     def __len__(self):
         return len(self._pages)
 
+    @contextmanager
+    def retain_group(self, page_keys):
+        """Hold one verified set of immutable pages until a common request boundary."""
+        store = self._store
+        keys = tuple(dict.fromkeys(store._page_keys(page_keys)))
+        pages = {key: self._pages[key] for key in keys}
+        if not pages:
+            yield MappingProxyType(pages)
+            return
+        for key, shards in pages.items():
+            if shards is None or self._epoch != store._cached_read_epoch:
+                raise PrefixUnavailableError(key)
+        live = store._live_manifests
+        if live is not None:
+            revision = live.revision()
+            if revision != self._revision:
+                for key, fresh in zip(keys, store.resolve(keys), strict=True):
+                    if fresh != pages[key]:
+                        raise PrefixUnavailableError(key)
+        dependencies = list(dict.fromkeys(ref.key for shards in pages.values() for ref in shards.values()))
+        check = dependencies + [store._key("manifest", key) for key in keys]
+        with ExitStack() as holds:
+            try:
+                for start in range(0, len(dependencies), _NATIVE_GET_LIMIT):
+                    group = dependencies[start:start + _NATIVE_GET_LIMIT]
+                    holds.enter_context(store._hold_keys(keys[0], {}, group))
+                store._validate_retained(keys[0], check)
+                if self._epoch != store._cached_read_epoch:
+                    raise PrefixUnavailableError(keys[0])
+                if live is not None:
+                    for key, shards in pages.items():
+                        drop = live.attach(key, shards, self._sizes[key], revision)
+                        if drop is not None:
+                            holds.callback(drop)
+            except BaseException:
+                if live is not None:
+                    live.invalidate(keys)
+                raise
+            if store._profile:
+                store._profile.add(retain_snapshot_calls=len(keys), retain_groups=1,
+                                   retain_group_keys=len(dependencies))
+            yield MappingProxyType(pages)
+
     def retain(self, page_key):
         if self._epoch != self._store._cached_read_epoch:
             raise PrefixUnavailableError(page_key)
@@ -1139,6 +1205,10 @@ class HiSparseStore:
         self.sparse_chunk_bytes = sparse_chunk_bytes
         self.sparse_index_max_bps = sparse_index_max_bps
         self._reader = _interval_reader(client, packed_intervals, durable)
+        reorder = os.getenv("HISPARSE_PACKED_REORDER", "1")
+        if reorder not in ("0", "1"):
+            raise ValueError("HISPARSE_PACKED_REORDER must be 0 or 1")
+        self._packed_reorder = reorder == "1"
         self._ds_packed = self.packed_intervals and callable(getattr(type(self._reader), "set_packed_intervals", None))
         self._writer = client if owner_client is None else owner_client
         if expected_owner_id is not None and (not isinstance(expected_owner_id, str) or not expected_owner_id.strip()):
@@ -1314,17 +1384,29 @@ class HiSparseStore:
                 batch = ops[start:start + 1000]
                 intents = [self._key("intent", op_id) for op_id in batch]
                 records = self._read_records(intents)
-                for op_id, intent, record in zip(batch, intents, records):
-                    if record is None or record["type"] != kind:
+                payloads, completed = {}, []
+                for op_id, intent, record in zip(batch, intents, records, strict=True):
+                    if record is None:
+                        continue
+                    if record["type"] not in ("manifest", "object"):
+                        raise ValueError("unknown cleanup intent")
+                    if record["type"] != kind:
                         continue
                     if kind == "manifest":
                         target = self._key("manifest", record["page"])
                     else:
                         ref = ObjectRef.from_dict(record["ref"])
                         self._check_ref(ref)
+                        if ref.op_id != op_id:
+                            raise ValueError("misaddressed cleanup intent")
                         target = ref.key
-                    self._delete_existing(self._payload_keys(op_id, target))
-                    self._delete_existing([intent])
+                    payloads.update(dict.fromkeys(self._payload_keys(op_id, target)))
+                    completed.append(intent)
+                keys = list(payloads)
+                for pos in range(0, len(keys), 1000):
+                    self._delete_existing(keys[pos:pos + 1000])
+                if completed:
+                    self._delete_existing(completed)
 
     def begin_write(self, op_id, size):
         _identifier(op_id)
@@ -1731,6 +1813,16 @@ class HiSparseStore:
         if shards is None:
             raise PrefixUnavailableError(page_key)
         keys = list(dict.fromkeys(ref.key for ref in shards.values()))
+        held = self._hold_keys(page_key, shards, keys)
+        try:
+            check = keys + [self._key("manifest", page_key)] if check_manifest else keys
+            self._validate_retained(page_key, check)
+        except BaseException:
+            held.release()
+            raise
+        return held
+
+    def _hold_keys(self, page_key, shards, keys):
         failed = set(self._reader.increase_refs(keys))
         held = LogicalRef(self._reader, shards, [key for key in keys if key not in failed])
         if failed:
@@ -1738,27 +1830,24 @@ class HiSparseStore:
             if failed < set(keys):
                 raise PrefixUnavailableError(page_key)
             raise RuntimeError("incomplete logical reference acquisition")
-        try:
-            check = keys + [self._key("manifest", page_key)] if check_manifest else keys
-            for start in range(0, len(check), _NATIVE_GET_LIMIT):
-                group = check if len(check) <= _NATIVE_GET_LIMIT else check[start:start + _NATIVE_GET_LIMIT]
-                if self._profile:
-                    started = perf_counter_ns()
-                    try:
-                        exists = self._present(self._reader, group)
-                    finally:
-                        self._profile.add(retain_validation_calls=1, retain_validation_keys=len(group),
-                                          retain_validation_ns=perf_counter_ns() - started)
-                else:
-                    exists = self._present(self._reader, group)
-                if len(exists) != len(group):
-                    raise RuntimeError("incomplete directory response")
-                if not all(exists):
-                    raise PrefixUnavailableError(page_key)
-        except BaseException:
-            held.release()
-            raise
         return held
+
+    def _validate_retained(self, page_key, check):
+        for start in range(0, len(check), _NATIVE_GET_LIMIT):
+            group = check if len(check) <= _NATIVE_GET_LIMIT else check[start:start + _NATIVE_GET_LIMIT]
+            if self._profile:
+                started = perf_counter_ns()
+                try:
+                    exists = self._present(self._reader, group)
+                finally:
+                    self._profile.add(retain_validation_calls=1, retain_validation_keys=len(group),
+                                      retain_validation_ns=perf_counter_ns() - started)
+            else:
+                exists = self._present(self._reader, group)
+            if len(exists) != len(group):
+                raise RuntimeError("incomplete directory response")
+            if not all(exists):
+                raise PrefixUnavailableError(page_key)
 
     @staticmethod
     def _verified_buffer(ref, buffer):
@@ -1832,7 +1921,8 @@ class HiSparseStore:
         leases = self._acquire_reads(refs, partial(self._load_read_batch, stats=stats))
         return leases, stats
 
-    def _can_read_intervals(self):
+    def supports_read_intervals(self):
+        """Advertise interval RPC support. Each reference must still carry a verified chunk index."""
         supports = getattr(self._reader, "supports_read_intervals", None)
         return (callable(supports) and supports() is True
                 and callable(getattr(self._reader, "read_intervals", None)))
@@ -1844,7 +1934,7 @@ class HiSparseStore:
     def sparse_read_granularity(self, ref):
         """Return zero for legacy objects and clients without verified interval support."""
         self._check_ref(ref)
-        return ref.chunk_bytes if ref.chunk_bytes and self._can_read_intervals() else 0
+        return ref.chunk_bytes if ref.chunk_bytes and self.supports_read_intervals() else 0
 
     @staticmethod
     def _read_plan(ref, ranges, supported, stats):
@@ -1878,7 +1968,7 @@ class HiSparseStore:
                      sparse_unindexed_pages=0, sparse_backend_missing_pages=0, sparse_aligned_full_pages=0,
                      sparse_copy_bytes=0, sparse_copy_ns=0, sparse_contiguous_bytes=0)
         plans = []
-        supported = self._can_read_intervals()
+        supported = self.supports_read_intervals()
         for ref, ranges in items:
             self._check_ref(ref)
             plans.append(self._read_plan(ref, ranges, supported, stats))
@@ -1916,9 +2006,20 @@ class HiSparseStore:
         batches = list(_packed_batches(plans))
         if len(batches) == 1:
             return self._read_interval_batch(plans, stats, packed)
+        order = None
+        if self._packed_reorder:
+            original = len(batches)
+            batches, order = _packed_rounds(plans, batches)
+            if order is not None and self._profile:
+                self._profile.add(read_reordered_batches=1, read_reordered_calls_saved=original - len(batches))
         results = []
         for batch in batches:
             results.extend(self._read_interval_batch(batch, stats, packed))
+        if order is not None:
+            restored = [None] * len(plans)
+            for index, value in zip(order, results, strict=True):
+                restored[index] = value
+            return restored
         return results
 
     def _read_interval_batch(self, plans, stats, packed):
@@ -2187,6 +2288,7 @@ class _PrivateStore(HiSparseStore):
         self._profile = parent._profile
         self._data_receipt = data_receipt
         self._native_nx_batch = parent._native_nx_batch
+        self._packed_reorder = parent._packed_reorder
         self._parent = parent
         self._source_scope = scope
         self._sealed_ticket = None
