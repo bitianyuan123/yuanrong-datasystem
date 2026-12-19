@@ -1297,12 +1297,20 @@ vector+set per failover call.
   `write_chunk_count`, `write_chunk_table_bytes`, `write_chunk_base64_bytes` once per object.
   `write_record_bytes` includes all serialized object intents and receipts, excluding manifests
   and native retries. An application replay that commits successfully counts again.
-- `acquire_sparse_reads` verifies each aligned source interval and returns compact `lease.view`
+- `acquire_sparse_reads` applies the object integrity policy and returns compact `lease.view`
   with ordered `lease.ranges`. Translate source offsets before H2D or preparing source SGEs.
-  Single intervals retain the native buffer. Multi-interval reads reserve scratch plus output.
+  Single intervals retain the native buffer. Packed groups can expose one compact view directly.
+  Unpacked multi-interval reads and split plans must also budget for temporary storage.
   Only identical versions and ranges join a pending read. Private request lifetimes still apply.
   Old objects and unsupported native clients use verified full reads. A short read or integrity
   failure fails the caller batch. Local binding support cannot certify remote worker compatibility.
+- `acquire_scoped_sparse_reads(items)` with `(scope, ref, ranges)` triples preserves the sparse lease and stats
+  contract across the public store and its private stores in one staged read session. The SDK
+  checks each scope and pins each private operation separately before reserving the shared read
+  window. No private lock spans another private lock or native I/O. A failed reservation unwinds
+  only this call's guards. A failed fetch releases each entry, preserving other subscribers.
+  Handoff claims and direct readers cannot join. Test with `PackedIntervalTest` and `HiSparseTest`
+  in `tests/python/test_hisparse.py`. The caller can revert to one sparse call per scope.
 - `live_manifest_bytes` overrides `HISPARSE_LIVE_MANIFEST_BYTES`, default zero. A public store can
   share positive read-only role maps while snapshot-acquired logical holders overlap. Charge the
   serialized manifest once. Refuse over-budget admissions to the table without evicting active
