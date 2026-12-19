@@ -421,7 +421,8 @@ with leases[0] as lease:
 - 上层提交原页偏移和长度。SDK 对齐校验块、取并集，每个计划只申请一份紧凑窗口。低层 `KVClient.read_intervals` 接受分散顺序并还原结果，重叠、无效长度、越界和重复的低层区间会失败。低层接口只搬运字节，消费 KV 请用带摘要校验的 SDK。
 - 同一批存在多段键时用 `ReadPackedIntervals`。每键最多 256 段，每批最多 10000 段、64 MiB。不同计划重复同一键或遇整批预算时按计划切批。单个超限多段计划报错。所有键各一段时使用原生单区间入口。区间与全页混合时分两组。
 - A 使用完整本机副本或一次批量目录操作，跨分区可分发多个 RPC。位置提示只跳过查目录，B 仍按键核对版本并固定源。按 owner 分组，各发送一次 BatchGetObjectRemote。TCP 由 B 打包，URMA 用原始源 offset 和不带对象头的连续临时目的区。每轮最多 256 个源项，底层按每 WR 至多 13 个源 SGE 分组。RPC payload 仍经过本机 client 边界，不承诺全路径零复制。
-- 整批可见前验证版本、对象序号、分片长度及逐块摘要。已证实的旧版拒绝可丢弃位置提示再查一次。已下发且结果未知时停止复用目标，保留可能在用的源和目的，禁止自动重放。隔离后须按现场流程排空并重启相关进程。
+- 仅当一次读取涉及多个远端 owner 时，可在 A 启动参数中试用 `--packed_read_parallelism=2`。默认 1，0/1 串行，每批最多 8 组并行。复用 BatchRemoteGet 线程池，线程池缺失时串行，提交失败由调用线程执行。 此版本还需启用 `--enable_worker_worker_batch_get=true` 才会建立该线程池。 诊断时启用 `--hisparse_owner_hint_trace=true`，检查 `Packed owner dispatch` 的分组数、成功入队数、并发上限及返回码。只有一个远端 worker 时，此选项不会增加链路数。
+- 整批可见前验证版本、对象序号、分片长度及逐块摘要。仅在命中提示的 owner 明确回复版本失效时，对应组重新查目录并重试一次。保留其他组已取得的字节，等待本轮所有已提交任务返回后再处理失败。已下发且结果未知时停止复用目标，保留可能在用的源和目的，禁止自动重放。隔离后须按现场流程排空并重启相关进程。
 - 诊断时用 `--hisparse_owner_hint_trace=true` 观察 A 的 `HiSparse packed keys=`、`hits/cold/owners`，用 VLOG 1 看 B 的 `HiSparse packed source keys=` 与 `dma`。计时关闭详细日志。核对 `native_calls`、`native_keys`、`sparse_ranges`、`materialized_bytes`、`sparse_contiguous_bytes`、`sparse_copy_bytes`、窗口峰值及归零。只有独立的端口和 CQ 证据能说明实际链路。
 - B 端为外部设备直写 provider 准备数据时，可在 B 本地 SDK 使用同一协议。外部目的地址授权、设备 DMA、CQ 排空和设备可见性归 provider 管理。Get v1 自身不接收 GPU 地址、HIXL 读描述或流水线请求。
 
@@ -432,3 +433,16 @@ with leases[0] as lease:
 仓库现有 Python 用例的 worker 配置生成后，从项目的 Python 测试工作目录运行 `python -m unittest test_kv_cache_client.TestKVClientMethods.test_hisparse_immutable_owner_and_nested_refs -v`。此用例经过 native client、worker 和 master，验证位置、重复提交及释放逻辑引用后的再次取回。
 
 新增的 `python -m unittest test_kv_cache_client.TestKVClientMethods.test_hisparse_fixed_owner_batch_and_private_receipts -v` 需要重新构建对应版本原生绑定，检查批量参数、同键重放、冲突阻断、目录确认和读取字节。
+
+### 请求级引用与批量回收
+
+`snapshot = store.resolve_snapshot(keys)` 只返回只读元数据。先截断到最长连续命中，再用
+`with snapshot.retain_group(hit_keys) as pages` 同时持有这批页。访问方式为
+`pages[page_key][role]`。所有页一起释放时才使用此接口。相同依赖只加一次引用，
+按最多 10000 键分批，加引用后重新检查每个对象与清单，失败时回滚。需要独立淘汰时继续用
+`snapshot.retain(page_key)`。逻辑引用不固定物理地址，读取仍需持有读租约，完成后释放。
+
+开启 packed 读取时，同键的不同计划可分轮与其他键合批。只在批数减少时重排，设置
+`HISPARSE_PACKED_REORDER=0` 可在创建会话前关闭。通过 `read_reordered_calls_saved` 核实少发的批数。返回顺序、
+校验范围和各自租约保持不变。`purge_offline` 只适用于已排空整个命名空间且有完整操作清单的维护期。
+每次至多删除 1000 个键，先清理清单再清理对象，数据和回执成功后才删除意图。部分失败用原清单重试。

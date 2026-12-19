@@ -452,6 +452,30 @@ class PackedIntervalTest(unittest.TestCase):
                 lease.release()
         self.assertEqual(reader.window_used, 0)
 
+    def test_interleave_duplicate_keys_without_widening_independent_leases(self):
+        items = [self.items[0], (self.a, [(4, 1), (12, 1)]), self.items[1], (self.b, [(0, 1), (8, 1)])]
+        with patch.dict("os.environ", HISPARSE_PACKED_REORDER="0"):
+            ordered = HiSparseStore(self.client, 64, packed_intervals=True)
+        leases, stats = ordered.acquire_sparse_reads(items)
+        for lease in leases:
+            lease.release()
+        self.assertEqual(stats["native_calls"], 3)
+        with patch.dict("os.environ", HISPARSE_PACKED_REORDER="auto"), self.assertRaises(ValueError):
+            HiSparseStore(self.client, 64, packed_intervals=True)
+        for limit, expected_calls in ((16, 2), (8, 4)):
+            with patch("yr.datasystem.hisparse._PACKED_BYTES", limit):
+                leases, stats = self.store.acquire_sparse_reads(items)
+            try:
+                self.assertEqual([bytes(lease.view) for lease in leases],
+                                 [b"abcdijkl", b"efghmnop", b"EFGHMNOP", b"ABCDIJKL"])
+                self.assertEqual((stats["native_calls"], stats["materialized_bytes"]), (expected_calls, 32))
+                self.assertEqual(leases[0].ranges, ((0, 4), (8, 4)))
+                self.assertEqual(leases[1].ranges, ((4, 4), (12, 4)))
+            finally:
+                for lease in leases:
+                    lease.release()
+            self.assertEqual(self.store.window_used, 0)
+
     def test_exact_limit_is_allowed_and_smaller_batches_preserve_order(self):
         for limit, boundary in (("_PACKED_BYTES", 16), ("_NATIVE_GET_LIMIT", 4)):
             for value, calls in ((boundary, 1), (boundary - 1, 2)):
@@ -914,6 +938,57 @@ class LiveManifestTest(unittest.TestCase):
     def assert_live(self, pages, size, store=None):
         stats = (store or self.store).profile_snapshot()
         self.assertEqual((stats["live_manifest_pages"], stats["live_manifest_bytes"]), (pages, size))
+
+    def test_group_validates_one_union_and_releases_with_shared_shards(self):
+        self.store.publish_manifest("again", {"kv": self.a}, op_id="alias")
+        snapshot = self.store.resolve_snapshot(["a", "again", "b"])
+        with patch.object(self.kv, "increase_refs", wraps=self.kv.increase_refs) as take, \
+                patch.object(self.kv, "decrease_refs", wraps=self.kv.decrease_refs) as drop:
+            with snapshot.retain_group(["a", "again", "b", "b"]) as pages:
+                self.assertEqual(list(pages), ["a", "again", "b"])
+                self.assertEqual(pages["again"]["kv"], self.a)
+                self.assertEqual(self.kv.references[self.a.key], 1)
+                with self.assertRaises(TypeError):
+                    pages["again"]["kv"] = self.b
+                self.assertEqual(self.store.profile_snapshot()["live_manifest_pages"], 3)
+                take.assert_called_once_with([self.a.key, self.b.key])
+                stats = self.store.profile_snapshot()
+                self.assertEqual((stats["retain_validation_calls"], stats["retain_validation_keys"]), (1, 5))
+                with snapshot.retain("a"):
+                    self.assertEqual(self.kv.references[self.a.key], 2)
+                self.assertEqual(self.kv.references[self.a.key], 1)
+            self.assertEqual(drop.call_count, 2)
+        self.assert_live(0, 0)
+        self.assertFalse(any(self.kv.references.values()))
+
+    def test_group_rejects_gap_deletion_and_invalidation_without_leaks(self):
+        snap = self.store.resolve_snapshot(["a", "b", "hole"])
+        with snap.retain_group([]) as pages:
+            self.assertFalse(pages)
+        with self.assertRaises(PrefixUnavailableError), snap.retain_group(["a", "hole"]):
+            self.fail()
+        with patch.object(self.store, "_present", return_value=[True]):
+            with self.assertRaisesRegex(RuntimeError, "directory"), snap.retain_group(["a", "b"]):
+                self.fail()
+        self.assertFalse(any(self.kv.references.values()))
+        del self.kv.values[self.key]
+        with self.assertRaises(PrefixUnavailableError), snap.retain_group(["a", "b"]):
+            self.fail()
+        self.assertFalse(any(self.kv.references.values()))
+        self.assert_live(0, 0)
+
+    def test_group_releases_previous_batches_on_failure_and_body_exception(self):
+        snap = self.store.resolve_snapshot(["a", "b"])
+        take = self.kv.increase_refs
+        with patch.dict(HiSparseStore._hold_keys.__globals__, _NATIVE_GET_LIMIT=1), \
+                patch.object(self.kv, "increase_refs", side_effect=lambda keys: keys if self.b.key in keys else take(keys)):
+            with self.assertRaises(RuntimeError), snap.retain_group(["a", "b"]):
+                self.fail()
+        self.assertFalse(any(self.kv.references.values()))
+        with self.assertRaisesRegex(RuntimeError, "consumer failed"), snap.retain_group(["a", "b"]):
+            raise RuntimeError("consumer failed")
+        self.assertFalse(any(self.kv.references.values()))
+        self.assert_live(0, 0)
 
     def test_positive_hits_only_while_held_and_each_retain_validates(self):
         with patch.object(self.kv, "get", wraps=self.kv.get) as get:
@@ -2287,6 +2362,31 @@ class HiSparseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum"):
             self.store.acquire_read(ref)
         self.assertEqual(self.store.window_used, 0)
+
+    def test_purge_batches_payloads_before_intents_and_retries(self):
+        ops = [f"o-{i}" for i in range(10)]
+        refs = [self.store.put(op, b"data") for op in ops]
+        self.store.publish_manifest("page", {"a": refs[0], "b": refs[1]}, op_id="pub")
+        self.kv.fail_delete = refs[3].key
+        inventory = [*ops, "pub", ops[0]]
+        with self.assertRaises(RuntimeError):
+            self.store.purge_offline(inventory)
+        self.assertTrue(all(self.store._key("intent", op) in self.kv.values for op in ops))
+        self.assertNotIn(self.store._key("manifest", "page"), self.kv.values)
+        with patch.object(self.kv, "delete", wraps=self.kv.delete) as delete:
+            self.store.purge_offline(inventory)
+            self.assertEqual(delete.call_count, 2)
+            self.assertTrue(all(".intent." in key for key in delete.call_args.args[0]))
+        self.assertFalse(self.kv.values)
+
+    def test_purge_rejects_another_operations_intent_before_deleting_batch(self):
+        self.store.put("first", b"a")
+        self.store.put("second", b"b")
+        self.kv.values[self.store._key("intent", "second")] = self.kv.values[self.store._key("intent", "first")]
+        before = self.kv.values.copy()
+        with self.assertRaisesRegex(ValueError, "misaddressed"):
+            self.store.purge_offline(["first", "second"])
+        self.assertEqual(before, self.kv.values)
 
     def test_offline_inventory_replays_partial_cleanup(self):
         ref = self.store.put("shard", b"1234")
