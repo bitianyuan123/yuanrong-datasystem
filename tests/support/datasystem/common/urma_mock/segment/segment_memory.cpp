@@ -476,11 +476,17 @@ bool SegmentMemoryManager::ImportPosix(const std::string &token, uint64_t size, 
 bool SegmentMemoryManager::AdoptBusinessMemfd(uint64_t size, uint64_t businessVa, SegmentBacking &backing) const
 {
     MemfdMapping memfdMapping;
-    int memfdFd = LookupMemfdFd(businessVa, K_MEMFD_LOOKUP_SIZE, "datasystem", &memfdMapping);
+    const char *name = "datasystem";
+    int memfdFd = LookupMemfdFd(businessVa, K_MEMFD_LOOKUP_SIZE, name, &memfdMapping);
     if (memfdFd < 0) {
-        return false;
+        // Re-registering this range on another context must not replace the first context's backing.
+        name = "urma_mock_seg";
+        memfdFd = LookupMemfdFd(businessVa, size, name, &memfdMapping);
+        if (memfdFd < 0) {
+            return false;
+        }
     }
-    backing.SetMapping("/memfd:datasystem", memfdFd, reinterpret_cast<void *>(businessVa), size, false,
+    backing.SetMapping(std::string("/memfd:") + name, memfdFd, reinterpret_cast<void *>(businessVa), size, false,
                        MockSeg::MappingOwner::BORROWED, businessVa);
     backing.SetMemfd(memfdFd, memfdMapping.offset);
     LOG(INFO) << "[MockUrma] register_seg adopted business memfd fd=" << memfdFd << " ptr=" << backing.GetPtr()

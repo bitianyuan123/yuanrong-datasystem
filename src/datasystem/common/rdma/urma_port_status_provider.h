@@ -24,14 +24,14 @@
 namespace datasystem {
 
 /**
- * Adapts the process-local URMA user-ctl port-status query to vendor-neutral states. A health monitor is the caller;
- * business paths must not query this adapter directly. The context handle is borrowed for the provider lifetime;
+ * Adapts physical-device or bonding port queries to vendor-neutral states. A health monitor is the caller;
+ * business paths must not query this adapter directly. The context and optional physical device are borrowed;
  * its owner must outlive this provider. Vendor types stay inside the implementation file so that business code
  * never depends on the URMA ABI.
  */
 class UrmaPortStatusProvider : public IUbPortStatusProvider {
 public:
-    explicit UrmaPortStatusProvider(void *urmaContext);
+    explicit UrmaPortStatusProvider(void *urmaContext, void *physicalDevice = nullptr);
     ~UrmaPortStatusProvider() override = default;
 
     UrmaPortStatusProvider(const UrmaPortStatusProvider &) = delete;
@@ -43,6 +43,7 @@ public:
 
 private:
     void *urmaContext_;
+    void *physicalDevice_;
 };
 
 }  // namespace datasystem

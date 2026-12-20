@@ -51,7 +51,11 @@ if (URMA_LIBRARY AND NOT URMA_LIB_LOCATION)
 endif()
 
 include(FindPackageHandleStandardArgs)
-find_package_handle_standard_args(URMA REQUIRED_VARS URMA_LIBRARY URMA_UBAGG_LIBRARY URMA_UDMA_LIBRARY URMA_INCLUDE_DIR)
+set(_urma_required URMA_LIBRARY URMA_UDMA_LIBRARY URMA_INCLUDE_DIR)
+if (NOT DS_URMA_PHYSICAL_ONLY)
+    list(APPEND _urma_required URMA_UBAGG_LIBRARY)
+endif()
+find_package_handle_standard_args(URMA REQUIRED_VARS ${_urma_required})
 
 message(STATUS "URMA_LIBRARY=${URMA_LIBRARY}")
 message(STATUS "URMA_UBAGG_LIBRARY=${URMA_UBAGG_LIBRARY}")

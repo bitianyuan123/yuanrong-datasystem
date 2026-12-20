@@ -36,8 +36,7 @@ urma_eid_t StableMockDeviceEid();
 
 /**
  * @brief Per-device mock URMA state.
- * The current mock backend creates one device with a bonding prefix so the normal URMA device selection path can use
- * it.
+ * A default bonding device and optional physical devices have separate contexts and EIDs.
  */
 class MockDevice {
 public:
@@ -60,6 +59,20 @@ public:
      * @return Device name.
      */
     const std::string &GetName() const;
+
+    bool IsPhysical() const
+    {
+        return name_.compare(0, 7, "bonding") != 0;
+    }
+
+    urma_eid_t GetEid() const
+    {
+        auto eid = StableMockDeviceEid();
+        if (IsPhysical()) {
+            eid.raw[URMA_EID_SIZE - 1] = static_cast<uint8_t>(id_);
+        }
+        return eid;
+    }
 
     /**
      * @brief Store the ABI device handle associated with this mock device.

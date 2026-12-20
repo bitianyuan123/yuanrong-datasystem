@@ -1110,6 +1110,21 @@ public:
      */
     Status Init(urma_device_t *device, uint32_t eidIndex, bool isBondingDevice = false);
 
+    void SetPackedSecondary()
+    {
+        packedSecondary_ = true;
+    }
+
+    bool IsBonding() const
+    {
+        return isBonding_;
+    }
+
+    urma_device_t *GetDevice() const
+    {
+        return device_;
+    }
+
     Status InitPipelineH2DEnv();
 
     /**
@@ -1262,7 +1277,8 @@ public:
      */
     bool IsProviderCleanupDeferred() const
     {
-        return providerCleanupDeferred_.load(std::memory_order_acquire);
+        return providerCleanupDeferred_.load(std::memory_order_acquire)
+               || secondaryCleanupDeferred_.load(std::memory_order_acquire);
     }
 
     // `FLUSH_ERR_DONE` is a Jetty-level notification with fake user_ctx. It only advances a
@@ -1375,6 +1391,9 @@ private:
 
     const urma_token_t urmaToken_ = { 0xACFE };  // default token
     uint8_t jettyPriority_ = 0;
+    bool packedSecondary_ = false;
+    bool isBonding_ = false;
+    urma_device_t *device_ = nullptr;
     urma_device_attr_t urmaDeviceAttribute_ = {};
     std::unique_ptr<UrmaContext> context_;
     std::unique_ptr<UrmaJfce> jfce_;
@@ -1413,6 +1432,8 @@ private:
     // Once set, this remains latched for the UrmaResource lifetime. UrmaManager must not unload
     // liburma while retained provider handles still depend on its userspace objects.
     std::atomic<bool> providerCleanupDeferred_{ false };
+    // liburma is shared by the primary manager and all packed devices.
+    static std::atomic<bool> secondaryCleanupDeferred_;
     std::mutex postDrainMutex_;
     std::condition_variable postDrainCV_;
     std::mutex pipelineInitMutex_;

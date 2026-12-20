@@ -180,7 +180,7 @@ int ds_urma_poll_jfc(urma_jfc_t *jfc, int max_cr, urma_cr_t *complete_records)
     return urma_poll_jfc(jfc, max_cr, complete_records);
 }
 
-#ifdef BONDP_HAS_DATAPATH_QUERY
+#if defined(BONDP_HAS_DATAPATH_QUERY) && !defined(DS_URMA_PHYSICAL_ONLY)
 bondp_port_id_t ds_bondp_get_cr_local_port_id(const urma_cr_t *cr)
 {
     return bondp_get_cr_local_port_id(cr);

@@ -155,6 +155,19 @@ TEST(UrmaJettyGateTest, ModifyFailureStaysQuarantinedAndNeverReopens)
     EXPECT_FALSE(jetty->TryAcquirePostPermit());
 }
 
+TEST(UrmaJettyGateTest, SecondaryCannotClaimPipelineOrUseBonding)
+{
+    UrmaResource resource;
+    resource.SetPackedSecondary();
+    resource.Clear();
+
+    urma_device_t device{};
+    EXPECT_EQ(resource.Init(&device, 0, true).GetCode(), K_INVALID);
+    EXPECT_FALSE(resource.IsBonding());
+    EXPECT_EQ(resource.GetDevice(), nullptr);
+    EXPECT_EQ(resource.InitPipelineH2DEnv().GetCode(), K_INVALID);
+}
+
 TEST(UrmaJettyGateTest, ClearWithoutLiveJettyKeepsNormalProviderCleanupDisposition)
 {
     UrmaResource resource;

@@ -7,6 +7,11 @@ package(
     ]
 )
 
+ds_cc_library(
+    name="packed_rails",
+    hdrs=["packed_rails.h"],
+)
+
 # Header-only target: needed by common_shared_memory (breaks cycle)
 ds_cc_library(
     name="fast_transport_base_header",
@@ -166,6 +171,7 @@ ds_cc_library(
     deps=[
         ":fast_transport_base_header",
         ":urma_dlopen_util",
+        ":packed_rails",
         ":urma_send_lane",
         "//src/datasystem/common/object_cache:ub_port_health",
         "//src/datasystem/common/device/nvidia:cuda_host_memory",

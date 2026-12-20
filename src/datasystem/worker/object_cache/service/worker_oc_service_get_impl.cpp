@@ -56,6 +56,10 @@
 #include "datasystem/common/string_intern/string_ref.h"
 #include "datasystem/object/object_enum.h"
 #include "datasystem/common/rdma/fast_transport_manager_wrapper.h"
+#include "datasystem/common/rdma/packed_rails.h"
+#ifdef USE_URMA
+#include "datasystem/common/rdma/urma_manager.h"
+#endif
 #include "datasystem/common/rpc/bthread_utils.h"
 #include "datasystem/protos/meta_transport.pb.h"
 #include "datasystem/common/rdma/rdma_util.h"
@@ -360,6 +364,14 @@ Status WorkerOcServiceGetImpl::FetchPacked(const std::string &address, BatchGetO
         std::string instance;
         RETURN_IF_NOT_OK(GetLocalTransportInstanceId(instance));
         batch.set_urma_instance_id(instance);
+#ifdef USE_URMA
+        const auto count = UrmaManager::Instance().PackedRailCount();
+        if (count > 1) {
+            CHECK_FAIL_RETURN_STATUS(IsRegisterWholeArenaEnabled(), K_NOT_SUPPORTED,
+                                     "Packed UDMA rails require a registered Worker arena");
+            batch.set_packed_rail_count(count);
+        }
+#endif
     }
     BatchGetObjectRemoteRspPb rsp;
     bool exposed = false;
@@ -398,6 +410,8 @@ Status WorkerOcServiceGetImpl::FetchPacked(const std::string &address, BatchGetO
         CHECK_FAIL_RETURN_STATUS(rsp.read_interval_version() == packed::VERSION
                                      && rsp.responses_size() == batch.requests_size(),
                                  K_NOT_SUPPORTED, "Missing packed read acknowledgement");
+        CHECK_FAIL_RETURN_STATUS(ValidPackedRailBytes(rsp.packed_rail_bytes(), batch.packed_rail_count(), total),
+                                 K_NOT_SUPPORTED, "Missing or inconsistent packed rail acknowledgement");
         RETURN_IF_NOT_OK(rpc->ReceivePayload(out));
         break;
     }

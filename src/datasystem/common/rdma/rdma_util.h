@@ -244,6 +244,7 @@ struct RemoteSegInfo {
     uint8_t dstChipId = INVALID_CHIP_ID;
     uint8_t packedSgeLimit = 0;  // Zero keeps ordinary gather semantics.
     bool packedLegacyFold = false;
+    const std::string *packedInstance = nullptr;
 
     static constexpr uint32_t MAX_GATHER_SGE = 13;
     static constexpr uint32_t MAX_PACKED_WR = 32;

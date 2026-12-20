@@ -449,7 +449,7 @@ Status ExchangeJfr(const UrmaHandshakeReqPb &req, UrmaHandshakeRspPb &rsp)
 #ifdef USE_URMA
     if (UrmaManager::IsUrmaEnabled()) {
         LOG(INFO) << "[FastTransportWrapper] Doing URMA connect info exchange";
-        RETURN_IF_NOT_OK(UrmaManager::Instance().ExchangeJfr(req, rsp));
+        RETURN_IF_NOT_OK(UrmaManager::Instance().ExchangePackedHandshakes(req, rsp));
     }
 #endif
     return Status::OK();
@@ -565,6 +565,7 @@ Status ConstructHandshakePb(const std::string &senderAddr, UrmaHandshakeReqPb &r
 #ifdef USE_URMA
     if (UrmaManager::IsUrmaEnabled()) {
         RETURN_IF_NOT_OK(UrmaManager::Instance().GetSegmentInfo(req));
+        RETURN_IF_NOT_OK(UrmaManager::Instance().AddPackedHandshakes(senderAddr, req));
     }
 #endif
     return Status::OK();
@@ -600,7 +601,7 @@ Status FinalizeOutboundConnection(const UrmaHandshakeRspPb &rsp)
 #ifdef USE_URMA
     if (UrmaManager::IsUrmaEnabled()) {
         RETURN_IF_NOT_OK(
-            UrmaManager::Instance().FinalizeOutboundConnection(rsp, UrmaManager::ConnectionOwnership::WORKER_OWNED));
+            UrmaManager::Instance().FinalizePackedHandshakes(rsp));
     }
 #endif
     return Status::OK();

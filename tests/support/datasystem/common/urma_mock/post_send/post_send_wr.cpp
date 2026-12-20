@@ -28,6 +28,7 @@
 #include "datasystem/common/log/log.h"
 #include "datasystem/common/urma_mock/inject/fault_inject.h"
 #include "datasystem/common/urma_mock/mock_registry.h"
+#include "datasystem/common/urma_mock/objects/mock_device.h"
 #include "datasystem/common/urma_mock/objects/mock_jfc.h"
 #include "datasystem/common/urma_mock/objects/mock_jetty.h"
 #include "datasystem/common/urma_mock/objects/mock_seg.h"
@@ -308,6 +309,21 @@ private:
     {
         MockTablesLock lock;
         auto &tables = lock.GetTables();
+        auto *ctx = jetty_.GetContext();
+        if (ctx->GetDevice()->IsPhysical()) {
+            auto target = FindMockObject(tables.tjetty, wr_.tjetty);
+            if (target == nullptr || target->GetContext() != ctx || wr_.flag.bs.has_drv_ext) {
+                return URMA_E_INVALID;
+            }
+            for (const auto *sg : { &localSg_, &remoteSg_ }) {
+                for (uint32_t i = 0; i < sg->num_sge; ++i) {
+                    auto seg = FindMockObject(tables.tseg, sg->sge[i].tseg);
+                    if (seg == nullptr || seg->GetContext() != ctx) {
+                        return URMA_E_INVALID;
+                    }
+                }
+            }
+        }
         auto tjtShptr = FindTargetJetty(tables, wr_.tjetty, boundTjetty_);
         if (tjtShptr == nullptr) {
             return URMA_SUCCESS;

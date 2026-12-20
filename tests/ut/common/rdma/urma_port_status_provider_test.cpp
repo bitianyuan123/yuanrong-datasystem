@@ -204,6 +204,17 @@ protected:
     bool initialized_{ false };
 };
 
+TEST_F(UrmaPortStatusProviderLiveMockTest, PhysicalModeUsesDeviceQueryWithoutBondControl)
+{
+    urma_device_t device{};
+    UrmaPortStatusProvider provider(context_, &device);
+    ASSERT_TRUE(inject::Set(MOCK_PORT_STATUS_ERROR, "return()").IsOk());
+    std::vector<UbPortStatus> ports;
+    ASSERT_TRUE(provider.QueryPortStatus(ports).IsOk());
+    ASSERT_EQ(ports.size(), 1u);
+    EXPECT_EQ(ports[0].state, UbPortState::GOOD);
+}
+
 TEST_F(UrmaPortStatusProviderLiveMockTest, ReadsMockUserCtlPortCountMatrix)
 {
     UrmaPortStatusProvider provider(context_);

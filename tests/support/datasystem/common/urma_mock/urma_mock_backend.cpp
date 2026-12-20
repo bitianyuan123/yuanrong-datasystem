@@ -33,10 +33,12 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 #include "datasystem/common/log/log.h"
+#include "datasystem/common/rdma/packed_rails.h"
 #include "datasystem/common/urma_mock/registry/import_endpoint_registry.h"
 #include "datasystem/common/urma_mock/segment/memfd_resolver.h"
 #include "datasystem/common/urma_mock/transport/uds_endpoint_service.h"
@@ -117,23 +119,34 @@ bool MockUrmaBackend::Init()
         ResetStateLocked();
     }
 
-    initialized_.store(true);
+    std::vector<PackedDevice> rails;
+    const auto *config = std::getenv("DS_HISPARSE_UDMA_RAILS");
+    if (config != nullptr && !ParsePackedDevices(config, rails)) {
+        return false;
+    }
+    if (std::any_of(rails.begin(), rails.end(), [](const PackedDevice &r) { return r.eid != 0; })) {
+        LOG(ERROR) << "Mock UDMA devices expose only EID index 0";
+        return false;
+    }
     ownerPid_ = currentPid;
-    // Create one mock device using the bonding prefix expected by the existing device selection path.
-    auto dev = std::make_shared<MockDevice>(NextId(), "bonding_mock0");
-    auto *devPtr = dev.get();
-    devices_[devPtr->GetId()] = dev;
-    auto *rawDev = new urma_device_t{};
-    std::strncpy(rawDev->name, "bonding_mock0", sizeof(rawDev->name) - 1);
-    rawDev->type = 1;
-    rawDev->eid_cnt = 1;
-    devPtr->SetPrivRawDev(rawDev);
-    {
+    auto addDevice = [this](const std::string &name) {
+        auto dev = std::make_shared<MockDevice>(NextId(), name);
+        auto *raw = new urma_device_t{};
+        name.copy(raw->name, sizeof(raw->name) - 1);
+        raw->type = 1;
+        raw->eid_cnt = 1;
+        dev->SetPrivRawDev(raw);
+        devices_[dev->GetId()] = dev;
         auto &t = Tables();
         std::lock_guard<std::mutex> tlk(t.mu);
-        t.dev[rawDev] = std::move(dev);
+        t.dev[raw] = std::move(dev);
+    };
+    addDevice("bonding_mock0");
+    for (const auto &rail : rails) {
+        addDevice(rail.name);
     }
-    LOG(INFO) << "[MockUrma] Backend initialized with device: bonding_mock0";
+    initialized_.store(true);
+    LOG(INFO) << "[MockUrma] Backend initialized with device: bonding_mock0 and physical count=" << rails.size();
     return true;
 }
 

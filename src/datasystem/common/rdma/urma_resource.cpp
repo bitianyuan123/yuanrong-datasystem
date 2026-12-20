@@ -148,6 +148,7 @@ Status BuildRemoteJetty(const UrmaJfrInfo &info, urma_rjetty_t &remoteJetty)
 
 std::atomic<uint32_t> UrmaJfr::counter_{ 0 };
 std::atomic<uint32_t> UrmaJetty::counter_{ 0 };
+std::atomic<bool> UrmaResource::secondaryCleanupDeferred_{ false };
 
 const uint32_t JETTY_SIZE = 256;
 constexpr uint32_t K_SEND_JETTY_ORPHAN_WR_WARNING_THRESHOLD = 16;
@@ -977,6 +978,9 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
     Clear();
     shuttingDown_.store(false, std::memory_order_release);
     CHECK_FAIL_RETURN_STATUS(device != nullptr, K_INVALID, "URMA device is null");
+    CHECK_FAIL_RETURN_STATUS(!packedSecondary_ || !isBondingDevice, K_INVALID, "Packed secondary must be physical");
+    device_ = device;
+    isBonding_ = isBondingDevice;
     urma_status_t ret = ds_urma_query_device(device, &urmaDeviceAttribute_);
     if (ret != URMA_SUCCESS) {
         RETURN_STATUS(K_URMA_ERROR, FormatString("Failed to urma query device, ret = %d", ret));
@@ -991,11 +995,11 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
               << ", useDefaultPriority=" << !foundPriority;
 
     RETURN_IF_NOT_OK(UrmaContext::Create(device, eidIndex, context_));
-    RETURN_IF_NOT_OK(context_->DisableFailover());
-    if (SupportPipelineRH2D()) {
-        RETURN_IF_NOT_OK(context_->BondpDisableMSN());
-    }
     if (isBondingDevice) {
+        RETURN_IF_NOT_OK(context_->DisableFailover());
+        if (SupportPipelineRH2D()) {
+            RETURN_IF_NOT_OK(context_->BondpDisableMSN());
+        }
         auto balanceStatus = context_->ChangeBondingBalanceMode();
         if (balanceStatus.IsOk()) {
             RETURN_IF_NOT_OK(context_->EnableAutoSkipFaulty());
@@ -1013,7 +1017,7 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
     LOG(INFO) << "URMA completion event mode: " << eventModeEnabled_;
     constexpr uint32_t threadCount = 4;
     deleteJettyThread_ = std::make_unique<ThreadPool>(0, threadCount, "RetireJfs");
-    if (SupportPipelineRH2D()) {
+    if (!packedSecondary_ && SupportPipelineRH2D()) {
         RETURN_IF_NOT_OK(InitPipelineH2DEnv());
     }
 
@@ -1034,6 +1038,7 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
 
 Status UrmaResource::InitPipelineH2DEnv()
 {
+    CHECK_FAIL_RETURN_STATUS(!packedSecondary_, K_INVALID, "Pipeline H2D requires the primary URMA context");
     std::lock_guard<std::mutex> lock(pipelineInitMutex_);
     if (pipelineInitialized_) {
         return pipelineInitStatus_;
@@ -1099,7 +1104,9 @@ void UrmaResource::Clear()
     // Keep the resource boundary safe even when Clear is invoked directly rather than through
     // UrmaManager::Stop. This is normally an immediate idempotent check after manager shutdown.
     WaitForPostPermitsDrained();
-    OsXprtPipln::UnInitOsPiplnRH2DEnv();
+    if (!packedSecondary_) {
+        OsXprtPipln::UnInitOsPiplnRH2DEnv();
+    }
 
     // Stop the background refill thread first so it does not touch the pool during teardown.
     if (refillThread_ != nullptr && refillThread_->joinable()) {
@@ -1154,10 +1161,15 @@ void UrmaResource::Clear()
         std::lock_guard<std::mutex> lock(jettyPoolMutex_);
         sendJettyPool_.Clear();
     }
+    device_ = nullptr;
+    isBonding_ = false;
     jettyPriority_ = 0;
     if (unsafeJettyCount != 0) {
         RetainUrmaProviderDependenciesUntilProcessExit(std::move(context_), std::move(jfce_), std::move(jfc_));
         providerCleanupDeferred_.store(true, std::memory_order_release);
+        if (packedSecondary_) {
+            secondaryCleanupDeferred_.store(true, std::memory_order_release);
+        }
         LOG(WARNING) << "Detected " << unsafeJettyCount
                      << " non-converged URMA Jetty resources during shutdown; defer Jetty/JFR/JFC/JFCE/context "
                         "cleanup and liburma unloading to process exit";
@@ -1211,13 +1223,17 @@ Status UrmaResource::ImportTargetJetty(const UrmaJfrInfo &remoteInfo, std::uniqu
     bondp_rjetty_t bondpRemoteJetty{};
     urma_rjetty_t remoteJetty{};
     RETURN_IF_NOT_OK(BuildRemoteJetty(remoteInfo, remoteJetty));
-    bondpRemoteJetty.base = remoteJetty;
-    bondpRemoteJetty.jetty = localJetty;
-    bondpRemoteJetty.base.flag.bs.has_drv_ext = 1;
+    auto *remote = &remoteJetty;
+    if (IsBonding()) {
+        bondpRemoteJetty.base = remoteJetty;
+        bondpRemoteJetty.jetty = localJetty;
+        bondpRemoteJetty.base.flag.bs.has_drv_ext = 1;
+        remote = &bondpRemoteJetty.base;
+    }
     Timer timer;
     METRIC_TIMER(metrics::KvMetricId::URMA_IMPORT_JFR);
     RETURN_IF_NOT_OK_PRINT_ERROR_MSG(
-        UrmaTargetJetty::Import(GetContext(), &(bondpRemoteJetty.base), GetUrmaToken(), targetJetty),
+        UrmaTargetJetty::Import(GetContext(), remote, GetUrmaToken(), targetJetty),
         FormatString("Failed to import target jetty, remoteInfo: %s", remoteInfo.ToString()));
     LOG_IF(INFO, timer.ElapsedMilliSecond() > 1)
         << "[URMA_CONNECT] Import target jetty elapsed = " << timer.ElapsedMilliSecond() << "ms"

@@ -71,6 +71,7 @@ cc_library(
     copts = ["-DUSE_URMA_MOCK"],
     deps = [
         "//src/datasystem/common/flags:ds_flags",
+        "//src/datasystem/common/rdma:packed_rails",
         "//src/datasystem/common/inject:common_inject",
         "//src/datasystem/common/log:common_log",
         "//src/datasystem/common/urma_mock:urma_abi_compat",

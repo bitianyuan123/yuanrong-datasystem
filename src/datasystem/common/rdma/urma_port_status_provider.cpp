@@ -83,9 +83,29 @@ Status DecodePortStatus(const bondp_query_port_status_out_t &statusOut, size_t o
     portStatus = std::move(decoded);
     return Status::OK();
 }
+
+Status QueryPhysicalPorts(void *physicalDevice, std::vector<UbPortStatus> &portStatus)
+{
+    urma_device_attr_t attr{};
+    auto rc = ds_urma_query_device(static_cast<urma_device_t *>(physicalDevice), &attr);
+    CHECK_FAIL_RETURN_STATUS(rc == URMA_SUCCESS, K_URMA_ERROR, "Physical URMA device query failed");
+    constexpr size_t capacity = std::extent_v<decltype(attr.port_attr)>;
+    CHECK_FAIL_RETURN_STATUS(attr.port_cnt > 0 && attr.port_cnt <= capacity, K_INVALID, "Invalid physical port count");
+    std::vector<UbPortStatus> decoded;
+    decoded.reserve(attr.port_cnt);
+    for (uint32_t i = 0; i < attr.port_cnt; ++i) {
+        const auto state = attr.port_attr[i].state;
+        CHECK_FAIL_RETURN_STATUS(state == URMA_PORT_DOWN || state == URMA_PORT_ACTIVE, K_NOT_READY,
+                                 "Physical URMA port state is not settled");
+        decoded.push_back({ i, state == URMA_PORT_ACTIVE ? UbPortState::GOOD : UbPortState::BAD });
+    }
+    portStatus = std::move(decoded);
+    return Status::OK();
+}
 }  // namespace
 
-UrmaPortStatusProvider::UrmaPortStatusProvider(void *urmaContext) : urmaContext_(urmaContext)
+UrmaPortStatusProvider::UrmaPortStatusProvider(void *urmaContext, void *physicalDevice)
+    : urmaContext_(urmaContext), physicalDevice_(physicalDevice)
 {
 }
 
@@ -93,11 +113,15 @@ Status UrmaPortStatusProvider::QueryPortStatus(std::vector<UbPortStatus> &portSt
 {
     CHECK_FAIL_RETURN_STATUS(urmaContext_ != nullptr, K_INVALID, "URMA context is null");
 
+    if (physicalDevice_ != nullptr) {
+        return QueryPhysicalPorts(physicalDevice_, portStatus);
+    }
     bondp_query_port_status_out_t statusOut{};
     urma_user_ctl_in_t in{ .addr = 0, .len = 0, .opcode = BONDP_USER_CTL_QUERY_PORT_STATUS };
     using OutputLength = decltype(urma_user_ctl_out_t{}.len);
-    urma_user_ctl_out_t out{ .addr = reinterpret_cast<uint64_t>(&statusOut),
-                             .len = static_cast<OutputLength>(sizeof(statusOut)) };
+    urma_user_ctl_out_t out{};
+    out.addr = reinterpret_cast<uint64_t>(&statusOut);
+    out.len = static_cast<OutputLength>(sizeof(statusOut));
     const auto ret = ds_urma_user_ctl(static_cast<urma_context_t *>(urmaContext_), &in, &out);
     if (ret != URMA_SUCCESS) {
         RETURN_STATUS(K_URMA_ERROR, FormatString("Failed to query URMA port status, ret = %d", ret));

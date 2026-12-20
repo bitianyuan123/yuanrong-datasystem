@@ -82,7 +82,7 @@ void FillRawSegContext(urma_target_seg_t *raw, MockContext *ctx)
     if (raw == nullptr || ctx == nullptr) {
         return;
     }
-    raw->seg.ubva.eid = StableMockDeviceEid();
+    raw->seg.ubva.eid = ctx->GetDevice()->GetEid();
     raw->seg.ubva.uasid = WireUasid(ctx->GetId());
 }
 
@@ -198,7 +198,7 @@ std::pair<urma_context_t *, MockContext *> MockUrmaBackend::CreateContextHandle(
     }
     raw->dev_type = 1;
     raw->uasid = WireUasid(ctxPtr->GetId());
-    raw->eid = StableMockDeviceEid();
+    raw->eid = dev->GetEid();
     {
         auto &t = Tables();
         std::lock_guard<std::mutex> tlk(t.mu);

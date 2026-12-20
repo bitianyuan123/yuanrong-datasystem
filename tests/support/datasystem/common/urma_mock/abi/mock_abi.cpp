@@ -204,6 +204,8 @@ urma_status_t ds_urma_mock_query_device(urma_device_t *device, urma_device_attr_
         return URMA_E_INVALID;
     }
     std::memset(attr, 0, sizeof(*attr));
+    attr->port_cnt = 1;
+    attr->port_attr[0].state = URMA_PORT_ACTIVE;
     attr->dev_type = K_MOCK_DEVICE_TYPE;
     attr->eid_cnt = K_MOCK_EID_COUNT;
     attr->max_jetty = K_MOCK_DEVICE_LIMIT;
@@ -231,13 +233,21 @@ urma_status_t ds_urma_mock_query_device(urma_device_t *device, urma_device_attr_
 
 urma_eid_info_t *ds_urma_mock_get_eid_list(urma_device_t *device, uint32_t *eid_count)
 {
-    (void)device;
+    auto &tables = datasystem::urma_mock::Tables();
+    std::lock_guard<std::mutex> lock(tables.mu);
+    auto dev = datasystem::urma_mock::FindMockObject(tables.dev, device);
+    if (dev == nullptr) {
+        if (eid_count) {
+            *eid_count = 0;
+        }
+        return nullptr;
+    }
     if (eid_count) {
         *eid_count = K_MOCK_EID_COUNT;
     }
     auto *out = new urma_eid_info_t{};
     std::memset(out, 0, sizeof(*out));
-    out->eid = datasystem::urma_mock::StableMockDeviceEid();
+    out->eid = dev->GetEid();
     out->eid_index = 0;
     return out;
 }
@@ -251,7 +261,9 @@ void ds_urma_mock_free_eid_list(urma_eid_info_t *eid_list)
 
 urma_context_t *ds_urma_mock_create_context(urma_device_t *device, uint32_t eid_index)
 {
-    (void)eid_index;
+    if (eid_index != 0) {
+        return nullptr;
+    }
     auto &backend = datasystem::urma_mock::MockUrmaBackend::Instance();
     auto &tables = datasystem::urma_mock::Tables();
     datasystem::urma_mock::MockDevice *dev = nullptr;
@@ -651,6 +663,9 @@ urma_jetty_t *ds_urma_mock_create_jetty(urma_context_t *context, urma_jetty_cfg_
         std::lock_guard<std::mutex> lock(tables.mu);
         auto it = tables.jfc.find(static_cast<urma_jfc_t *>(config->jfs_cfg.jfc));
         if (it != tables.jfc.end()) {
+            if (ctx->GetDevice()->IsPhysical() && it->second->LockContext().get() != ctx) {
+                return nullptr;
+            }
             sendJfc = it->second.get();
         }
     }

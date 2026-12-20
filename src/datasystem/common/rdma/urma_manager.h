@@ -32,6 +32,7 @@
 
 #include <bthread/mutex.h>
 
+#include "datasystem/common/rdma/packed_rails.h"
 #include "datasystem/common/rdma/urma_async_event_handler.h"
 #include "datasystem/common/rdma/urma_dlopen_util.h"
 
@@ -129,6 +130,21 @@ public:
     {
         return urmaResource_ == nullptr ? 0 : urmaResource_->GetMaxWriteSize();
     }
+
+    uint32_t PackedRailCount() const
+    {
+        return 1 + static_cast<uint32_t>(packedRails_.size());
+    }
+
+    UrmaManager &PackedRail(size_t index)
+    {
+        return index == 0 ? *this : *packedRails_.at(index - 1);
+    }
+
+    Status AddPackedHandshakes(const std::string &peer, UrmaHandshakeReqPb &req);
+    Status ExchangePackedHandshakes(const UrmaHandshakeReqPb &req, UrmaHandshakeRspPb &rsp);
+    Status FinalizePackedHandshakes(const UrmaHandshakeRspPb &rsp);
+    Status WaitGatherEvents(const std::vector<uint64_t> &keys);
 
     ~UrmaManager();
 
@@ -665,6 +681,11 @@ private:
     static Status ValidateConnectionOwnership(ConnectionOwnership ownership,
                                               const std::shared_ptr<UrmaConnection> *clientOwner);
     UrmaManager();
+    Status InitPackedRails(const HostPort &address);
+
+    bool packedSecondary_{ false };
+    std::vector<PackedDevice> packedDevices_;
+    std::vector<std::unique_ptr<UrmaManager>> packedRails_;
 
     /**
      * @brief Initialize urma.

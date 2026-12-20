@@ -66,7 +66,7 @@ urma_status_t ds_urma_modify_jetty(urma_jetty_t *jetty, urma_jetty_attr_t *attr)
 urma_target_seg_t *ds_urma_register_seg(urma_context_t *context, const urma_seg_cfg_t *config);
 int ds_urma_wait_jfc(urma_jfce_t *jfce, int max_events, int timeout_ms, urma_jfc_t **ev_jfc);
 int ds_urma_poll_jfc(urma_jfc_t *jfc, int max_cr, urma_cr_t *complete_records);
-#ifdef BONDP_HAS_DATAPATH_QUERY
+#if defined(BONDP_HAS_DATAPATH_QUERY) && !defined(DS_URMA_PHYSICAL_ONLY)
 bondp_port_id_t ds_bondp_get_cr_local_port_id(const urma_cr_t *cr);
 #endif
 void ds_urma_ack_jfc(urma_jfc_t **ev_jfc, uint32_t *ack_cnt, int num);

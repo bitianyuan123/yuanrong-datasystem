@@ -575,6 +575,8 @@ struct urma_dev_cap {
 };
 typedef struct urma_dev_cap urma_dev_cap_t;
 
+enum urma_port_state { URMA_PORT_DOWN = 1, URMA_PORT_INIT = 2, URMA_PORT_ACTIVE = 4 };
+
 struct urma_device_attr {
     int dev_type;
     int eid_cnt;
@@ -589,6 +591,10 @@ struct urma_device_attr {
     int max_inline_data;
     int max_seg_cnt;
     int page_size;
+    uint8_t port_cnt;
+    struct {
+        urma_port_state state;
+    } port_attr[1];
 };
 typedef struct urma_device_attr urma_device_attr_t;
 

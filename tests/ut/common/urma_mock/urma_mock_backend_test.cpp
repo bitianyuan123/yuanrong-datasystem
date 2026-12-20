@@ -18,7 +18,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
+#include <cstdlib>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -89,6 +91,119 @@ TEST_F(UrmaMockBackendTest, InitAndDeviceList)
     auto devs = datasystem::urma_mock::MockUrmaBackend::Instance().GetDevices();
     ASSERT_EQ(devs.size(), 1u);
     EXPECT_EQ(devs[0]->GetName(), "bonding_mock0");
+}
+
+TEST_F(UrmaMockBackendTest, IndependentDevicesShareBytesButNotRegistrationOrCompletionQueues)
+{
+    auto &backend = datasystem::urma_mock::MockUrmaBackend::Instance();
+    backend.Cleanup();
+    constexpr char variable[] = "DS_HISPARSE_UDMA_RAILS";
+    const auto *before = std::getenv(variable);
+    const std::string saved = before ? before : "";
+    ASSERT_EQ(setenv(variable, "udma2:0,udma5:0", 1), 0);
+    const bool ready = backend.Init();
+    ASSERT_EQ(before ? setenv(variable, saved.c_str(), 1) : unsetenv(variable), 0);
+    ASSERT_TRUE(ready);
+
+    struct Rail {
+        urma_context_t *ctx;
+        urma_jfc_t *cq;
+        urma_jetty_t *jetty;
+        urma_target_jetty_t *peer;
+        urma_target_seg_t *target;
+        urma_target_seg_t *source;
+    };
+    std::array<Rail, 2> rails{};
+    const auto bytes = static_cast<size_t>(getpagesize());
+    auto *window = static_cast<unsigned char *>(
+        ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    ASSERT_NE(window, MAP_FAILED);
+    for (size_t i = 0; i < rails.size(); ++i) {
+        auto &rail = rails[i];
+        auto *dev = backend.GetDeviceByName(i == 0 ? "udma2" : "udma5");
+        ASSERT_NE(dev, nullptr);
+        auto *raw = dev->GetPrivRawDev();
+        rail.ctx = ds_urma_mock_create_context(raw, 0);
+        ASSERT_NE(rail.ctx, nullptr);
+        uint32_t count = 0;
+        auto *eids = ds_urma_mock_get_eid_list(raw, &count);
+        ASSERT_EQ(count, 1u);
+        ASSERT_NE(eids, nullptr);
+        EXPECT_EQ(std::memcmp(eids->eid.raw, rail.ctx->eid.raw, URMA_EID_SIZE), 0);
+        ds_urma_mock_free_eid_list(eids);
+        rail.cq = ds_urma_mock_create_jfc(rail.ctx, nullptr);
+        ASSERT_NE(rail.cq, nullptr);
+        urma_jetty_cfg_t cfg{};
+        cfg.jfs_cfg.jfc = rail.cq;
+        rail.jetty = ds_urma_mock_create_jetty(rail.ctx, &cfg);
+        ASSERT_NE(rail.jetty, nullptr);
+        urma_seg_cfg_t seg{};
+        seg.len = bytes;
+        seg.va = reinterpret_cast<uint64_t>(window);
+        seg.token_value.value = 123;
+        rail.target = ds_urma_mock_register_seg(rail.ctx, &seg);
+        ASSERT_NE(rail.target, nullptr);
+        EXPECT_EQ(std::memcmp(rail.ctx->eid.raw, rail.target->seg.ubva.eid.raw, URMA_EID_SIZE), 0);
+        if (i == 0) {
+            std::memset(window, 0xaa, bytes);
+        }
+        EXPECT_EQ(window[0], 0xaa);
+        seg.va = 0;
+        seg.token_value.value = 124 + i;
+        rail.source = ds_urma_mock_register_seg(rail.ctx, &seg);
+        ASSERT_NE(rail.source, nullptr);
+        std::memset(rail.source->seg.priv, 10 + i, bytes);
+        urma_token_t token{};
+        token.value = 123;
+        urma_rjetty_t peer{};
+        rail.peer = ds_urma_mock_import_jetty(rail.ctx, &peer, &token);
+        ASSERT_NE(rail.peer, nullptr);
+    }
+    EXPECT_NE(std::memcmp(rails[0].ctx->eid.raw, rails[1].ctx->eid.raw, URMA_EID_SIZE), 0);
+    for (size_t i = 0; i < rails.size(); ++i) {
+        auto &rail = rails[i];
+        std::array<urma_jfs_wr_t, 2> work{};
+        urma_sge_t src[2]{};
+        urma_sge_t dst[2]{};
+        for (size_t j = 0; j < work.size(); ++j) {
+            src[j].addr = reinterpret_cast<uint64_t>(rail.source->seg.priv) + 2 * j;
+            src[j].len = 1;
+            src[j].tseg = rail.source;
+            dst[j].addr = reinterpret_cast<uint64_t>(window) + 1 + 4 * i + 2 * j;
+            dst[j].len = 2;
+            dst[j].tseg = rail.target;
+            work[j].opcode = URMA_OPC_WRITE;
+            work[j].tjetty = rail.peer;
+            work[j].user_ctx = j + 1;
+            work[j].rw.src = { src, 2 };
+            work[j].rw.dst = { dst + j, 1 };
+        }
+        work[0].next = &work[1];
+        urma_jfs_wr_t *bad = nullptr;
+        src[0].tseg = rails[1 - i].source;
+        ASSERT_EQ(ds_urma_mock_post_jetty_send_wr(rail.jetty, work.data(), &bad), URMA_E_INVALID);
+        EXPECT_EQ(bad, &work[0]);
+        src[0].tseg = rail.source;
+        ASSERT_EQ(ds_urma_mock_post_jetty_send_wr(rail.jetty, work.data(), &bad), URMA_SUCCESS);
+        EXPECT_EQ(bad, nullptr);
+    }
+    for (auto &rail : rails) {
+        urma_cr_t cr[3]{};
+        ASSERT_EQ(ds_urma_mock_poll_jfc(rail.cq, 3, cr), 2);
+        EXPECT_EQ(cr[0].user_ctx, 1u);
+        EXPECT_EQ(cr[1].user_ctx, 2u);
+        EXPECT_EQ(cr[0].local_id, rail.jetty->jetty_id.id);
+        EXPECT_EQ(cr[1].local_id, rail.jetty->jetty_id.id);
+        EXPECT_EQ(ds_urma_mock_unimport_jetty(rail.peer), URMA_SUCCESS);
+        EXPECT_EQ(ds_urma_mock_unregister_seg(rail.source), URMA_SUCCESS);
+        EXPECT_EQ(ds_urma_mock_unregister_seg(rail.target), URMA_SUCCESS);
+        EXPECT_EQ(ds_urma_mock_delete_jetty(rail.jetty), URMA_SUCCESS);
+        EXPECT_EQ(ds_urma_mock_delete_jfc(rail.cq), URMA_SUCCESS);
+        EXPECT_EQ(ds_urma_mock_delete_context(rail.ctx), URMA_SUCCESS);
+    }
+    const unsigned char expected[] = { 0xaa, 10, 10, 10, 10, 11, 11, 11, 11, 0xaa };
+    EXPECT_EQ(std::memcmp(window, expected, sizeof(expected)), 0);
+    EXPECT_EQ(::munmap(window, bytes), 0);
 }
 
 TEST_F(UrmaMockBackendTest, QueryDeviceFillsReasonableCaps)

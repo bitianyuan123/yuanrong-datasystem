@@ -15,7 +15,7 @@
  */
 
 #include "datasystem/worker/object_cache/packed_intervals.h"
-#include "datasystem/worker/object_cache/packed_gather.h"
+#include "datasystem/worker/object_cache/packed_multirail.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -34,6 +34,140 @@ namespace datasystem {
 namespace test {
 namespace {
 namespace packed = object_cache::packed;
+TEST(PackedIntervalsTest, DeviceSelectionRequiresNamedDistinctPhysicalPorts)
+{
+    std::vector<PackedDevice> devices;
+    ASSERT_TRUE(ParsePackedDevices("", devices));
+    EXPECT_TRUE(devices.empty());
+    ASSERT_TRUE(ParsePackedDevices("udma2:0,udma5:17", devices));
+    ASSERT_EQ(devices.size(), 2u);
+    EXPECT_EQ(devices[1].name, "udma5");
+    EXPECT_EQ(devices[1].eid, 17);
+    for (auto invalid : { "udma2", "udma2:", ":1", "udma2:2147483648", "udma2:-1", "udma2:0,",
+                          ",udma2:0", "udma2:1:0", "bonding_dev_0:1", "udma2:0,udma2:1", "udma2:0, udma5:0",
+                          "a:0,b:0,c:0,d:0,e:0" }) {
+        EXPECT_FALSE(ParsePackedDevices(invalid, devices)) << invalid;
+        EXPECT_EQ(devices.size(), 2u);
+    }
+    using Bytes = std::vector<uint64_t>;
+    EXPECT_TRUE(ValidPackedRailBytes(Bytes{}, 0, 99));
+    EXPECT_TRUE(ValidPackedRailBytes(Bytes{ 0, 99 }, 2, 99));
+    EXPECT_FALSE(ValidPackedRailBytes(Bytes{}, 2, 99));
+    EXPECT_FALSE(ValidPackedRailBytes(Bytes{ 99, 0 }, 0, 99));
+    EXPECT_FALSE(ValidPackedRailBytes(Bytes{ 1, UINT64_MAX }, 2, 0));
+    EXPECT_FALSE(ValidPackedRailBytes(Bytes{ 1, 2 }, 2, 4));
+}
+
+TEST(PackedIntervalsTest, C4TwoPhysicalQueuesPreserveValueAndScale)
+{
+    std::vector<LocalSgeInfo> spans;
+    for (uint64_t i = 0; i < 32; ++i) {
+        spans.push_back({ 4096, 65536, 4096 + i * 1024, 32, 576, 0 });
+        spans.push_back({ 4096, 65536, 4096 + i * 1024, 800, 8, 0 });
+    }
+    packed::RailPlans plans;
+    ASSERT_TRUE(packed::PlanRails(spans, { 4, 8, 1, 65536 }, 18688, 2, 8192, 0, plans).IsOk());
+    std::string order;
+    auto post = [&](size_t rail, const packed::RailPost &group, std::vector<uint64_t> &events) {
+        order += static_cast<char>('A' + rail);
+        EXPECT_EQ(group.offset, rail * 9344u);
+        EXPECT_EQ(group.spans.size(), 32u);
+        for (size_t i = 0; i < group.spans.size(); ++i) {
+            const auto &expected = spans[rail * 32 + i];
+            EXPECT_EQ(group.spans[i].sgeAddr, expected.sgeAddr);
+            EXPECT_EQ(group.spans[i].readOffset, expected.readOffset);
+            EXPECT_EQ(group.spans[i].writeSize, expected.writeSize);
+        }
+        events = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        return Status::OK();
+    };
+    auto wait = [&](size_t rail, std::vector<uint64_t> &events) {
+        EXPECT_EQ(events.size(), 8u);
+        order += static_cast<char>('a' + rail);
+        return Status::OK();
+    };
+    ASSERT_TRUE(packed::SubmitRailWaves(plans, post, wait).IsOk());
+    EXPECT_EQ(order, "ABab");
+    EXPECT_EQ(plans[0].bytes, 9344u);
+    EXPECT_EQ(plans[1].bytes, 9344u);
+    ASSERT_TRUE(packed::PlanRails(spans, { 4, 8, 1, 65536 }, 18688, 2, 20000, 1, plans).IsOk());
+    EXPECT_EQ(plans[0].bytes, 0u);
+    EXPECT_EQ(plans[1].bytes, 18688u);
+    EXPECT_EQ(plans[1].posts.size(), 2u);
+}
+
+TEST(PackedIntervalsTest, RailCutsAndWrLimitsDoNotCopyHolesOrOverwriteNeighbours)
+{
+    for (size_t ports = 1; ports <= 4; ++ports) {
+        for (size_t size = 1; size < 100; ++size) {
+            std::vector<LocalSgeInfo> spans;
+            std::vector<uint64_t> source;
+            for (uint64_t i = 0; i < size; ++i) {
+                uint64_t n = 1 + (size * 29 + i * 7) % 113;
+                spans.push_back({ 32, 32768, 32, 256 * i, n, 0 });
+                for (uint64_t j = 0; j < n; ++j) {
+                    source.push_back(256 * i + j);
+                }
+            }
+            packed::RailPlans plans;
+            ASSERT_TRUE(packed::PlanRails(spans, { 3, 2, 1, 64 }, source.size(), ports, 1, ports - 1, plans).IsOk());
+            std::vector<uint64_t> dest(source.size(), UINT64_MAX);
+            for (const auto &rail : plans) {
+                size_t bytes = 0;
+                for (const auto &post : rail.posts) {
+                    ASSERT_LE(post.spans.size(), 6u);
+                    auto offset = post.offset;
+                    size_t wr = 0;
+                    for (size_t k = 0; k < post.spans.size(); ++k) {
+                        const auto &span = post.spans[k];
+                        wr = (k % 3 ? wr : 0) + span.writeSize;
+                        ASSERT_LE(wr, 64u);
+                        bytes += span.writeSize;
+                        for (uint64_t j = 0; j < span.writeSize; ++j) {
+                            ASSERT_LT(offset, dest.size());
+                            ASSERT_EQ(dest[offset], UINT64_MAX);
+                            dest[offset++] = span.readOffset + j;
+                        }
+                    }
+                }
+                EXPECT_EQ(bytes, rail.bytes);
+            }
+            EXPECT_EQ(dest, source);
+        }
+    }
+}
+
+TEST(PackedIntervalsTest, DrainEverySubmittedRailAndStopAtFirstFailedWave)
+{
+    const std::vector<LocalSgeInfo> spans{ { 4096, 256, 4096, 0, 81, 0 } };
+    packed::RailPlans plans;
+    const packed::GatherLimits limits{ 1, 1, 1, 12 };
+    EXPECT_TRUE(packed::PlanRails(spans, limits, 81, 0, 1, 0, plans).IsError());
+    EXPECT_TRUE(packed::PlanRails(spans, limits, 80, 3, 1, 0, plans).IsError());
+    EXPECT_TRUE(packed::PlanRails(spans, limits, 81, 3, 0, 0, plans).IsError());
+    ASSERT_TRUE(packed::PlanRails(spans, limits, 81, 3, 1, 0, plans).IsOk());
+    for (int failure = 0; failure < 4; ++failure) {
+        std::string log;
+        auto post = [&](size_t id, const packed::RailPost &, std::vector<uint64_t> &keys) {
+            log += static_cast<char>('A' + id);
+            EXPECT_TRUE(keys.empty());
+            if (failure == 1 && id == 1) {
+                return Status(K_URMA_ERROR, "rejected");
+            }
+            keys.push_back(7);
+            return failure == 2 && id == 1 ? Status(K_URMA_ERROR, "accepted prefix") : Status::OK();
+        };
+        auto wait = [&](size_t id, std::vector<uint64_t> &keys) {
+            log += static_cast<char>('a' + id);
+            EXPECT_EQ(keys, std::vector<uint64_t>{ 7 });
+            return failure == 3 && id == 0 ? Status(K_URMA_WAIT_TIMEOUT, "unknown") : Status::OK();
+        };
+        EXPECT_EQ(packed::SubmitRailWaves(plans, post, wait).IsError(), failure != 0);
+        std::vector<std::string> expected{ "ABCabcABCabcABCabc", "ABa", "ABab", "ABCabc" };
+        EXPECT_EQ(log, expected[failure]);
+    }
+}
+
 
 struct PackedRequest {
     std::vector<std::string> keys;
