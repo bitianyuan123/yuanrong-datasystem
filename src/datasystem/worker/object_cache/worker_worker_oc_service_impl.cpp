@@ -46,6 +46,7 @@
 #include "datasystem/common/object_cache/provider_ub_failure_detail.h"
 #include "datasystem/common/object_cache/urma_fallback_tcp_limiter.h"
 #include "datasystem/common/object_cache/hixl_object_info.h"
+#include "datasystem/common/iam/tenant_auth_manager.h"
 #include "datasystem/common/object_cache/hixl_source_table.h"
 #include "datasystem/common/object_cache/ub_health_summary_codec.h"
 #include "datasystem/common/object_cache/shm_guard.h"
@@ -1083,10 +1084,7 @@ Status WorkerWorkerOCServiceImpl::ReadAppendObject(const GetObjectRemoteReqPb &r
         RETURN_STATUS(K_NOT_SUPPORTED, "Append reads require the primary Worker and standard TCP or UB");
     }
     WorkerOcServiceAppendImpl::LocalRead read;
-    {
-        Raii unlock([&lockedEntry] { lockedEntry.RUnlock(); });
-        RETURN_IF_NOT_OK(WorkerOcServiceAppendImpl::ReadLocalAppendLocked(req.object_key(), lockedEntry, read));
-    }
+    RETURN_IF_NOT_OK(ocClientWorkerSvc_->appendProc_->ReadAppendAndUnlock(req.object_key(), lockedEntry, read));
     const auto &snapshot = *read.snapshot;
     RETURN_IF_NOT_OK(WorkerOcServiceAppendImpl::PrepareRemoteRead(snapshot, req, rsp, payload,
                                                                  batch && batch->IsUrmaTcpFallback()));
@@ -1172,7 +1170,7 @@ Status WorkerWorkerOCServiceImpl::GetObjectRemoteImpl(const GetObjectRemoteReqPb
         }
         RETURN_IF_NOT_OK(ReadAppendObject(req, rsp, outPayload, batchRh2dContext, *safeEntry,
                                           reader == nullptr && batchPtr == nullptr));
-        if (fromClientRead) {
+        if (req.try_lock() && fromClientRead) {
             pendingHit = HitSource::kMemory;
         }
         return Status::OK();
@@ -1224,6 +1222,7 @@ Status WorkerWorkerOCServiceImpl::FillHixlReadLocation(const std::string &object
                                                        SafeObjType &entry, GetObjectRemoteRspPb &rsp)
 {
     const bool validReader = !reader.client_id().empty() && reader.physical_device_id() >= 0;
+    RETURN_IF_NOT_OK(transfer::CheckHixlTenant(TenantAuthManager::ExtractTenantId(objectKey)));
     CHECK_FAIL_RETURN_STATUS(transfer::WorkerHixlRequested() && validReader, K_NOT_SUPPORTED, "Invalid HIXL reader");
     if (writeLocked && entry->IsSpilled()) {
         ReadObjectKV kv(ReadKey(objectKey), entry);
@@ -1279,11 +1278,10 @@ Status WorkerWorkerOCServiceImpl::QueryObjectInfo(const QueryObjectInfoReqPb &re
 {
     ScopedRequestContext ctx;
     CHECK_FAIL_RETURN_STATUS(!req.object_keys().empty(), K_INVALID, "Object info query is empty");
-    auto &objects = *ocClientWorkerSvc_->objectTable_;
     rsp.mutable_results()->Reserve(req.object_keys_size());
     for (const auto &key : req.object_keys()) {
         WorkerOcServiceAppendImpl::LocalRead read;
-        const auto rc = WorkerOcServiceAppendImpl::ReadLocalAppend(objects, key, read, true);
+        const auto rc = ocClientWorkerSvc_->appendProc_->ReadLocalSize(key, read);
         auto &result = *rsp.add_results();
         if (rc.IsOk()) {
             result.set_data_size(read.dataSize);

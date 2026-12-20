@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "datasystem/common/device/device_resource_manager.h"
+#include "datasystem/common/flags/common_flags.h"
 #include "datasystem/common/inject/inject_point.h"
 #include "datasystem/common/util/raii.h"
 #include "datasystem/common/util/wait_post.h"
@@ -110,7 +111,7 @@ TEST_F(MemMgrBaseTest, ExternalHostBackingSplitsCapacityAndReleasesEachAllocatio
     std::shared_ptr<memory::ArenaGroup> group;
     EXPECT_EQ(allocator->CreateArenaGroup(15 * MB, group).GetCode(), K_INVALID);
     EXPECT_TRUE(sizes->empty());
-    DS_ASSERT_OK(allocator->CreateArenaGroup("tenant", 16 * MB, group));
+    DS_ASSERT_OK(allocator->CreateArenaGroup(DEFAULT_TENANT_ID, 16 * MB, group));
     EXPECT_EQ(*sizes, (std::vector<size_t>{ 8 * MB, 8 * MB }));
     const auto fds = group->GetAllFds();
     ASSERT_EQ(fds.size(), 2u);
@@ -120,9 +121,9 @@ TEST_F(MemMgrBaseTest, ExternalHostBackingSplitsCapacityAndReleasesEachAllocatio
     {
         auto owner = std::make_shared<ShmOwner>();
         ShmUnit slice, standalone;
-        DS_ASSERT_OK(owner->AllocateMemory("tenant", 4096, false));
+        DS_ASSERT_OK(owner->AllocateMemory(DEFAULT_TENANT_ID, 4096, false));
         DS_ASSERT_OK(owner->DistributeMemory(32, slice));
-        DS_ASSERT_OK(standalone.AllocateMemory("tenant", 32, false));
+        DS_ASSERT_OK(standalone.AllocateMemory(DEFAULT_TENANT_ID, 32, false));
         EXPECT_EQ(owner->GetDeviceId(), 5);
         EXPECT_EQ(slice.GetDeviceId(), owner->GetDeviceId());
         EXPECT_EQ(standalone.GetDeviceId(), 2);
@@ -172,6 +173,29 @@ TEST_F(MemMgrBaseTest, OnlyDefaultExternalHostPoolSkipsIdleRelease)
     allocator->Shutdown();
     EXPECT_EQ(*releases, 2u);
 }
+
+#ifdef USE_URMA
+TEST_F(MemMgrBaseTest, WholeArenaUrmaKeepsDefaultHostPoolWhenIdle)
+{
+    auto *allocator = Allocator::Instance();
+    DS_ASSERT_OK(allocator->Init(16 * MB));
+    DS_ASSERT_OK(inject::Set(EXPIRE_INJECT, "return(0)"));
+    ShmUnit unit;
+    DS_ASSERT_OK(unit.AllocateMemory(DEFAULT_TENANT_ID, 1, false));
+
+    // Exercise the idle-release policy without registering memory on a device.
+    Raii restore([enabled = FLAGS_enable_urma, whole = FLAGS_urma_register_whole_arena] {
+        FLAGS_enable_urma = enabled;
+        FLAGS_urma_register_whole_arena = whole;
+    });
+    FLAGS_enable_urma = true;
+    FLAGS_urma_register_whole_arena = true;
+    DS_ASSERT_OK(unit.FreeMemory());
+    EXPECT_EQ(allocator->GetMemoryUsage(), 0u);
+    EXPECT_TRUE(allocator->GetAllExpiredFds().empty());
+    EXPECT_EQ(inject::GetExecuteCount(EXPIRE_INJECT), 0u);
+}
+#endif
 
 TEST_F(MemMgrBaseTest, DefaultPosixHostPoolStillExpiresWhenIdle)
 {
