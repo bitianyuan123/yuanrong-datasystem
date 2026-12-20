@@ -97,6 +97,7 @@ struct GetParam {
     int64_t ubGetObjMetaElapsedMs = 0;  // Time spent by UB Get pre-fetching object metadata before Get.
     AccessTransportKind *actualTransportKind = nullptr;  // Actual request transport after UB/TCP resolution.
     const void *ubPreAllocHandle = nullptr;  // Pre-allocated UB handle (type-erased, non-owning).
+    bool packedIntervals = false;
 };
 
 struct PiplnRh2dParam {

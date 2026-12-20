@@ -3072,7 +3072,6 @@ Status BuildPackedRead(const std::vector<ReadParam> &intervals, std::vector<std:
         total += part.size;
         sizes.back() += part.size;
     }
-    CHECK_FAIL_RETURN_STATUS(keys.size() < intervals.size(), K_INVALID, "Packed read needs a multi-interval object");
     return Status::OK();
 }
 
@@ -3124,6 +3123,7 @@ Status ObjectClientImpl::ReadPackedIntervals(const std::vector<ReadParam> &inter
     CHECK_FAIL_RETURN_STATUS(!workerApi->isUseStandbyWorker_, K_NOT_SUPPORTED,
                              "Packed intervals cannot use a standby worker");
     GetParam params{ .objectKeys = keys, .subTimeoutMs = 0, .readParams = intervals, .queryL2Cache = false };
+    params.packedIntervals = true;
     GetRspPb rsp;
     std::vector<RpcMessage> payloads;
     uint32_t version = 0;

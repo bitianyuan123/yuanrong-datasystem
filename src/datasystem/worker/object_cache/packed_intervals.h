@@ -128,12 +128,10 @@ struct Source {
     uint64_t meta = 0;
 };
 
-inline Status Pin(ObjectTable &table, const std::string &key, const Group &group, uint64_t version, bool latch,
+inline Status Pin(const std::shared_ptr<SafeObjType> &entry, const Group &group, uint64_t version, bool latch,
                   Source &source)
 {
-    std::shared_ptr<SafeObjType> entry;
-    auto found = table.Get(key, entry);
-    CHECK_FAIL_RETURN_STATUS(found.IsOk() && entry, K_WORKER_PULL_OBJECT_NOT_FOUND, "Packed source not resident");
+    CHECK_FAIL_RETURN_STATUS(entry, K_WORKER_PULL_OBJECT_NOT_FOUND, "Packed source not resident");
     RETURN_IF_NOT_OK(entry->TryRLock());
     Raii release([&entry] { entry->RUnlock(); });
     auto *object = entry->Get();
@@ -154,6 +152,12 @@ inline Status Pin(ObjectTable &table, const std::string &key, const Group &group
         RETURN_IF_NOT_OK(source.guard->TryRLatch());
     }
     return Status::OK();
+}
+
+inline Status Pin(ObjectTable &table, const std::string &key, const Group &group, uint64_t version, bool latch,
+                  Source &source)
+{
+    return Pin(table.FindIfPresent(key), group, version, latch, source);
 }
 
 template <typename Values>

@@ -255,6 +255,13 @@ public:
      */
     Status Get(const KeyType &key, std::shared_ptr<SafeObjType> &safeObjPtr) const;
 
+    // A cache miss is expected when probing the local table before a remote read.
+    std::shared_ptr<SafeObjType> FindIfPresent(const KeyType &key) const
+    {
+        typename TbbTable::const_accessor accessor;
+        return tbbTable_.find(accessor, key) ? accessor->second : nullptr;
+    }
+
     /**
      * @brief A lighter-weight version of Get, but does not return the object, it only checks if it exists or not.
      * @param[in] key The key for identifying the object.

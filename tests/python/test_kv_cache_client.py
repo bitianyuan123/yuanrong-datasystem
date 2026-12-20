@@ -224,6 +224,30 @@ class TestReadIntervalBatches(unittest.TestCase):
         self.assertEqual(native.call_count, 2)
         self.client._client.ReadIntervals.assert_not_called()
 
+    def test_explicit_packed_singletons_are_scoped_and_never_retry_legacy(self):
+        native = self.client._client
+        self.client.set_packed_intervals(True)
+        with patch.dict("os.environ", HISPARSE_PACKED_SINGLETONS="1"):
+            store = HiSparseStore(self.client, 128, packed_intervals=True, integrity_mode="standard", profile=True)
+        self.assertFalse(self.client.packed_singletons)
+        self.assertTrue(store._reader.packed_singletons)
+        key = "hs1." + "1" * 64 + ".m.data3." + "a" * 64 + ".128." + "b" * 64
+        items = [(key, 7, 2)]
+        native.ReadPackedIntervals.return_value = self.status, [self.native_buffer(b"ok")]
+        result = store._reader.read_intervals(items)
+        self.assertEqual(bytes(result.compact_view(0, 1)), b"ok")
+        native.ReadPackedIntervals.assert_called_once_with(items)
+        self.assertEqual(store._reader.read_intervals([]).native_calls, 0)
+        self.status.is_error.return_value = True
+        self.status.to_string.return_value = "worker missing interval acknowledgement"
+        with self.assertRaises(RuntimeError):
+            store._reader.read_intervals(items)
+        with self.assertRaises(ValueError):
+            store._reader.read_intervals([("ordinary", 0, 1)])
+        with self.assertRaises(ValueError):
+            self.client.set_packed_intervals(False, singletons=True)
+        native.ReadIntervals.assert_not_called()
+
     def test_packed_requires_binding_but_preserves_ordinary_single_range_calls(self):
         native = self.client._client
         native.ReadPackedIntervals = None
@@ -381,6 +405,17 @@ class TestKVClientMethods(unittest.TestCase):
                 for lease in leases:
                     lease.release()
             self.assertEqual(store.window_used, 0)
+            with patch.dict("os.environ", HISPARSE_PACKED_SINGLETONS="1"):
+                single = HiSparseStore(reader, 1 << 20, integrity_mode="standard", profile=True, **opts)
+            leases, stats = single.acquire_sparse_reads([(ref, ((7, 11),)) for ref in refs])
+            try:
+                self.assertEqual([bytes(lease.view) for lease in leases], [page[7:18] for page in pages])
+                self.assertEqual(stats["native_calls"], 1)
+                self.assertEqual(single.profile_snapshot()["read_packed_singleton_calls"], 1)
+            finally:
+                for lease in leases:
+                    lease.release()
+            self.assertEqual(single.window_used, 0)
             fragments = tuple((2 * i, 1) for i in range(259))
             leases, stats = store.acquire_sparse_reads([(refs[0], fragments)])
             with leases[0] as lease:

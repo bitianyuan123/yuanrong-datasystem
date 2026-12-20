@@ -88,6 +88,7 @@ DS_DECLARE_bool(authorization_enable);
 DS_DECLARE_bool(enable_data_replication);
 DS_DECLARE_uint32(data_migrate_rate_limit_mb);
 DS_DEFINE_uint32(hisparse_owner_hint_entries, 0, "Indexed memory object owner slots per Get service, 0 disables.");
+DS_DEFINE_uint32(hisparse_owner_hint_ways, 4, "Owner hints per set (1..4), 1 restores direct mapping.");
 DS_DEFINE_uint32(hisparse_owner_hint_ttl_ms, 10000, "Fixed lifetime of owner hints, at most 60000 ms.");
 DS_DEFINE_uint32(packed_read_parallelism, 1, "Maximum concurrent owner groups per packed read, capped at 8.");
 DS_DEFINE_bool(hisparse_owner_hint_trace, false, "Log aggregate interval owner hint counts per request.");
@@ -124,7 +125,8 @@ WorkerOcServiceGetImpl::WorkerOcServiceGetImpl(WorkerOcServiceCrudParam &initPar
 {
     if (FLAGS_hisparse_owner_hint_entries && FLAGS_hisparse_owner_hint_ttl_ms) {
         ownerHints_ = std::make_shared<IntervalOwnerTable>(FLAGS_hisparse_owner_hint_entries,
-                                                          FLAGS_hisparse_owner_hint_ttl_ms);
+                                                          FLAGS_hisparse_owner_hint_ttl_ms,
+                                                          FLAGS_hisparse_owner_hint_ways);
     }
     remoteGetThreadPool_ = std::make_unique<ThreadPool>(1, FLAGS_rpc_thread_num, "RemoteGetThreadPool");
     workerBatchQueryMetaThreadPool_ = std::make_unique<ThreadPool>(1, FLAGS_rpc_thread_num, "BatchQureyMeta");
@@ -262,7 +264,22 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
                                           const std::vector<packed::Group> &groups, std::vector<RpcMessage> &output,
                                           bool allowHints)
 {
-    std::vector<IntervalOwnerTable::Value> directory(keys.size());
+    struct RouteEntry {
+        IntervalOwnerTable::Value info;
+        bool hinted = false;
+    };
+    const bool trace = FLAGS_hisparse_owner_hint_trace;
+    auto timestamp = [trace]() -> int64_t {
+        if (!trace) {
+            return 0;
+        }
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    int64_t localNs = 0;
+    int64_t hintNs = 0;
+    int64_t queryNs = 0;
+    std::vector<RouteEntry> directory(keys.size());
     std::unordered_map<std::string_view, int> missing;
     std::vector<std::string> cold;
     size_t hits = 0;
@@ -270,19 +287,27 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
         if (!allowHints && output[i].Size()) {
             continue;
         }
-        packed::Source src;
-        auto rc = packed::Pin(*objectTable_, keys[i], groups[i], 0, ShmEnable(), src);
-        if (rc.IsOk()) {
-            RETURN_IF_NOT_OK(packed::Copy(src, groups[i], req.read_offset_list(), req.read_size_list(), output[i]));
-            continue;
+        const auto started = timestamp();
+        if (auto entry = objectTable_->FindIfPresent(keys[i])) {
+            packed::Source src;
+            auto rc = packed::Pin(entry, groups[i], 0, ShmEnable(), src);
+            if (rc.IsOk()) {
+                RETURN_IF_NOT_OK(packed::Copy(src, groups[i], req.read_offset_list(), req.read_size_list(), output[i]));
+                localNs += timestamp() - started;
+                continue;
+            }
+            if (rc.GetCode() != K_WORKER_PULL_OBJECT_NOT_FOUND) {
+                return rc;
+            }
         }
-        if (rc.GetCode() != K_WORKER_PULL_OBJECT_NOT_FOUND) {
-            return rc;
-        }
+        const auto probed = timestamp();
+        localNs += probed - started;
         if (ownerHints_ && allowHints) {
-            directory[i] = ownerHints_->Find(keys[i], 0, groups[i].bytes);
+            directory[i].info = ownerHints_->Find(keys[i], 0, groups[i].bytes);
+            hintNs += timestamp() - probed;
         }
-        if (directory[i]) {
+        if (directory[i].info) {
+            directory[i].hinted = true;
             ++hits;
         } else {
             if (cold.empty()) {
@@ -295,38 +320,45 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
     }
     if (!cold.empty()) {
         QueryMetadataFromMasterResult query;
+        const auto started = timestamp();
         RETURN_IF_NOT_OK(QueryMetadataFromMaster(cold, 0, query, false, true, true));
+        queryNs = timestamp() - started;
         for (auto &info : query.queryMetas) {
             auto it = missing.find(info.meta().object_key());
-            CHECK_FAIL_RETURN_STATUS(it != missing.end() && !directory[it->second], K_RUNTIME_ERROR,
+            CHECK_FAIL_RETURN_STATUS(it != missing.end() && !directory[it->second].info, K_RUNTIME_ERROR,
                                      "Unexpected packed metadata");
-            directory[it->second] = std::make_shared<const master::QueryMetaInfoPb>(std::move(info));
+            directory[it->second].info = std::make_shared<const master::QueryMetaInfoPb>(std::move(info));
         }
     }
     struct Owner {
         std::vector<int> indices;
         bool refresh = false;
     };
+    const auto routeStart = timestamp();
     std::map<std::string, Owner> routes;
+    const auto local = (hits || !cold.empty()) ? localAddress_.ToString() : std::string{};
     for (int i = 0; i < req.object_keys_size(); ++i) {
-        if (!directory[i]) {
+        if (!directory[i].info) {
             CHECK_FAIL_RETURN_STATUS(output[i].Size() == groups[i].bytes, K_NOT_FOUND, "Packed source unavailable");
             continue;
         }
-        const auto &info = *directory[i];
+        const auto &info = *directory[i].info;
         const auto &meta = info.meta();
         const auto &address = info.address().empty() ? meta.primary_address() : info.address();
         CHECK_FAIL_RETURN_STATUS(meta.version() && groups[i].objectSize == meta.data_size()
                                      && meta.config().write_mode() == static_cast<uint32_t>(WriteMode::NONE_L2_CACHE)
-                                     && !info.payload_indexs_size() && !address.empty() && address != localAddress_.ToString(),
+                                     && !info.payload_indexs_size() && !address.empty() && address != local,
                                  K_NOT_FOUND, "No eligible packed owner");
         routes[address].indices.emplace_back(i);
     }
     const auto parallelism = workerBatchRemoteGetThreadPool_ ? FLAGS_packed_read_parallelism : 1U;
-    if (FLAGS_hisparse_owner_hint_trace) {
+    if (trace) {
+        const auto routeNs = timestamp() - routeStart;
         LOG(INFO) << "HiSparse packed keys=" << keys.size() << " intervals=" << req.read_size_list_size()
                   << " hits=" << hits << " cold=" << cold.size() << " owners=" << routes.size()
-                  << " refresh=" << !allowHints;
+                  << " refresh=" << !allowHints << " local_ns=" << localNs << " hint_ns=" << hintNs
+                  << " query_ns=" << queryNs << " route_ns=" << routeNs
+                  << " ways=" << (ownerHints_ ? ownerHints_->Ways() : 0);
     }
     auto pull = [&](auto &route) -> Status {
         const auto &address = route.first;
@@ -341,7 +373,7 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
         batch.mutable_interval_offsets()->Reserve(ranges);
         batch.mutable_interval_sizes()->Reserve(ranges);
         for (int i : indices) {
-            const auto &meta = directory[i]->meta();
+            const auto &meta = directory[i].info->meta();
             const auto &group = groups[i];
             auto *item = batch.add_requests();
             item->set_object_key(keys[i]);
@@ -358,13 +390,19 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
         }
         std::vector<RpcMessage> payload;
         bool rejected = false;
+        const auto started = timestamp();
         auto rc = FetchPacked(address, batch, payload, rejected);
+        if (trace) {
+            const auto elapsed = timestamp() - started;
+            LOG(INFO) << "HiSparse packed fetch keys=" << indices.size() << " ranges=" << ranges
+                      << " elapsed_ns=" << elapsed << " code=" << static_cast<int>(rc.GetCode());
+        }
         if (rc.IsError()) {
             bool hinted = false;
             if (ownerHints_ && hits) {
                 for (int i : indices) {
-                    if (!missing.count(keys[i])) {
-                        ownerHints_->Invalidate(keys[i], directory[i]);
+                    if (directory[i].hinted) {
+                        ownerHints_->Invalidate(keys[i], directory[i].info);
                         hinted = true;
                     }
                 }
@@ -378,8 +416,8 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
         size_t part = 0;
         for (int i : indices) {
             output[i] = std::move(payload[part++]);
-            if (ownerHints_ && missing.count(keys[i])) {
-                ownerHints_->Remember(directory[i]);
+            if (ownerHints_ && !directory[i].hinted) {
+                ownerHints_->Remember(directory[i].info);
             }
         }
         return Status::OK();

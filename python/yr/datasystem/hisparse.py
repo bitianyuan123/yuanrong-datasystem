@@ -199,10 +199,20 @@ def _interval_reader(client, enabled, durable):
         if setting not in ("0", "1"):
             raise ValueError("HISPARSE_PACKED_INTERVALS must be 0 or 1")
         enabled = setting == "1"
-    if getattr(client, "packed_intervals", False) is enabled:
+    current = getattr(client, "packed_singletons", False) is True
+    setting = os.getenv("HISPARSE_PACKED_SINGLETONS")
+    if setting not in (None, "0", "1"):
+        raise ValueError("HISPARSE_PACKED_SINGLETONS must be 0 or 1")
+    singletons = enabled and (current if setting is None else setting == "1")
+    if getattr(client, "packed_intervals", False) is enabled and singletons == current:
         return client
     reader = copy(client)
-    reader.set_packed_intervals(enabled)
+    if singletons:
+        reader.set_packed_intervals(True, singletons=True)
+        if getattr(reader, "packed_singletons", False) is not True:
+            raise RuntimeError("reader lacks single-range packed support")
+    else:
+        reader.set_packed_intervals(enabled)
     if getattr(reader, "packed_intervals", False) is not enabled:
         raise RuntimeError("reader did not select the requested interval mode")
     return reader
@@ -218,15 +228,14 @@ def _packed_fragments(ranges):
     yield start, len(ranges), size
 
 
-def _packed_batches(plans):
+def _packed_batches(plans, singletons=False):
     seen = set()
     start = count = size = 0
     for pos, plan in enumerate(plans):
         key, n = plan.ref.key, len(plan.ranges)
-        if n > _PACKED_PER_KEY or n > _NATIVE_GET_LIMIT or (n > 1 and plan.size > _PACKED_BYTES):
+        if n > _PACKED_PER_KEY or n > _NATIVE_GET_LIMIT or ((singletons or n > 1) and plan.size > _PACKED_BYTES):
             raise ValueError("one sparse plan exceeds packed Get limits")
-        # Singleton-only batches keep the regular ReadIntervals transport and its byte limits.
-        multi = count > len(seen) or n > 1
+        multi = singletons or count > len(seen) or n > 1
         if key in seen or count + n > _NATIVE_GET_LIMIT or (multi and size + plan.size > _PACKED_BYTES):
             yield plans[start:pos]
             start, count, size = pos, 0, 0
@@ -238,7 +247,7 @@ def _packed_batches(plans):
         yield plans[start:] if start else plans
 
 
-def _packed_rounds(plans, batches):
+def _packed_rounds(plans, batches, singletons=False):
     # A native batch accepts a key only once. Interleave repeated keys without widening any lease.
     if len(batches) <= 2:
         return batches, None
@@ -255,7 +264,7 @@ def _packed_rounds(plans, batches):
     if len(rounds) == 1:
         return batches, None
     order = [i for group in rounds for i in group]
-    interleaved = list(_packed_batches([plans[i] for i in order]))
+    interleaved = list(_packed_batches([plans[i] for i in order], singletons))
     if len(interleaved) >= len(batches):
         return batches, None
     return interleaved, order
@@ -1244,6 +1253,7 @@ class HiSparseStore:
         if reorder not in ("0", "1"):
             raise ValueError("HISPARSE_PACKED_REORDER must be 0 or 1")
         self._packed_reorder = reorder == "1"
+        self._packed_singletons = getattr(self._reader, "packed_singletons", False) is True
         self._ds_packed = self.packed_intervals and callable(getattr(type(self._reader), "set_packed_intervals", None))
         if self._ds_packed and mode != "strict":
             supports = getattr(self._reader, "supports_exact_packed_intervals", None)
@@ -2151,13 +2161,13 @@ class HiSparseStore:
             if pending:
                 results.extend(self._read_intervals(pending, stats, packed))
             return results
-        batches = list(_packed_batches(plans))
+        batches = list(_packed_batches(plans, self._packed_singletons))
         if len(batches) == 1:
             return self._read_interval_batch(plans, stats, packed)
         order = None
         if self._packed_reorder:
             original = len(batches)
-            batches, order = _packed_rounds(plans, batches)
+            batches, order = _packed_rounds(plans, batches, self._packed_singletons)
             if order is not None and self._profile:
                 self._profile.add(read_reordered_batches=1, read_reordered_calls_saved=original - len(batches))
         results = []
@@ -2226,6 +2236,8 @@ class HiSparseStore:
         stats["verified_bytes"] += size - exact
         stats["checksum_ns"] += checked
         if self._profile:
+            if self._packed_singletons and len(requests) == len(plans):
+                self._profile.add(read_packed_singleton_calls=calls, read_packed_singleton_keys=keys)
             self._profile.add(read_native_calls=calls, read_native_keys=keys, read_native_ns=fetched - start,
                               materializations=count, materialized_bytes=size, read_checksum_ns=checked,
                               read_verified_bytes=size - exact, read_exact_bytes=exact,

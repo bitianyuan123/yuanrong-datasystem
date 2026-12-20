@@ -671,20 +671,27 @@ class KVClient:
     def packed_intervals(self) -> bool:
         return getattr(self, "_packed_intervals", False)
 
-    def set_packed_intervals(self, enabled: bool):
+    @property
+    def packed_singletons(self) -> bool:
+        return getattr(self, "_packed_singletons", False)
+
+    def set_packed_intervals(self, enabled: bool, *, singletons: bool = False):
         """Select packed reads before sharing this client with readers. Disabled by default."""
-        if type(enabled) is not bool:
-            raise TypeError("Expected a boolean packed interval setting")
+        if type(enabled) is not bool or type(singletons) is not bool:
+            raise TypeError("Expected boolean packed interval settings")
+        if singletons and not enabled:
+            raise ValueError("Single-range packed reads require packed intervals")
         if enabled and not self.supports_packed_intervals():
             raise RuntimeError("Packed reads require a compatible native client and local worker route")
         self._packed_intervals = enabled
+        self._packed_singletons = singletons
 
     def read_intervals(self, intervals) -> List[ReadOnlyBuffer]:
         """Read exact (key, offset, size) byte ranges in order from immutable objects.
 
         By default repeated keys use independent calls. With set_packed_intervals(True),
         a batch containing a repeated key requires disjoint hs1 memory data2 or data3
-        intervals (256/key, 10000 total, 64 MiB). All-singleton batches use regular Get.
+        intervals (256/key, 10000 total, 64 MiB). All-singleton batches use regular Get unless singletons=True.
         Packed calls fail on unsupported workers and never retry via the legacy API.
         The result exposes native_calls, excluding internal retries and RPC splits.
         A missing object or truncated interval fails the whole operation.
@@ -710,7 +717,7 @@ class KVClient:
             rounds[number].append((index, (key, offset, size)))
 
         if packed:
-            if any(len(group) > 1 for group in groups.values()):
+            if groups and (self.packed_singletons or any(len(group) > 1 for group in groups.values())):
                 return _read_packed_intervals(self._client, groups)
             rounds = [[(index, (key, offset, size)) for key, ((offset, size, index),) in groups.items()]]
             result = _PackedIntervalBuffers([None] * len(groups))
