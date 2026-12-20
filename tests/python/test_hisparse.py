@@ -647,6 +647,15 @@ class SparseReadTest(unittest.TestCase):
         self.payload = b"abcdefghijklmnopqr"
         self.ref = self.store.put("page", self.payload)
 
+    def test_shm_region_unavailable_on_legacy_buffer(self):
+        with self.store.acquire_read(self.ref) as lease:
+            with self.assertRaises(NotImplementedError):
+                lease.shm_region()
+            self.assertEqual(bytes(lease.view), self.payload)
+        with self.assertRaises(RuntimeError):
+            lease.shm_region()
+        self.assertEqual(self.store.window_used, 0)
+
     def test_versioned_identity_persistence_and_old_format(self):
         old = HiSparseStore(self.kv, 256, sparse_chunk_bytes=0)
         legacy = old.put("legacy", self.payload)

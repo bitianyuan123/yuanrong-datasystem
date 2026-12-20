@@ -351,6 +351,38 @@ class TestKVClientMethods(unittest.TestCase):
         finally:
             client.delete([a, b])
 
+    def test_hisparse_shm_region(self):
+        reader = KVClient(self.host, self.port)
+        writer = KVClient(self.host, self.port, enable_cross_node_connection=False)
+        reader.init()
+        writer.init()
+        store = HiSparseStore(reader, 1 << 20, owner_client=writer, namespace=self.random_str(),
+                              integrity_mode="standard", sparse_chunk_bytes=0)
+        request = store.private_request()
+        payload = bytes(range(240)) * 156
+        try:
+            ref = request.put("history", payload)
+            lease, = store.acquire_scoped_reads([(request.store, ref)])
+            with lease:
+                base, size, offset, guard = lease.shm_region()
+                self.assertEqual((base, size), (guard.base, guard.size))
+                self.assertGreater(base, 0)
+                self.assertGreaterEqual(offset, 0)
+                self.assertLessEqual(offset + len(payload), size)
+                self.assertEqual(ctypes.string_at(base + offset, len(payload)), payload)
+                with self.assertRaises(ValueError):
+                    lease.view.obj._ShmRegion(lease.view[1:])
+                with self.assertRaises(ValueError):
+                    lease.view.obj._ShmRegion(memoryview(payload))
+                with self.assertRaises(AttributeError):
+                    guard.size = 0
+            self.assertEqual((guard.base, guard.size), (base, size))
+            with self.assertRaises(RuntimeError):
+                lease.shm_region()
+            self.assertEqual(store.window_used, 0)
+        finally:
+            request.close()
+
     def test_hisparse_exact_packed_memory(self):
         reader = KVClient(self.host, self.port)
         writer = KVClient(self.host, self.port, enable_cross_node_connection=False)

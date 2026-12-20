@@ -346,6 +346,20 @@ class ReadLease:
         self._release = release
         self._lock = threading.Lock()
 
+    def shm_region(self):
+        """Return (base, size, payload_offset, guard) for a trusted, isolated SHM reader.
+
+        Keep the lease through the last object read and the guard through device deregistration.
+        The guard retains the mapping only. It does not prevent object reuse or authorize other bytes.
+        """
+        with self._lock:
+            if self._release is None:
+                raise RuntimeError("read lease released")
+            export = getattr(self.view.obj, "_ShmRegion", None)
+            if export is None:
+                raise NotImplementedError("SHM registration requires a native DataSystem read lease")
+            return export(self.view)
+
     def release(self):
         with self._lock:
             if self._release is not None:

@@ -282,6 +282,9 @@
   before committing and applies the configured integrity policy when reading. See
   `src/datasystem/worker/object_cache/{interval_owner_hints,packed_intervals}.h` and
   `TestKVClientMethods.test_hisparse_exact_packed_memory`.
+- `ReadLease.shm_region()` borrows a complete SDK SHM payload for a trusted local registration
+  cache. Hold the lease until DMA drains and access ends, and the independent mapping guard until
+  deregistration. See `TestKVClientMethods.test_hisparse_shm_region`.
 - End-to-end usage, memory accounting, recovery and validation commands are in
   `docs/source_zh_cn/best_practices/hisparse_host_pool.md`. The SDK unit tests are in
   `tests/python/test_hisparse.py` and the live-worker test is part of `test_kv_cache_client.py`.
