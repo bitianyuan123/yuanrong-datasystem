@@ -26,6 +26,7 @@
 #include <pybind11/numpy.h>
 
 #include "datasystem/kv_client.h"
+#include "datasystem/client/mmap_manager/shm_mmap_table_entry.h"
 #include "datasystem/client/object_cache/object_client_impl.h"
 #include "datasystem/common/log/log.h"
 #include "datasystem/common/log/access_recorder.h"
@@ -108,6 +109,10 @@ ConnectOptions BuildKvConnectOptions(const std::string &host, int32_t port, int3
 }
 }  // namespace
 
+struct ShmMappingGuard {
+    std::shared_ptr<client::ShmMmapTableEntry> mapping;
+};
+
 class StateValueBuffer;
 struct MemoryView {
     const uint8_t *ptr;
@@ -122,6 +127,8 @@ public:
     }
 
     ~ReadOnlyMemoryViewBuffer();
+
+    py::tuple ShmRegion(const py::buffer &view) const;
 
     /**
      * @brief Get a immutable data pointer, used in pybind.
@@ -191,6 +198,28 @@ ReadOnlyMemoryViewBuffer::~ReadOnlyMemoryViewBuffer()
         // UnLatch Error only on worker crash, buffer becoming deprecated, no need to unlatch anymore.
         (void)valBuffer_->UnRLatch();
     }
+}
+
+py::tuple ReadOnlyMemoryViewBuffer::ShmRegion(const py::buffer &view) const
+{
+    auto bytes = view.request();
+    if (!bytes.readonly || bytes.ndim != 1 || bytes.itemsize != 1 || bytes.strides.front() != 1
+        || bytes.ptr != memoryView_.ptr || bytes.size <= 0 || bytes.size != memoryView_.size) {
+        throw py::value_error("Expected the entire immutable payload");
+    }
+    auto entry = ObjectClientImpl::GetReadMapping(*valBuffer_->GetBuffer(), memoryView_.ptr, memoryView_.size);
+    auto mapping = std::dynamic_pointer_cast<client::ShmMmapTableEntry>(entry);
+    if (!mapping || !mapping->Pointer()) {
+        throw py::value_error("Read lease is not backed by a shared mapping");
+    }
+    auto base = reinterpret_cast<uintptr_t>(mapping->Pointer());
+    auto size = mapping->GetMmapSize();
+    auto data = reinterpret_cast<uintptr_t>(memoryView_.ptr);
+    if (size > std::numeric_limits<uintptr_t>::max() - base || data < base || data - base >= size
+        || static_cast<uint64_t>(memoryView_.size) > size - (data - base)) {
+        throw py::value_error("Payload outside shared mapping");
+    }
+    return py::make_tuple(base, size, data - base, ShmMappingGuard{ std::move(mapping) });
 }
 
 const uint8_t *ReadOnlyMemoryViewBuffer::ImmutableData() const
@@ -291,8 +320,14 @@ PybindDefineRegisterer g_pybind_define_f_StateValueBuffer(
 
 PybindDefineRegisterer g_pybind_define_f_ReadOnlyMemoryViewBuffer(
     "ReadOnlyMemoryViewBuffer", PRIORITY_LOW, ([](const py::module *m) {
+        (void)py::class_<ShmMappingGuard>(*m, "_ShmMappingGuard")
+            .def_property_readonly("base", [](const ShmMappingGuard &guard) {
+                return reinterpret_cast<uintptr_t>(guard.mapping->Pointer());
+            })
+            .def_property_readonly("size", [](const ShmMappingGuard &guard) { return guard.mapping->GetMmapSize(); });
         (void)py::class_<ReadOnlyMemoryViewBuffer, std::shared_ptr<ReadOnlyMemoryViewBuffer>>(
             *m, "ReadOnlyMemoryViewBuffer", pybind11::buffer_protocol())
+            .def("_ShmRegion", &ReadOnlyMemoryViewBuffer::ShmRegion)
             .def_buffer([](ReadOnlyMemoryViewBuffer &memViewBuffer) {
                 return py::buffer_info(memViewBuffer.ImmutableData(), memViewBuffer.GetSize(), true);
             })
