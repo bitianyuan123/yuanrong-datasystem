@@ -71,6 +71,11 @@ public:
      */
     static UrmaManager &Instance();
 
+    uint64_t MaxGatherWriteBytes() const
+    {
+        return urmaResource_ == nullptr ? 0 : urmaResource_->GetMaxWriteSize();
+    }
+
     ~UrmaManager();
 
     /**

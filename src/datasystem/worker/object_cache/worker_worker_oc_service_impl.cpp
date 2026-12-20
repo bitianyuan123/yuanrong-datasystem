@@ -18,6 +18,8 @@
  * Description: Defines the worker worker service processing main class.
  */
 #include "datasystem/worker/object_cache/packed_intervals.h"
+#include "datasystem/worker/object_cache/packed_gather.h"
+#include "datasystem/common/flags/flags.h"
 #include "datasystem/worker/object_cache/worker_worker_oc_service_impl.h"
 #include "datasystem/worker/object_cache/interval_owner_hints.h"
 
@@ -56,6 +58,9 @@
 #include "datasystem/common/perf/perf_manager.h"
 #include "datasystem/worker/object_cache/worker_oc_service_impl.h"
 
+DS_DEFINE_uint32(hisparse_packed_sge, 13, "Maximum local SGE per packed URMA WRITE (1..13).");
+DS_DEFINE_uint32(hisparse_packed_chain, 20, "Maximum WRITE requests per packed URMA post (1..32, up to 256 SGE).");
+DS_DEFINE_uint32(hisparse_packed_merge, 0, "Packed URMA ranges: 0 legacy, 1 no folding, 2 fold adjacent per object.");
 DS_DECLARE_string(worker_address);
 DS_DECLARE_int32(oc_worker_worker_direct_port);
 DS_DECLARE_int32(oc_worker_worker_parallel_nums);
@@ -952,7 +957,12 @@ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteRe
         payload.reserve(groups.size());
     }
     std::vector<LocalSgeInfo> spans;
+    packed::GatherLimits limits{ FLAGS_hisparse_packed_sge, FLAGS_hisparse_packed_chain, FLAGS_hisparse_packed_merge, 0 };
     if (dma) {
+#ifdef USE_URMA
+        limits.wrBytes = std::min<uint64_t>(UrmaManager::Instance().MaxGatherWriteBytes(), UINT32_MAX);
+#endif
+        CHECK_FAIL_RETURN_STATUS(limits.Valid(), K_INVALID, "Invalid packed gather limits");
         spans.reserve(req.interval_sizes_size());
     }
     for (int i = 0; i < req.requests_size(); ++i) {
@@ -971,13 +981,16 @@ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteRe
         uint64_t length;
         auto address = reinterpret_cast<uintptr_t>(src.unit->GetPointer());
         GetSegmentInfoFromShmUnit(src.unit, address, segment, length);
+        const auto chipId = NumaIdToChipId(src.unit->GetNumaId());
         for (int j = group.first; j < group.first + group.count; ++j) {
-            spans.push_back({ segment, length, address, req.interval_offsets(j), req.interval_sizes(j), src.meta,
-                              NumaIdToChipId(src.unit->GetNumaId()) });
+            packed::AppendGatherSpan(spans, { segment, length, address, req.interval_offsets(j), req.interval_sizes(j),
+                                              src.meta, chipId },
+                                     j != group.first && limits.merge == packed::GatherLimits::FOLD_ADJACENT);
         }
         result->set_data_source(DataTransferSource::DATA_ALREADY_TRANSFERRED);
     }
     auto planUs = tracing ? packedTimer.ElapsedMicroSecond() : 0;
+    size_t posts = 0;
     if (dma) {
         const auto &target = req.requests(0).urma_info();
         RemoteSegInfo remote{ target.seg_va(), target.seg_data_offset(), target.request_address().host(),
@@ -990,14 +1003,10 @@ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteRe
                                      K_INVALID, "Packed target overflow");
             end += span.writeSize;
         }
-        constexpr size_t maxSpans = 256;
-        for (size_t i = 0; i < spans.size(); i += maxSpans) {
-            std::vector<uint64_t> events;
-            std::vector<LocalSgeInfo> part;
-            if (spans.size() > maxSpans) {
-                part.assign(spans.begin() + i, spans.begin() + std::min(i + maxSpans, spans.size()));
-            }
-            const auto &batch = part.empty() ? spans : part;
+        remote.packedSgeLimit = static_cast<uint8_t>(limits.sge);
+        remote.packedLegacyFold = limits.merge == packed::GatherLimits::LEGACY;
+        std::vector<uint64_t> events;
+        auto submit = [&](const std::vector<LocalSgeInfo> &batch) -> Status {
             auto rc = UrmaGatherWrite(remote, batch, true, events, pinned);
             // Blocking WaitGather leaves only unconfirmed events in this vector.
             pending = rc.IsError() && !events.empty();
@@ -1009,12 +1018,17 @@ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteRe
             for (const auto &span : batch) {
                 remote.segOffset += span.writeSize;
             }
-        }
+            ++posts;
+            return Status::OK();
+        };
+        RETURN_IF_NOT_OK(packed::SubmitGatherBatches(spans, limits, end - remote.segOffset, submit));
     }
     rsp.set_read_interval_version(packed::VERSION);
     VLOG(1) << "HiSparse packed source keys=" << groups.size() << " intervals=" << req.interval_sizes_size()
             << " dma=" << dma << " pin_us=" << pinUs << " copy_or_plan_us=" << planUs - pinUs
-            << " post_wait_us=" << (dma ? packedTimer.ElapsedMicroSecond() - planUs : 0);
+            << " post_wait_us=" << (dma ? packedTimer.ElapsedMicroSecond() - planUs : 0)
+            << " gather_spans=" << spans.size() << " gather_posts=" << posts << " sge_limit=" << limits.sge
+            << " chain_limit=" << limits.chain << " merge=" << limits.merge;
     return Status::OK();
 }
 

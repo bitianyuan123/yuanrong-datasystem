@@ -15,6 +15,7 @@
  */
 
 #include "datasystem/worker/object_cache/packed_intervals.h"
+#include "datasystem/worker/object_cache/packed_gather.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -63,6 +64,90 @@ struct PackedRequest {
                                 [this](int i) -> const std::string & { return keys[i]; }, groups);
     }
 };
+
+TEST(PackedIntervalsTest, CoalescesOnlyAdjacentRangesOfOneObjectBeforeWrPartitioning)
+{
+    std::vector<LocalSgeInfo> spans;
+    for (uint64_t i = 0; i < 64; ++i) {
+        packed::AppendGatherSpan(spans, { 1024, 4096, 1088, i * 8, 8, 16 }, i != 0);
+    }
+    ASSERT_EQ(spans.size(), 1u);
+    EXPECT_EQ(spans[0].writeSize, 512u);
+    packed::AppendGatherSpan(spans, { 1024, 4096, 1088, 520, 8, 16 }, true);
+    packed::AppendGatherSpan(spans, { 1024, 4096, 1088, 528, 8, 16 }, false);
+    packed::AppendGatherSpan(spans, { 1024, 4096, 1152, 536, 8, 16 }, true);
+    packed::AppendGatherSpan(spans, { 1024, 8192, 1152, 544, 8, 16 }, true);
+    ASSERT_EQ(spans.size(), 5u);
+    EXPECT_EQ(spans[1].readOffset, 520u);
+    EXPECT_EQ(spans[1].writeSize, 8u);
+}
+
+TEST(PackedIntervalsTest, SgeAndPostLimitsAreIndependentAndCannotGrowTheStack)
+{
+    std::vector<LocalSgeInfo> spans(257, { 1024, 4096, 1088, 0, 1, 16 });
+    auto batches = [&](uint32_t sge, uint32_t chain) {
+        std::vector<size_t> sizes;
+        auto submit = [&](const auto &batch) {
+            sizes.push_back(batch.size());
+            return Status::OK();
+        };
+        auto rc = packed::SubmitGatherBatches(spans, { sge, chain, 0, 4096 }, spans.size(), submit);
+        EXPECT_TRUE(rc.IsOk());
+        return sizes;
+    };
+    EXPECT_EQ(batches(13, 20), (std::vector<size_t>{ 256, 1 }));
+    EXPECT_EQ(batches(13, 32), (std::vector<size_t>{ 256, 1 }));
+    EXPECT_EQ(batches(4, 32), (std::vector<size_t>{ 128, 128, 1 }));
+    EXPECT_EQ(batches(8, 16), (std::vector<size_t>{ 128, 128, 1 }));
+    EXPECT_EQ(batches(1, 1).size(), 257u);
+    RemoteSegInfo target{};
+    EXPECT_EQ(target.GatherSgeLimit(), 13u);
+    EXPECT_TRUE(target.ValidGatherCount(257));
+    target.packedSgeLimit = 1;
+    EXPECT_TRUE(target.ValidGatherCount(32));
+    EXPECT_FALSE(target.ValidGatherCount(33));
+    target.packedSgeLimit = 14;
+    EXPECT_FALSE(target.ValidGatherCount(1));
+}
+
+TEST(PackedIntervalsTest, SplitsAtWriteByteLimitWithoutSendingGaps)
+{
+    std::vector<LocalSgeInfo> spans{ { 1024, 4096, 1088, 7, 20, 16 }, { 1024, 4096, 1088, 32, 7, 16 } };
+    std::vector<uint64_t> offsets;
+    auto submit = [&](const auto &batch) {
+        uint64_t bytes = 0;
+        for (const auto &span : batch) {
+            bytes += span.writeSize;
+            for (uint64_t i = 0; i < span.writeSize; ++i) {
+                offsets.emplace_back(span.readOffset + i);
+            }
+        }
+        EXPECT_LE(bytes, 8u);
+        return Status::OK();
+    };
+    ASSERT_TRUE(packed::SubmitGatherBatches(spans, { 4, 16, 2, 8 }, 27, submit).IsOk());
+    ASSERT_EQ(offsets.size(), 27u);
+    for (uint64_t i = 0; i < offsets.size(); ++i) {
+        EXPECT_EQ(offsets[i], i < 20 ? i + 7 : i + 12);
+    }
+}
+
+TEST(PackedIntervalsTest, InvalidGatherConfigurationAndSubmitFailureStopNewPosts)
+{
+    std::vector<LocalSgeInfo> spans(8, { 1024, 4096, 1088, 0, 1, 16 });
+    size_t calls = 0;
+    auto submit = [&](const auto &) {
+        return ++calls == 2 ? Status(K_RUNTIME_ERROR, "test failure") : Status::OK();
+    };
+    const packed::GatherLimits invalid[] = { { 0, 1, 0, 8 }, { 14, 1, 0, 8 }, { 1, 0, 0, 8 },
+                                             { 1, 33, 0, 8 }, { 1, 1, 3, 8 }, { 1, 1, 0, 0 } };
+    for (const auto &limits : invalid) {
+        EXPECT_TRUE(packed::SubmitGatherBatches(spans, limits, 8, submit).IsError());
+    }
+    EXPECT_EQ(calls, 0u);
+    EXPECT_TRUE(packed::SubmitGatherBatches(spans, { 1, 2, 1, 8 }, 8, submit).IsError());
+    EXPECT_EQ(calls, 2u);
+}
 
 TEST(PackedIntervalsTest, CopyUsesOnlyItsOwnGroupAndSkipsMetadata)
 {

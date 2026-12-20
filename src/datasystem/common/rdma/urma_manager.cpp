@@ -1569,8 +1569,9 @@ Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::
                                  && remoteInfo.segOffset <= dest->seg.len,
                              K_INVALID, "Invalid gather destination range");
     const auto destAvailable = dest->seg.len - remoteInfo.segOffset;
+    CHECK_FAIL_RETURN_STATUS(remoteInfo.ValidGatherCount(sgeNum), K_INVALID, "Invalid packed gather size");
+    const auto wrSgeMaxNum = remoteInfo.GatherSgeLimit();
     urma_sge_t srcSgeList[sgeNum];
-    const auto wrSgeMaxNum = 13U;
     auto dstSgeNum = sgeNum % wrSgeMaxNum == 0 ? sgeNum / wrSgeMaxNum : sgeNum / wrSgeMaxNum + 1;
     urma_sge_t dstSgeList[dstSgeNum];
     urma_jfs_wr_t wrList[dstSgeNum];
@@ -1586,7 +1587,8 @@ Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::
     UrmaLocalSegmentMap::const_accessor segment;
     uint64_t lastBase = 0;
     uint64_t lastSize = 0;
-    for (size_t dstSgeIdx = 0, input = 0, output = 0; dstSgeIdx < dstSgeNum; ++dstSgeIdx) {
+    size_t output = 0;
+    for (size_t dstSgeIdx = 0, input = 0; dstSgeIdx < dstSgeNum; ++dstSgeIdx) {
         uint64_t singleDstWriteSize = 0;
         const size_t firstOutput = output;
         const size_t endInput = std::min(sgeNum, input + wrSgeMaxNum);
@@ -1612,7 +1614,9 @@ Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::
             const auto len = static_cast<uint32_t>(ele.writeSize);
             auto *registered = segment->second->Raw();
             auto *previous = output == firstOutput ? nullptr : &srcSgeList[output - 1];
-            if (previous != nullptr && previous->tseg == registered && addr >= previous->addr
+            const bool fold = !remoteInfo.packedSgeLimit
+                              || (remoteInfo.packedLegacyFold && input && objInfos[input - 1].sgeAddr == ele.sgeAddr);
+            if (fold && previous != nullptr && previous->tseg == registered && addr >= previous->addr
                 && addr - previous->addr == previous->len) {
                 previous->len += len;
             } else {
@@ -1675,6 +1679,10 @@ Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::
                                 FormatString("[URMA_WRITE]: call urma_post_jetty_send_wr failed, ret: %d, "
                                              "suggest: %s",
                                              ret, URMA_ERROR_SUGGEST));
+    }
+    if (remoteInfo.packedSgeLimit) {
+        VLOG(1) << "HiSparse packed URMA post wrs=" << dstSgeNum << " sges=" << output
+                << " bytes=" << totalWriteSize;
     }
     if (blocking) {
         return WaitGather(eventKeys, sourceGuard);
