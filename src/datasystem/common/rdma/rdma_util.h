@@ -242,6 +242,23 @@ struct RemoteSegInfo {
     std::string host;    // the host of remote urma endpoint
     int32_t port;        // the host of remote urma endpoint
     uint8_t dstChipId = INVALID_CHIP_ID;
+    uint8_t packedSgeLimit = 0;  // Zero keeps ordinary gather semantics.
+    bool packedLegacyFold = false;
+
+    static constexpr uint32_t MAX_GATHER_SGE = 13;
+    static constexpr uint32_t MAX_PACKED_WR = 32;
+    static constexpr uint32_t MAX_PACKED_SGE = 256;
+
+    uint32_t GatherSgeLimit() const
+    {
+        return packedSgeLimit == 0 ? MAX_GATHER_SGE : packedSgeLimit;
+    }
+
+    bool ValidGatherCount(size_t n) const
+    {
+        return !packedSgeLimit || (packedSgeLimit <= MAX_GATHER_SGE && n <= MAX_PACKED_SGE
+                                   && n <= packedSgeLimit * MAX_PACKED_WR);
+    }
 };
 
 /**

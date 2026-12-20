@@ -3222,7 +3222,7 @@ Status UrmaManager::InitGatherWriteContext(const RemoteSegInfo &remoteInfo, size
                                            const std::shared_ptr<UrmaSendLaneLease> &externalLaneLease,
                                            UrmaGatherWriteContext &context, const UrmaRemoteAddrPb *urmaInfo)
 {
-    constexpr size_t wrSgeMaxNum = 13;
+    const size_t wrSgeMaxNum = remoteInfo.GatherSgeLimit();
     const HostPort requestAddress(remoteInfo.host, remoteInfo.port);
     context.remoteAddress = requestAddress.ToString();
     if (externalLaneLease != nullptr && externalLaneLease->GetJetty() != nullptr) {
@@ -3236,6 +3236,7 @@ Status UrmaManager::InitGatherWriteContext(const RemoteSegInfo &remoteInfo, size
                      requestAddress.Empty() ? "unknown" : context.remoteAddress));
     RETURN_IF_NOT_OK(context.connection->GetRemoteSeg(remoteInfo.segAddr, context.remoteSegAccessor));
 
+    CHECK_FAIL_RETURN_STATUS(remoteInfo.ValidGatherCount(sgeNum), K_INVALID, "Invalid packed gather size");
     const size_t dstSgeNum = (sgeNum + wrSgeMaxNum - 1) / wrSgeMaxNum;
     context.srcSgeList.resize(sgeNum);
     context.dstSgeList.resize(dstSgeNum);
@@ -3304,7 +3305,7 @@ Status UrmaManager::AppendGatherWriteRequest(
     const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos, size_t dstSgeIdx, size_t &srcSgeIdx,
     const std::optional<UrmaLateCompletionContext> &lateCompletionContext, UrmaGatherWriteContext &context)
 {
-    constexpr size_t wrSgeMaxNum = 13;
+    const size_t wrSgeMaxNum = remoteInfo.GatherSgeLimit();
     const auto srcSgeStart = srcSgeIdx;
     const auto maxWriteSize = std::min<uint64_t>(urmaResource_->GetMaxWriteSize(), UINT32_MAX);
     uint64_t singleDstWriteSize = 0;
@@ -3503,7 +3504,7 @@ Status UrmaManager::PostGatherWriteRequests(const RemoteSegInfo &remoteInfo, Urm
     }
     auto ret = ds_urma_post_jetty_send_wr(gatherPermit.Raw(), &context.wrList[0].base, &badWr);
     GetWorkerTimeCost().Append("Urma gather write.", timer.ElapsedMilliSecond());
-    if (ret == URMA_SUCCESS) {
+    if (ret == URMA_SUCCESS && badWr == nullptr) {
         for (size_t i = 0; i < context.wrList.size(); ++i) {
             const auto &wr = context.wrList[i];
             RecordNumaWriteChipCounts(wr.src_chip_id, wr.dst_chip_id);
@@ -3513,7 +3514,9 @@ Status UrmaManager::PostGatherWriteRequests(const RemoteSegInfo &remoteInfo, Urm
         }
         return Status::OK();
     }
-    const size_t submittedCount = ResolveSubmittedGatherWriteCount(remoteInfo, badWr, context);
+    // Contradictory success and bad_wr leave the entire list in doubt.
+    const size_t submittedCount = (ret == URMA_SUCCESS) ? context.createdEventKeys.size()
+                                                       : ResolveSubmittedGatherWriteCount(remoteInfo, badWr, context);
     for (size_t i = 0; i < submittedCount; ++i) {
         const auto &wr = context.wrList[i];
         RecordNumaWriteChipCounts(wr.src_chip_id, wr.dst_chip_id);
@@ -3557,6 +3560,10 @@ Status UrmaManager::UrmaGatherWriteImpl(const RemoteSegInfo &remoteInfo,
     });
     RETURN_IF_NOT_OK(BuildGatherWriteRequests(remoteInfo, objInfos, lateCompletionContext, context));
     RETURN_IF_NOT_OK(PostGatherWriteRequests(remoteInfo, context, postAttempted));
+    if (remoteInfo.packedSgeLimit) {
+        VLOG(1) << "HiSparse packed URMA post wrs=" << context.wrList.size() << " sges=" << objInfos.size()
+                << " bytes=" << context.totalWriteSize;
+    }
 
     eventKeys = context.createdEventKeys;
     if (blocking) {
