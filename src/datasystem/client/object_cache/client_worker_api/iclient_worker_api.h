@@ -119,6 +119,7 @@ struct GetParam {
     const void *ubPreAllocHandle = nullptr;
     int32_t requestTimeoutMs = 0;  // Optional per-call RPC budget; 0 uses the configured business timeout.
     int32_t hixlPhysicalDevice = -1;
+    bool packedIntervals = false;
 };
 
 struct PiplnRh2dParam {

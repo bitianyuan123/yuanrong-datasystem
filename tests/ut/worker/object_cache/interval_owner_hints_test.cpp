@@ -22,6 +22,7 @@
 #include <limits>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -97,6 +98,101 @@ struct OwnerInfo {
 
 using Hints = object_cache::IntervalOwnerHints<OwnerInfo>;
 constexpr Hints::Time START{};
+
+std::vector<OwnerInfo> ConflictingOwners(size_t count, size_t modulo, size_t bucket)
+{
+    std::vector<OwnerInfo> rows;
+    for (size_t n = 0; rows.size() < count && n < 10000; ++n) {
+        OwnerInfo info;
+        info.key = std::to_string(n) + "$" + info.key;
+        if (std::hash<std::string>{}(info.key) % modulo == bucket) {
+            rows.push_back(std::move(info));
+        }
+    }
+    return rows;
+}
+
+TEST(IntervalOwnerHintsTest, RepeatedDecodeConsultsDirectoryOnceForFourConflictingOwners)
+{
+    constexpr size_t slots = 64;
+    constexpr size_t steps = 128;
+    const auto rows = ConflictingOwners(4, slots, 0);
+    ASSERT_EQ(rows.size(), 4u);
+    for (size_t ways : { 1u, 4u }) {
+        Hints hints(slots, 10000, ways);
+        size_t batches = 0;
+        size_t misses = 0;
+        for (size_t step = 0; step < steps; ++step) {
+            const auto now = START + std::chrono::milliseconds(step);
+            std::vector<const OwnerInfo *> missing;
+            for (const auto &info : rows) {
+                auto hit = hints.Find(info.key, step, 584, now);
+                if (hit) {
+                    ASSERT_EQ(hit->key, info.key);
+                } else {
+                    missing.push_back(&info);
+                }
+            }
+            batches += !missing.empty();
+            misses += missing.size();
+            for (auto *info : missing) {
+                hints.Remember(*info, now);
+            }
+        }
+        EXPECT_EQ(batches, ways == 1 ? steps : 1);
+        EXPECT_EQ(misses, ways == 1 ? 4 + (steps - 1) * 3 : 4);
+    }
+}
+
+TEST(IntervalOwnerHintsTest, AssociativeExpiryAndLateRejectionCannotChangeOtherOwners)
+{
+    Hints hints(4, HINT_TTL_MS);
+    EXPECT_EQ(hints.Ways(), 4u);
+    auto rows = ConflictingOwners(5, 1, 0);
+    ASSERT_EQ(rows.size(), 5u);
+    for (size_t i = 0; i < 4; ++i) {
+        hints.Remember(rows[i], START + std::chrono::milliseconds(i));
+    }
+    auto previous = hints.Find(rows[1].key, 0, 1, START + std::chrono::milliseconds(4));
+    ASSERT_TRUE(previous);
+    const auto expires = START + std::chrono::milliseconds(HINT_TTL_MS);
+    hints.Remember(rows[4], expires);
+    EXPECT_FALSE(hints.Find(rows[0].key, 0, 1, expires));
+    ++rows[1].revision;
+    hints.Remember(rows[1], expires);
+    hints.Invalidate(rows[1].key, previous);
+    auto updated = hints.Find(rows[1].key, 0, 1, expires + std::chrono::milliseconds(1));
+    ASSERT_TRUE(updated);
+    EXPECT_EQ(updated->version(), 2u);
+    for (size_t i = 2; i < rows.size(); ++i) {
+        EXPECT_TRUE(hints.Find(rows[i].key, 0, 1, expires));
+    }
+    hints.Invalidate(rows[2].key);
+    EXPECT_FALSE(hints.Find(rows[2].key, 0, 1, expires));
+    EXPECT_TRUE(hints.Find(rows[3].key, 0, 1, expires));
+}
+
+TEST(IntervalOwnerHintsTest, AssociativityNeverRoundsUpTheSlotBudget)
+{
+    Hints hints(5, HINT_TTL_MS, 100);
+    EXPECT_EQ(hints.Ways(), 4u);
+    EXPECT_EQ(Hints(5, HINT_TTL_MS, 0).Ways(), 1u);
+    EXPECT_EQ(Hints(0, HINT_TTL_MS, 4).Ways(), 0u);
+    const auto first = ConflictingOwners(4, 2, 0);
+    const auto last = ConflictingOwners(2, 2, 1);
+    ASSERT_EQ(first.size(), 4u);
+    ASSERT_EQ(last.size(), 2u);
+    for (auto *group : { &first, &last }) {
+        for (const auto &row : *group) {
+            hints.Remember(row, START);
+        }
+    }
+    for (const auto &row : first) {
+        EXPECT_TRUE(hints.Find(row.key, 0, 1, START));
+    }
+    EXPECT_FALSE(hints.Find(last.front().key, 0, 1, START));
+    EXPECT_TRUE(hints.Find(last.back().key, 0, 1, START));
+}
 
 TEST(IntervalOwnerHintsTest, AcceptsOnlyIndexedMemoryKeysWithExactCanonicalSize)
 {

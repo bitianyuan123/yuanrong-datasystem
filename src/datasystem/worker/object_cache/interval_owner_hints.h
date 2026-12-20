@@ -81,9 +81,15 @@ public:
     using Time = Clock::time_point;
     using Value = std::shared_ptr<const Info>;
 
-    IntervalOwnerHints(size_t entries, uint32_t ttlMs)
-        : slots_(std::min(entries, MAX_ENTRIES)), ttl_(std::min(ttlMs, MAX_TTL_MS))
+    IntervalOwnerHints(size_t entries, uint32_t ttlMs, size_t ways = MAX_WAYS)
+        : slots_(std::min(entries, MAX_ENTRIES)), ttl_(std::min(ttlMs, MAX_TTL_MS)),
+          ways_(std::clamp(ways, size_t{ 1 }, MAX_WAYS)), sets_((slots_.size() + ways_ - 1) / ways_)
     {
+    }
+
+    size_t Ways() const
+    {
+        return std::min(ways_, slots_.size());
     }
 
     Value Find(const std::string &key, uint64_t offset, uint64_t size, Time now = Clock::now())
@@ -91,18 +97,21 @@ public:
         if (slots_.empty() || size == 0) {
             return {};
         }
-        auto i = Index(key);
-        std::lock_guard<std::mutex> lock(locks_[i % STRIPES].mutex);
-        auto &slot = slots_[i];
-        if (!slot.info || slot.info->meta().object_key() != key) {
-            return {};
+        const auto set = Locate(key);
+        std::lock_guard<std::mutex> lock(locks_[set.index % STRIPES].mutex);
+        for (auto i = set.begin; i < set.end; ++i) {
+            auto &slot = slots_[i];
+            if (!slot.Matches(set.hash, key)) {
+                continue;
+            }
+            if (now >= slot.expires) {
+                slot.info.reset();
+                return {};
+            }
+            auto bytes = slot.info->meta().data_size();
+            return size < bytes && offset <= bytes - size ? slot.info : Value{};
         }
-        if (now >= slot.expires) {
-            slot.info.reset();
-            return {};
-        }
-        auto bytes = slot.info->meta().data_size();
-        return size < bytes && offset <= bytes - size ? slot.info : Value{};
+        return {};
     }
 
     void Remember(const Info &info, Time now = Clock::now())
@@ -122,11 +131,14 @@ public:
         if (slots_.empty()) {
             return;
         }
-        auto i = Index(key);
-        std::lock_guard<std::mutex> lock(locks_[i % STRIPES].mutex);
-        auto &slot = slots_[i];
-        if (slot.info && (!expected || slot.info == expected) && slot.info->meta().object_key() == key) {
-            slot.info.reset();
+        const auto set = Locate(key);
+        std::lock_guard<std::mutex> lock(locks_[set.index % STRIPES].mutex);
+        for (auto i = set.begin; i < set.end; ++i) {
+            auto &slot = slots_[i];
+            if (slot.Matches(set.hash, key) && (!expected || slot.info == expected)) {
+                slot.info.reset();
+                return;
+            }
         }
     }
 
@@ -140,11 +152,23 @@ private:
             return;
         }
         auto copy = shared ? shared : std::make_shared<const Info>(info);
-        auto i = Index(meta.object_key());
-        std::lock_guard<std::mutex> lock(locks_[i % STRIPES].mutex);
-        slots_[i] = { std::move(copy), now + ttl_ };
+        const auto set = Locate(meta.object_key());
+        std::lock_guard<std::mutex> lock(locks_[set.index % STRIPES].mutex);
+        auto *victim = &slots_[set.begin];
+        for (auto i = set.begin; i < set.end; ++i) {
+            auto &slot = slots_[i];
+            if (slot.Matches(set.hash, meta.object_key())) {
+                victim = &slot;
+                break;
+            }
+            if (!slot.info || (victim->info && slot.expires < victim->expires)) {
+                victim = &slot;
+            }
+        }
+        *victim = { std::move(copy), now + ttl_, set.hash };
     }
 
+    static constexpr size_t MAX_WAYS = 4;
     static constexpr size_t MAX_ENTRIES = 1 << 20;
     static constexpr size_t MAX_RECORD = 1024;
     static constexpr uint32_t MAX_TTL_MS = 60000;
@@ -155,16 +179,33 @@ private:
     struct Slot {
         Value info;
         Time expires;
+        size_t hash = 0;
+
+        bool Matches(size_t value, const std::string &key) const
+        {
+            return info && hash == value && info->meta().object_key() == key;
+        }
+    };
+    struct Set {
+        size_t hash;
+        size_t index;
+        size_t begin;
+        size_t end;
     };
 
-    size_t Index(const std::string &key) const
+    Set Locate(const std::string &key) const
     {
-        return std::hash<std::string>{}(key) % slots_.size();
+        const auto hash = std::hash<std::string>{}(key);
+        const auto index = hash % sets_;
+        const auto begin = index * ways_;
+        return { hash, index, begin, std::min(begin + ways_, slots_.size()) };
     }
 
     std::array<Stripe, STRIPES> locks_;
     std::vector<Slot> slots_;
     std::chrono::milliseconds ttl_;
+    const size_t ways_;
+    const size_t sets_;
 };
 
 }  // namespace object_cache

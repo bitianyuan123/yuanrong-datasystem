@@ -34,6 +34,20 @@ namespace datasystem {
 namespace test {
 namespace {
 namespace packed = object_cache::packed;
+TEST(PackedIntervalsTest, AbsentLocalObjectsUseNoErrorAndNeverReserveASlot)
+{
+    SafeTable<std::string, uint64_t> table;
+    EXPECT_FALSE(table.FindIfPresent("remote"));
+    ASSERT_TRUE(table.Insert("local", uint64_t{ 42 }).IsOk());
+    auto held = table.FindIfPresent("local");
+    ASSERT_TRUE(held);
+    std::shared_ptr<SafeObject<uint64_t>> byGet;
+    ASSERT_TRUE(table.Get("local", byGet).IsOk());
+    EXPECT_EQ(held, byGet);
+    byGet.reset();
+    EXPECT_EQ(table.Get("remote", byGet).GetCode(), K_NOT_FOUND);
+}
+
 TEST(PackedIntervalsTest, DeviceSelectionRequiresNamedDistinctPhysicalPorts)
 {
     std::vector<PackedDevice> devices;
@@ -198,6 +212,51 @@ struct PackedRequest {
                                 [this](int i) -> const std::string & { return keys[i]; }, groups);
     }
 };
+
+TEST(PackedIntervalsTest, SingleRangePerKeyPreservesPayloadOrderAndUsesOneGatherList)
+{
+    for (int keys : { 1, 28 }) {
+        PackedRequest req;
+        std::string backing = "metaabcdefghijklmnop";
+        packed::Source source;
+        source.meta = 4;
+        source.unit = std::make_shared<ShmUnit>();
+        source.unit->size = backing.size();
+        Raii detach([&source] { source.unit->pointer = nullptr; });
+        source.unit->pointer = backing.data();
+        for (int i = 0; i < keys; ++i) {
+            req.AddKey(16, 1);
+            auto &key = req.keys.back();
+            key.replace(key.find(".m.data2."), sizeof(".m.data2.") - 1, ".m.data3.");
+            key.insert(0, "tenant$");
+            req.AddSpan(i % 15, 2);
+        }
+        ASSERT_TRUE(req.Validate().IsOk());
+        ASSERT_EQ(req.groups.size(), static_cast<size_t>(keys));
+        std::vector<LocalSgeInfo> spans;
+        for (int i = 0; i < keys; ++i) {
+            const auto &group = req.groups[i];
+            ASSERT_EQ(group.first, i);
+            ASSERT_EQ(group.count, 1);
+            ASSERT_EQ(group.bytes, 2u);
+            RpcMessage payload;
+            ASSERT_TRUE(packed::Copy(source, group, req.offsets, req.sizes, payload).IsOk());
+            EXPECT_EQ(std::string(static_cast<const char *>(payload.Data()), payload.Size()),
+                      backing.substr(source.meta + i % 15, 2));
+            packed::AppendGatherSpan(spans, { 1024, 4096, 1088, req.offsets[i], group.bytes, 4 }, false);
+        }
+        size_t lists = 0;
+        auto submit = [&](const auto &batch) {
+            ++lists;
+            EXPECT_EQ(batch.size(), static_cast<size_t>(keys));
+            return Status::OK();
+        };
+        EXPECT_TRUE(packed::SubmitGatherBatches(spans, { 4, 8, 2, 4096 }, 2 * keys, submit).IsOk());
+        EXPECT_EQ(lists, 1u);
+        req.counts.Set(0, 0);
+        EXPECT_EQ(req.Validate().GetCode(), K_INVALID);
+    }
+}
 
 TEST(PackedIntervalsTest, CoalescesOnlyAdjacentRangesOfOneObjectBeforeWrPartitioning)
 {

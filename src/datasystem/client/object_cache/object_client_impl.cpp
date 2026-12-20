@@ -3349,7 +3349,6 @@ Status BuildPackedRead(const std::vector<ReadRangeParam> &intervals, std::vector
         total += part.size;
         sizes.back() += part.size;
     }
-    CHECK_FAIL_RETURN_STATUS(keys.size() < intervals.size(), K_INVALID, "Packed read needs a multi-interval object");
     return Status::OK();
 }
 
@@ -3402,6 +3401,7 @@ Status ObjectClientImpl::ReadPackedIntervals(const std::vector<ReadRangeParam> &
     std::unique_ptr<Raii> raii;
     RETURN_IF_NOT_OK(GetAvailableWorkerApi(workerApi, raii));
     GetParam params{ .objectKeys = keys, .subTimeoutMs = 0, .readParams = intervals, .queryL2Cache = false };
+    params.packedIntervals = true;
     GetRspPb rsp;
     std::vector<RpcMessage> payloads;
     uint32_t version = 0;
