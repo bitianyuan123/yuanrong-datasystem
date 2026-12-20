@@ -48,6 +48,11 @@ public:
     {
         return pointer_;
     }
+
+    size_t GetMmapSize() const
+    {
+        return size_;
+    }
 };
 }  // namespace client
 }  // namespace datasystem

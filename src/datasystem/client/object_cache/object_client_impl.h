@@ -99,6 +99,22 @@ public:
 
     ~ObjectClientImpl();
 
+    static std::shared_ptr<client::IMmapTableEntry> GetReadMapping(const Buffer &buffer, const uint8_t *payload,
+                                                                   uint64_t size)
+    {
+        const auto &info = buffer.bufferInfo_;
+        if (!buffer.isShm_ || !info || !info->mmapEntry || !info->pointer || info->dataSize != size) {
+            return nullptr;
+        }
+        auto data = reinterpret_cast<uintptr_t>(payload);
+        auto object = reinterpret_cast<uintptr_t>(info->pointer);
+        auto base = reinterpret_cast<uintptr_t>(info->mmapEntry->Pointer());
+        if (object < base || data < object || data - object != info->metadataSize) {
+            return nullptr;
+        }
+        return info->mmapEntry;
+    }
+
     /**
      * @brief Shutdown a object client instance.
      * @param[out] needRollbackState If the client status is successfully changed to INTERMEDIATE,
