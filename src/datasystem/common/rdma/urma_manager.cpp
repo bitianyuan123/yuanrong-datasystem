@@ -307,6 +307,9 @@ Status UrmaManager::Stop()
     if (urmaResource_ != nullptr) {
         urmaResource_->BeginShutdown();
         urmaResource_->WaitForPostPermitsDrained();
+        if ((packedSecondary_ || !packedDevices_.empty()) && serverEventThread_) {
+            urmaResource_->WaitForPackedFlush();
+        }
     }
     {
         std::lock_guard<std::mutex> lock(orphanSweepMutex_);

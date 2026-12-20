@@ -1269,6 +1269,7 @@ public:
     // flush cannot be observed; this is deliberate until the provider shutdown contract is known.
     void BeginShutdown();
     void WaitForPostPermitsDrained();
+    void WaitForPackedFlush();
     void NotifyPostPermitReleased();
 
     /**
@@ -1439,6 +1440,7 @@ private:
     std::mutex pipelineInitMutex_;
     bool pipelineInitialized_{ false };
     Status pipelineInitStatus_;
+    std::condition_variable packedFlushCV_;
 };
 
 }  // namespace datasystem

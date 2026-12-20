@@ -82,6 +82,7 @@ set(BIN_PATH_LIST LLT_BIN_PATH="${CMAKE_CURRENT_BINARY_DIR}")
 
 list(FILTER DS_TEST_UT_SRCS EXCLUDE REGEX .*/common/rdma/urma_log_test[.]cpp$)
 list(FILTER DS_TEST_UT_SRCS EXCLUDE REGEX .*/common/rdma/urma_orphan_sweep_test[.]cpp$)
+list(FILTER DS_TEST_UT_SRCS EXCLUDE REGEX .*/common/rdma/urma_packed_loopback_test[.]cpp$)
 list(FILTER DS_TEST_UT_SRCS EXCLUDE REGEX .*/device/.*)
 list(FILTER DS_TEST_UT_SRCS EXCLUDE REGEX .*/binmock/.*)
 list(FILTER DS_TEST_UT_SRCS EXCLUDE REGEX .*/flags/.*)
@@ -252,6 +253,17 @@ if (BUILD_WITH_URMA OR BUILD_WITH_URMA_MOCK)
             $<TARGET_OBJECTS:_ds_ut_main_obj>)
 endif()
 if (BUILD_WITH_URMA_MOCK)
+        # Independent executables keep both UrmaManager singletons out of the aggregate UT process.
+        add_executable(ds_ut_urma_packed_loopback EXCLUDE_FROM_ALL common/rdma/urma_packed_loopback_test.cpp)
+        target_compile_definitions(ds_ut_urma_packed_loopback PRIVATE USE_URMA USE_URMA_MOCK)
+        target_link_libraries(ds_ut_urma_packed_loopback PRIVATE
+                common_urma_mock_obj
+                GTest::gtest_main
+                ${DS_UT_HEAVY_LINK_START}
+                ${DS_UT_DEPEND_LIBS}
+                ${DS_UT_COMMON_UTIL_EXTRA_LIBS}
+                ${DS_UT_HEAVY_LINK_END}
+                -Wl,--reduce-memory-overheads)
         foreach(_urma_ut_target ds_ut_urma_remote_jetty_reuse ds_ut_urma_send_jetty_lifecycle
                                 ds_ut_urma_send_jetty_fault ds_ut_urma_port_status_provider)
                 target_compile_definitions(${_urma_ut_target} PRIVATE USE_URMA USE_URMA_MOCK)

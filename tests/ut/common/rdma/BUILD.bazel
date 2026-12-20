@@ -37,6 +37,23 @@ ds_cc_test(
     ],
 )
 
+ds_cc_test(
+    name = "urma_packed_loopback_test",
+    srcs = ["urma_packed_loopback_test.cpp"],
+    defines = ["USE_URMA", "USE_URMA_MOCK"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//:enable_urma_mock": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "//src/datasystem/common/flags:dynamic_flag_config_header",
+        "//src/datasystem/common/rdma:urma_manager",
+        "//src/datasystem/common/util:request_context",
+        "//tests/support/datasystem/common/urma_mock:urma_mock_backend",
+    ],
+)
+
 URMA_COMPATIBLE_WITH = select({
     "//:enable_urma": [],
     "//:enable_urma_mock": [],

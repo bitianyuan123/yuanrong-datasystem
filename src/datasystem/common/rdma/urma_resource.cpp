@@ -1709,6 +1709,9 @@ void UrmaResource::ScheduleDeleteJetty(const std::shared_ptr<UrmaJetty> &jetty)
         {
             std::lock_guard<std::mutex> lock(pendingDeleteMutex_);
             pendingDeleteJettys_.erase(jettyId);
+            if (pendingDeleteJettys_.empty() && shuttingDown_.load(std::memory_order_acquire)) {
+                packedFlushCV_.notify_all();
+            }
         }
         INJECT_POINT_NO_RETURN("urma.SendJettyAsyncDeleteComplete");
     });
@@ -1724,6 +1727,9 @@ void UrmaResource::QuarantineJetty(const std::shared_ptr<UrmaJetty> &jetty)
     {
         std::lock_guard<std::mutex> lock(pendingDeleteMutex_);
         pendingDeleteJettys_.erase(jettyId);
+        if (pendingDeleteJettys_.empty() && shuttingDown_.load(std::memory_order_acquire)) {
+            packedFlushCV_.notify_all();
+        }
         quarantinedJettys_[jettyId] = jetty;
     }
     LOG_EVERY_N(ERROR, K_URMA_WARNING_LOG_EVERY_N)
@@ -2094,6 +2100,13 @@ void UrmaResource::BeginShutdown()
     for (const auto &jetty : jettys) {
         (void)RetireJettyInternal(jetty);
     }
+}
+
+void UrmaResource::WaitForPackedFlush()
+{
+    constexpr auto kFlushGrace = std::chrono::milliseconds(250);
+    std::unique_lock<std::mutex> lock(pendingDeleteMutex_);
+    (void)packedFlushCV_.wait_for(lock, kFlushGrace, [this] { return pendingDeleteJettys_.empty(); });
 }
 
 void UrmaResource::WaitForPostPermitsDrained()
