@@ -153,7 +153,10 @@ UrmaManager::UrmaManager()
 UrmaManager::~UrmaManager()
 {
     Stop();
-    OsXprtPipln::UnInitOsPiplnRH2DEnv();
+    packedRails_.clear();
+    if (!packedSecondary_) {
+        OsXprtPipln::UnInitOsPiplnRH2DEnv();
+    }
     VLOG(RPC_LOG_LEVEL) << "UrmaManager::~UrmaManager()";
     urmaConnectionMap_.clear();
     localJettyMap_.clear();
@@ -165,10 +168,12 @@ UrmaManager::~UrmaManager()
     if (urmaResource_ != nullptr) {
         urmaResource_->Clear();
     }
-    UrmaUninit();
     tbbEventMap_.clear();
     retainedDestinations_.clear();
-    urma_dlopen::Cleanup();
+    if (!packedSecondary_) {
+        UrmaUninit();
+        urma_dlopen::Cleanup();
+    }
     if (memoryBuffer_ != nullptr) {
         munmap(memoryBuffer_, ubTransportMemSize_.load());
         memoryBuffer_ = nullptr;
@@ -178,6 +183,9 @@ UrmaManager::~UrmaManager()
 
 Status UrmaManager::Stop()
 {
+    for (auto &rail : packedRails_) {
+        rail->Stop();
+    }
     serverStop_ = true;
     if (perfThread_ && perfThread_->joinable()) {
         LOG(INFO) << "Waiting for Perf thread to exit";
@@ -224,10 +232,19 @@ Status UrmaManager::Init(const HostPort &hostport)
         }
         waitInit_.Set();
     });
+    if (!clientMode_) {
+        CHECK_FAIL_RETURN_STATUS(ParsePackedDevices(GetStringFromEnv("DS_HISPARSE_UDMA_RAILS", ""), packedDevices_),
+                                 K_INVALID, "Expected a list of unique physical device:eid pairs");
+    }
     RETURN_IF_NOT_OK(UrmaInit());
     std::string urmaDeviceName;
     int eidIndex = -1;
-    RETURN_IF_NOT_OK(GetUrmaDeviceName(urmaDeviceName, eidIndex));
+    if (packedDevices_.empty()) {
+        RETURN_IF_NOT_OK(GetUrmaDeviceName(urmaDeviceName, eidIndex));
+    } else {
+        urmaDeviceName = packedDevices_[0].name;
+        eidIndex = packedDevices_[0].eid;
+    }
     const bool isBondingDevice = urmaDeviceName.find("bonding", 0) == 0;
     urma_device_t *urmaDevice = nullptr;
     RETURN_IF_NOT_OK(UrmaGetDeviceByName(urmaDeviceName, urmaDevice));
@@ -241,6 +258,7 @@ Status UrmaManager::Init(const HostPort &hostport)
     OsXprtPipln::SetIsClientMode(clientMode_);
     RETURN_IF_NOT_OK(urmaResource_->Init(urmaDevice, eidIndex, isBondingDevice));
     RETURN_IF_NOT_OK(InitLocalUrmaInfo(hostport));
+    RETURN_IF_NOT_OK(InitPackedRails(hostport));
     jfcNeedsRearm_ = false;
     serverStop_ = false;
     serverEventThread_ = std::make_unique<Thread>(&UrmaManager::ServerEventHandleThreadMain, this);
@@ -277,6 +295,84 @@ static Status ParseEnvUint64(const std::string &envName, uint64_t &outVal)
                       FormatString("Env %s value %s parse to number failed: %s", envName, strValue, e.what()));
     }
     return Status::OK();
+}
+
+Status UrmaManager::InitPackedRails(const HostPort &address)
+{
+    if (packedDevices_.empty()) {
+        return Status::OK();
+    }
+    LOG(INFO) << "Packed UDMA rail=0 device=" << packedDevices_[0].name << " eid_index=" << packedDevices_[0].eid;
+    for (size_t i = 1; i < packedDevices_.size(); ++i) {
+        const auto &spec = packedDevices_[i];
+        std::unique_ptr<UrmaManager> rail(new UrmaManager());
+        rail->packedSecondary_ = true;
+        rail->urmaResource_->SetPackedSecondary();
+        urma_device_t *device = nullptr;
+        RETURN_IF_NOT_OK(UrmaGetDeviceByName(spec.name, device));
+        RETURN_IF_NOT_OK(rail->urmaResource_->Init(device, spec.eid, false));
+        RETURN_IF_NOT_OK(rail->InitLocalUrmaInfo(address));
+        rail->localUrmaInfo_.uniqueInstanceId = localUrmaInfo_.uniqueInstanceId;
+        for (uint32_t j = 0; j < PackedRailCount(); ++j) {
+            CHECK_FAIL_RETURN_STATUS(PackedRail(j).localUrmaInfo_.eid != rail->localUrmaInfo_.eid,
+                                     K_INVALID, "Packed UDMA rails have duplicate EIDs");
+        }
+        rail->initState_ = INITIALIZED;
+        rail->waitInit_.Set();
+        rail->serverEventThread_ = std::make_unique<Thread>(&UrmaManager::ServerEventHandleThreadMain, rail.get());
+        rail->serverEventThread_->set_name("PackedPollJfc");
+        rail->aeHandler_.Init(rail->urmaResource_.get());
+        rail->aeHandler_.Start(rail->serverStop_);
+        packedRails_.emplace_back(std::move(rail));
+        LOG(INFO) << "Packed UDMA rail=" << i << " device=" << spec.name << " eid_index=" << spec.eid;
+    }
+    return Status::OK();
+}
+
+Status UrmaManager::AddPackedHandshakes(const std::string &peer, UrmaHandshakeReqPb &req)
+{
+    if (!req.client_id().empty() || packedRails_.empty()) {
+        return Status::OK();
+    }
+    for (const auto &rail : packedRails_) {
+        auto info = rail->localUrmaInfo_;
+        RETURN_IF_NOT_OK(rail->GetOrCreateLocalJetty(peer, info.jfrId, JettyType::RECV));
+        auto &extra = *req.add_packed_rails();
+        info.ToProto(extra);
+        RETURN_IF_NOT_OK(rail->GetSegmentInfo(extra));
+    }
+    return Status::OK();
+}
+
+Status UrmaManager::ExchangePackedHandshakes(const UrmaHandshakeReqPb &req, UrmaHandshakeRspPb &rsp)
+{
+    if (!req.packed_rails_size()) {
+        return ExchangeJfr(req, rsp);
+    }
+    CHECK_FAIL_RETURN_STATUS(ValidPackedPeers(req, PackedRailCount()), K_INVALID, "Invalid packed worker handshake");
+    std::vector<UrmaHandshakeRspPb> replies(packedRails_.size());
+    for (size_t i = 0; i < packedRails_.size(); ++i) {
+        RETURN_IF_NOT_OK(packedRails_[i]->ExchangeJfr(req.packed_rails(i), replies[i]));
+        CHECK_FAIL_RETURN_STATUS(replies[i].has_hand_shake(), K_INVALID, "Missing secondary handshake");
+    }
+    RETURN_IF_NOT_OK(ExchangeJfr(req, rsp));
+    for (auto &reply : replies) {
+        rsp.mutable_hand_shake()->add_packed_rails()->Swap(reply.mutable_hand_shake());
+    }
+    return Status::OK();
+}
+
+Status UrmaManager::FinalizePackedHandshakes(const UrmaHandshakeRspPb &rsp)
+{
+    const auto &peer = rsp.hand_shake();
+    CHECK_FAIL_RETURN_STATUS(ValidPackedPeers(peer, PackedRailCount()), K_NOT_SUPPORTED,
+                             "Peer did not negotiate all packed UDMA rails");
+    for (size_t i = 0; i < packedRails_.size(); ++i) {
+        UrmaHandshakeRspPb extra;
+        extra.mutable_hand_shake()->CopyFrom(peer.packed_rails(i));
+        RETURN_IF_NOT_OK(packedRails_[i]->FinalizeOutboundConnection(extra));
+    }
+    return FinalizeOutboundConnection(rsp);
 }
 
 Status UrmaManager::InitMemoryBufferPool()
@@ -383,7 +479,7 @@ Status UrmaManager::InitLocalUrmaInfo(const HostPort &hostport)
 Status UrmaManager::UrmaInit()
 {
     LOG(INFO) << "UrmaManager::UrmaInit()";
-    if (!datasystem::urma_dlopen::Init()) {
+    if (!datasystem::urma_dlopen::Init(packedDevices_.empty())) {
         RETURN_STATUS_LOG_ERROR(K_URMA_ERROR, "Failed to initialize URMA dlopen loader");
     }
     LOG_IF_ERROR(RegisterUrmaLog(), "Failed to register urma log to datasystem, may check log in /var/log/umdk/urma");
@@ -608,6 +704,9 @@ Status UrmaManager::RegisterSegment(const uint64_t &segAddress, const uint64_t &
 {
     UrmaLocalSegmentMap::const_accessor constAccessor;
     RETURN_IF_NOT_OK(GetOrRegisterSegment(segAddress, segSize, constAccessor));
+    for (auto &rail : packedRails_) {
+        RETURN_IF_NOT_OK(rail->RegisterSegment(segAddress, segSize));
+    }
     return Status::OK();
 }
 
@@ -976,7 +1075,7 @@ Status UrmaManager::CheckCompletionRecordStatus(urma_cr_t completeRecords[], int
     for (int i = 0; i < count; i++) {
 #ifdef BUILD_PIPLN_H2D
         // redirect pipeline h2d events
-        if (OsXprtPipln::PiplnH2DRecvEventHook(&completeRecords[i]))
+        if (!packedSecondary_ && OsXprtPipln::PiplnH2DRecvEventHook(&completeRecords[i]))
             continue;
 #endif
         auto crStatus = completeRecords[i].status;
@@ -1171,7 +1270,7 @@ Status UrmaManager::ImportTargetJetty(const UrmaJfrInfo &remoteInfo, std::unique
     RETURN_IF_NOT_OK(BuildRemoteJetty(remoteInfo, remoteJetty));
     bondpRemoteJetty.base = remoteJetty;
     bondpRemoteJetty.jetty = localJetty;
-    bondpRemoteJetty.base.flag.bs.has_drv_ext = 1;
+    bondpRemoteJetty.base.flag.bs.has_drv_ext = urmaResource_->IsBonding() ? 1 : 0;
     Timer timer;
     METRIC_TIMER(metrics::KvMetricId::URMA_IMPORT_JFR);
     RETURN_IF_NOT_OK_PRINT_ERROR_MSG(
@@ -1296,7 +1395,7 @@ Status UrmaManager::UrmaWriteImpl(const UrmaWriteArgs &args, std::vector<uint64_
     urma_jfs_wr_flag_t flag{};
     flag.bs.complete_enable = 1;
     const bool useNumaAffinity =
-        IsUbNumaAffinityEnabled() && args.srcChipId != INVALID_CHIP_ID && args.dstChipId != INVALID_CHIP_ID;
+        urmaResource_->IsBonding() && IsUbNumaAffinityEnabled() && args.srcChipId != INVALID_CHIP_ID && args.dstChipId != INVALID_CHIP_ID;
 
     uint64_t writtenSize = 0;
     uint64_t remainSize = args.size;
@@ -1561,6 +1660,8 @@ Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::
                                          FormatString("Failed to find jfr from %s", remoteConnectionId));
     auto &connection = constAccessor->second;
     CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(connection != nullptr, K_RUNTIME_ERROR, "Urma connection is null");
+    CHECK_FAIL_RETURN_STATUS(!remoteInfo.packedInstance || connection->GetUrmaJfrInfo().uniqueInstanceId
+                                 == *remoteInfo.packedInstance, K_URMA_NEED_CONNECT, "Packed peer changed");
     UrmaRemoteSegmentMap::const_accessor remoteSegAccessor;
     RETURN_IF_NOT_OK(connection->GetRemoteSeg(segVa, remoteSegAccessor));
     const auto sgeNum = objInfos.size();
@@ -1728,6 +1829,9 @@ Status UrmaManager::RemoveRemoteResources(const std::string &connectionKey, bool
 
 Status UrmaManager::RemoveRemoteDevice(const std::string &deviceId)
 {
+    for (auto &rail : packedRails_) {
+        LOG_IF_ERROR(rail->RemoveRemoteDevice(deviceId), "Failed to remove secondary URMA connection");
+    }
     return RemoveRemoteResources(deviceId, false);
 }
 

@@ -59,7 +59,9 @@
 #include "datasystem/common/string_intern/string_pool.h"
 #include "datasystem/common/util/format.h"
 #include "datasystem/common/util/uuid_generator.h"
+#include "datasystem/common/rdma/fast_transport_base.h"
 #include "datasystem/common/rdma/fast_transport_manager_wrapper.h"
+#include "datasystem/common/shared_memory/arena.h"
 #include "datasystem/common/rpc/brpc_stream_close_helper.h"
 #include "datasystem/common/rpc/rpc_auth_key_manager.h"
 #include "datasystem/common/rpc/rpc_stub_cache_mgr.h"
@@ -1125,6 +1127,13 @@ Status WorkerOCServer::Init()
 
     RETURN_IF_NOT_OK_PRINT_ERROR_MSG(InitializeFastTransportManager(hostPort_),
                                      "Fast transport (URMA/RDMA) init failed");
+    // The first Worker handshake must advertise the same registered data arena on every device.
+    if (IsUrmaEnabled() && IsRegisterWholeArenaEnabled()) {
+        auto *allocator = memory::Allocator::Instance();
+        std::shared_ptr<memory::ArenaGroup> arenas;
+        RETURN_IF_NOT_OK(allocator->GetArenaManager()->GetOrCreateArenaGroup(
+            { DEFAULT_TENANT_ID, memory::CacheType::MEMORY }, allocator->GetMaxMemoryLimit(), arenas));
+    }
     RETURN_IF_NOT_OK(RpcStubCacheMgr::Instance().Init(FLAGS_max_rpc_session_num, hostPort_));
     InitSlotWorkerNamespace();
     if (IsSupportL2Storage(GetCurrentStorageType())) {

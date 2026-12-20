@@ -18,7 +18,8 @@
  * Description: Defines the worker worker service processing main class.
  */
 #include "datasystem/worker/object_cache/packed_intervals.h"
-#include "datasystem/worker/object_cache/packed_gather.h"
+#include "datasystem/worker/object_cache/packed_multirail.h"
+#include <atomic>
 #include "datasystem/common/flags/flags.h"
 #include "datasystem/worker/object_cache/worker_worker_oc_service_impl.h"
 #include "datasystem/worker/object_cache/interval_owner_hints.h"
@@ -43,6 +44,10 @@
 #include "datasystem/common/object_cache/shm_guard.h"
 #include "datasystem/common/os_transport_pipeline/os_transport_pipeline_worker_api.h"
 #include "datasystem/common/rdma/fast_transport_manager_wrapper.h"
+#include "datasystem/common/rdma/packed_rails.h"
+#ifdef USE_URMA
+#include "datasystem/common/rdma/urma_manager.h"
+#endif
 #ifdef USE_NPU
 #include "datasystem/common/rdma/npu/remote_h2d_manager.h"
 #endif
@@ -58,6 +63,7 @@
 #include "datasystem/common/perf/perf_manager.h"
 #include "datasystem/worker/object_cache/worker_oc_service_impl.h"
 
+DS_DEFINE_uint32(hisparse_packed_stripe_bytes, 8192, "Minimum packed bytes to stripe on independent UDMA devices.");
 DS_DEFINE_uint32(hisparse_packed_sge, 13, "Maximum local SGE per packed URMA WRITE (1..13).");
 DS_DEFINE_uint32(hisparse_packed_chain, 20, "Maximum WRITE requests per packed URMA post (1..32, up to 256 SGE).");
 DS_DEFINE_uint32(hisparse_packed_merge, 0, "Packed URMA ranges: 0 legacy, 1 no folding, 2 fold adjacent per object.");
@@ -926,6 +932,55 @@ Status WorkerWorkerOCServiceImpl::PrepareBatchGetObjectRemoteReq(BatchGetObjectR
     return CheckConnectionStable(*singleReq);
 }
 
+#ifdef USE_URMA
+static Status WritePackedRails(const RemoteSegInfo &target, const std::vector<LocalSgeInfo> &spans,
+                               const packed::GatherLimits &limits, uint64_t bytes, uint32_t count,
+                               const std::shared_ptr<void> &guard, BatchGetObjectRemoteRspPb &rsp, size_t &posts,
+                               bool &pending)
+{
+    auto &manager = UrmaManager::Instance();
+    const auto peer = HostPort(target.host, target.port).ToString();
+    const auto threshold = FLAGS_hisparse_packed_stripe_bytes;
+    static std::atomic<uint32_t> next{ 0 };
+    const auto first = bytes < threshold ? next.fetch_add(1, std::memory_order_relaxed) % count : 0;
+    packed::RailPlans plans;
+    RETURN_IF_NOT_OK(packed::PlanRails(spans, limits, bytes, count, threshold, first, plans));
+    for (size_t i = 0; i < count; ++i) {
+        if (plans[i].bytes) {
+            RETURN_IF_NOT_OK(manager.PackedRail(i).CheckUrmaConnectionStable(peer, *target.packedInstance));
+        }
+    }
+
+    auto submit = [&](size_t i, const packed::RailPost &batch, std::vector<uint64_t> &keys) {
+        auto &rail = manager.PackedRail(i);
+        auto remote = target;
+        remote.segOffset += batch.offset;
+        ++posts;
+        auto rc = rail.UrmaGatherWrite(remote, batch.spans, false, keys, guard);
+        if (rc.IsError() && !keys.empty()) {
+            // Partial post cleanup already waited for this rail. Never consume its keys twice.
+            pending = true;
+            keys.clear();
+        }
+        VLOG(1) << "HiSparse packed post rail=" << i << " offset=" << batch.offset << " spans=" << batch.spans.size()
+                << " wrs=" << keys.size() << " status=" << static_cast<int>(rc.GetCode());
+        return rc;
+    };
+    auto drain = [&](size_t i, std::vector<uint64_t> &keys) {
+        auto rc = manager.PackedRail(i).WaitGather(keys, guard);
+        pending |= !keys.empty();
+        return rc;
+    };
+    RETURN_IF_NOT_OK(packed::SubmitRailWaves(plans, submit, drain));
+    for (size_t i = 0; i < count; ++i) {
+        rsp.add_packed_rail_bytes(plans[i].bytes);
+        VLOG(1) << "HiSparse packed completed rail=" << i << " bytes=" << plans[i].bytes
+                << " posts=" << plans[i].posts.size() << " threshold=" << threshold;
+    }
+    return Status::OK();
+}
+#endif
+
 Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteReqPb &req,
                                                     BatchGetObjectRemoteRspPb &rsp, std::vector<RpcMessage> &payload,
                                                     bool &pending)
@@ -936,6 +991,9 @@ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteRe
                                           return req.requests(i).object_key();
                                       }, groups));
     const bool dma = req.requests(0).has_urma_info();
+    CHECK_FAIL_RETURN_STATUS(!req.packed_rail_count() || (dma && req.packed_rail_count() > 1
+                                 && req.packed_rail_count() <= MAX_PACKED_RAILS && !req.urma_instance_id().empty()),
+                             K_INVALID, "Invalid packed rail request");
     const bool tracing = VLOG_IS_ON(1);
     Timer packedTimer;
     using Sources = std::vector<packed::Source>;
@@ -960,7 +1018,13 @@ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteRe
     packed::GatherLimits limits{ FLAGS_hisparse_packed_sge, FLAGS_hisparse_packed_chain, FLAGS_hisparse_packed_merge, 0 };
     if (dma) {
 #ifdef USE_URMA
-        limits.wrBytes = std::min<uint64_t>(UrmaManager::Instance().MaxGatherWriteBytes(), UINT32_MAX);
+        auto &manager = UrmaManager::Instance();
+        CHECK_FAIL_RETURN_STATUS(!req.packed_rail_count() || req.packed_rail_count() == manager.PackedRailCount(),
+                                 K_NOT_SUPPORTED, "Packed peer requested a different number of devices");
+        limits.wrBytes = std::min<uint64_t>(manager.MaxGatherWriteBytes(), UINT32_MAX);
+        for (uint32_t i = 1; i < req.packed_rail_count(); ++i) {
+            limits.wrBytes = std::min(limits.wrBytes, manager.PackedRail(i).MaxGatherWriteBytes());
+        }
 #endif
         CHECK_FAIL_RETURN_STATUS(limits.Valid(), K_INVALID, "Invalid packed gather limits");
         spans.reserve(req.interval_sizes_size());
@@ -1005,23 +1069,38 @@ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteRe
         }
         remote.packedSgeLimit = static_cast<uint8_t>(limits.sge);
         remote.packedLegacyFold = limits.merge == packed::GatherLimits::LEGACY;
-        std::vector<uint64_t> events;
-        auto submit = [&](const std::vector<LocalSgeInfo> &batch) -> Status {
-            auto rc = UrmaGatherWrite(remote, batch, true, events, pinned);
-            // Blocking WaitGather leaves only unconfirmed events in this vector.
-            pending = rc.IsError() && !events.empty();
+        if (req.packed_rail_count()) {
+#ifdef USE_URMA
+            remote.packedInstance = &req.urma_instance_id();
+            auto rc = WritePackedRails(remote, spans, limits, end - remote.segOffset, req.packed_rail_count(),
+                                       pinned, rsp, posts, pending);
             if (pending) {
                 packed::Fence<Sources>::Hold(std::move(pinned));
-                RETURN_STATUS(K_URMA_WAIT_TIMEOUT, "Packed write completion unconfirmed");
+                RETURN_STATUS(K_URMA_WAIT_TIMEOUT, "Packed rail completion unconfirmed");
             }
             RETURN_IF_NOT_OK(rc);
-            for (const auto &span : batch) {
-                remote.segOffset += span.writeSize;
-            }
-            ++posts;
-            return Status::OK();
-        };
-        RETURN_IF_NOT_OK(packed::SubmitGatherBatches(spans, limits, end - remote.segOffset, submit));
+#else
+            RETURN_STATUS(K_NOT_SUPPORTED, "Packed rails require URMA");
+#endif
+        } else {
+            std::vector<uint64_t> events;
+            auto submit = [&](const std::vector<LocalSgeInfo> &batch) -> Status {
+                auto rc = UrmaGatherWrite(remote, batch, true, events, pinned);
+                // Blocking WaitGather leaves only unconfirmed events in this vector.
+                pending = rc.IsError() && !events.empty();
+                if (pending) {
+                    packed::Fence<Sources>::Hold(std::move(pinned));
+                    RETURN_STATUS(K_URMA_WAIT_TIMEOUT, "Packed write completion unconfirmed");
+                }
+                RETURN_IF_NOT_OK(rc);
+                for (const auto &span : batch) {
+                    remote.segOffset += span.writeSize;
+                }
+                ++posts;
+                return Status::OK();
+            };
+            RETURN_IF_NOT_OK(packed::SubmitGatherBatches(spans, limits, end - remote.segOffset, submit));
+        }
     }
     rsp.set_read_interval_version(packed::VERSION);
     VLOG(1) << "HiSparse packed source keys=" << groups.size() << " intervals=" << req.interval_sizes_size()

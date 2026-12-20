@@ -586,6 +586,10 @@ Status ArenaManager::DestroyAllArenaGroup()
 
 void ArenaManager::SetReleaseableTenant(const ArenaGroupKey &key)
 {
+    if (key.type == CacheType::MEMORY && key.tenantId == DEFAULT_TENANT_ID
+        && IsUrmaEnabled() && IsRegisterWholeArenaEnabled()) {
+        return;
+    }
     auto releaseHandler = [key]() {
         LOG(INFO) << FormatString("[TENANT RELEASER]Destroy arena group for %s", key.tenantId);
         LOG_IF_ERROR(datasystem::memory::Allocator::Instance()->DestroyArenaGroup(key),

@@ -27,7 +27,7 @@
 namespace datasystem {
 namespace urma_dlopen {
 
-bool Init();
+bool Init(bool loadBonding = true);
 bool IsAvailable();
 void Cleanup();
 

@@ -650,8 +650,14 @@ ds_cc_library(
 
 ds_cc_library(
     name = "packed_intervals",
-    hdrs = ["packed_intervals.h"],
+    hdrs = [
+        "packed_gather.h",
+        "packed_intervals.h",
+        "packed_multirail.h",
+    ],
     deps = [
+        "//src/datasystem/common/rdma:packed_rails",
+        "//src/datasystem/common/rdma:rdma_util",
         ":interval_owner_hints",
         ":object_kv",
         "//src/datasystem/common/object_cache:shm_guard",

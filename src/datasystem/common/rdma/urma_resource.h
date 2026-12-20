@@ -586,6 +586,21 @@ public:
      */
     Status Init(urma_device_t *device, uint32_t eidIndex, bool isBondingDevice = false);
 
+    void SetPackedSecondary()
+    {
+        packedSecondary_ = true;
+    }
+
+    bool IsBonding() const
+    {
+        return isBonding_;
+    }
+
+    urma_device_t *GetDevice() const
+    {
+        return device_;
+    }
+
     /**
      * @brief Release all owned Urma resources.
      */
@@ -739,6 +754,9 @@ private:
     const urma_token_t urmaToken_ = { 0xACFE };  // default token
     uint8_t jfsPriority_ = 0;
     uint8_t jettyPriority_ = 0;
+    bool packedSecondary_ = false;
+    bool isBonding_ = false;
+    urma_device_t *device_ = nullptr;
     urma_device_attr_t urmaDeviceAttribute_ = {};
     std::unique_ptr<UrmaContext> context_;
     std::unique_ptr<UrmaJfce> jfce_;

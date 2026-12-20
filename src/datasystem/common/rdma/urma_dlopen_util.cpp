@@ -119,10 +119,10 @@ void *CallPtr(const char *name, Args... args)
 namespace datasystem {
 namespace urma_dlopen {
 
-bool Init()
+bool Init(bool loadBonding)
 {
     if (g_init) {
-        return true;
+        return !loadBonding || g_urmaUbAgg != nullptr;
     }
     g_urma = TryLoadLib(urmaLibs);
     if (!g_urma) {
@@ -130,11 +130,13 @@ bool Init()
         Cleanup();
         return false;
     }
-    g_urmaUbAgg = TryLoadLib(urmaUbAggLibs);
-    if (!g_urmaUbAgg) {
-        LOG(ERROR) << "[UrmaDlopen] Failed to load liburma_ubagg: " << dlerror();
-        Cleanup();
-        return false;
+    if (loadBonding) {
+        g_urmaUbAgg = TryLoadLib(urmaUbAggLibs);
+        if (!g_urmaUbAgg) {
+            LOG(ERROR) << "[UrmaDlopen] Failed to load liburma_ubagg";
+            Cleanup();
+            return false;
+        }
     }
     g_init = true;
     return true;

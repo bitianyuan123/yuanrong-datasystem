@@ -9,6 +9,11 @@ package(
 
 # Header-only target: needed by common_shared_memory (breaks cycle)
 ds_cc_library(
+    name="packed_rails",
+    hdrs=["packed_rails.h"],
+)
+
+ds_cc_library(
     name="fast_transport_base_header",
     hdrs=["fast_transport_base.h"],
 )
@@ -103,6 +108,7 @@ ds_cc_library(
         "rdma_util.h",
     ],
     deps=[
+        ":packed_rails",
         ":fast_transport_base_header",
         ":urma_dlopen_util",
         "//src/datasystem/common/flags:ds_flags",

@@ -20,6 +20,18 @@
 #include <gtest/gtest.h>
 
 namespace datasystem {
+TEST(UrmaPackedResourceTest, SecondaryCannotUseBonding)
+{
+    UrmaResource resource;
+    resource.SetPackedSecondary();
+    resource.Clear();
+
+    urma_device_t device{};
+    EXPECT_EQ(resource.Init(&device, 0, true).GetCode(), K_INVALID);
+    EXPECT_FALSE(resource.IsBonding());
+    EXPECT_EQ(resource.GetDevice(), nullptr);
+}
+
 class UrmaGatherCompletionTest : public ::testing::Test {
 protected:
     void SetUp() override

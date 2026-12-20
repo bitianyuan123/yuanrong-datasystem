@@ -554,6 +554,9 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
 {
     Clear();
     CHECK_FAIL_RETURN_STATUS(device != nullptr, K_INVALID, "URMA device is null");
+    CHECK_FAIL_RETURN_STATUS(!packedSecondary_ || !isBondingDevice, K_INVALID, "Packed secondary must be physical");
+    device_ = device;
+    isBonding_ = isBondingDevice;
     urma_status_t ret = ds_urma_query_device(device, &urmaDeviceAttribute_);
     if (ret != URMA_SUCCESS) {
         RETURN_STATUS(K_URMA_ERROR, FormatString("Failed to urma query device, ret = %d", ret));
@@ -580,7 +583,9 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
 
     constexpr uint32_t threadCount = 1;
     deleteJettyThread_ = std::make_unique<ThreadPool>(0, threadCount, "RetireJfs");
-    RETURN_IF_NOT_OK(OsXprtPipln::InitOsPiplnRH2DEnv(context_->Raw(), jfc_->Raw(), jfce_->Raw(), JETTY_SIZE));
+    if (!packedSecondary_) {
+        RETURN_IF_NOT_OK(OsXprtPipln::InitOsPiplnRH2DEnv(context_->Raw(), jfc_->Raw(), jfce_->Raw(), JETTY_SIZE));
+    }
     return Status::OK();
 }
 
@@ -658,7 +663,10 @@ uint64_t UrmaResource::GetMaxWriteSize() const
 
 void UrmaResource::Clear()
 {
-    OsXprtPipln::UnInitOsPiplnRH2DEnv();
+    deleteJettyThread_.reset();
+    if (!packedSecondary_) {
+        OsXprtPipln::UnInitOsPiplnRH2DEnv();
+    }
 
     {
         std::lock_guard<std::mutex> lock(jettyRegistryMutex_);
@@ -672,6 +680,8 @@ void UrmaResource::Clear()
         std::lock_guard<std::mutex> pendingDeleteLock(pendingDeleteMutex_);
         pendingDeleteJettys_.clear();
     }
+    device_ = nullptr;
+    isBonding_ = false;
     jettyPriority_ = 0;
     jfc_.reset();
     jfce_.reset();
