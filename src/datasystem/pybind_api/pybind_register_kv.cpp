@@ -54,9 +54,8 @@ Status SetImmutableEntry(ObjectClientImpl &client, const std::string &key, const
     return rc;
 }
 
-std::vector<Status> SetImmutableBatch(ObjectClientImpl &client, const std::vector<std::string> &keys,
-                                      const std::vector<py::buffer> &values, WriteMode mode, const std::string &host,
-                                      int port)
+std::vector<py::buffer_info> ImmutableBuffers(const std::vector<std::string> &keys,
+                                               const std::vector<py::buffer> &values)
 {
     if (keys.empty() || keys.size() > MAX_IMMUTABLE_BATCH_SIZE || keys.size() != values.size()) {
         throw py::value_error("Invalid fixed-owner immutable batch size");
@@ -70,6 +69,51 @@ std::vector<Status> SetImmutableBatch(ObjectClientImpl &client, const std::vecto
         }
         buffers.emplace_back(std::move(info));
     }
+    return buffers;
+}
+
+std::vector<Status> SetImmutableGroup(ObjectClientImpl &client, const std::vector<std::string> &keys,
+                                      const std::vector<py::buffer> &values, WriteMode mode, const std::string &host,
+                                      int port)
+{
+    if (mode != WriteMode::NONE_L2_CACHE) {
+        throw py::value_error("Grouped immutable writes require a non-durable scope");
+    }
+    auto buffers = ImmutableBuffers(keys, values);
+    py::gil_scoped_release release;
+    TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
+    std::vector<StringView> payloads;
+    payloads.reserve(buffers.size());
+    size_t total = 0;
+    for (const auto &buffer : buffers) {
+        payloads.emplace_back(reinterpret_cast<const char *>(buffer.ptr), buffer.size);
+        total += buffer.size;
+    }
+    auto access = AccessRecorder::Object(AccessRecorderKey::DS_KV_CLIENT_MSETNX);
+    std::vector<std::string> failed;
+    auto rc = client.SetImmutableGroupOnWorker(keys, payloads, HostPort(host, port), failed);
+    access.ObjectKeysRef(keys).WriteModeProvider([mode] { return static_cast<int>(mode); })
+        .Result(rc).DataSize(total).Record();
+    std::vector<Status> results(keys.size(), rc);
+    if (rc.IsOk() && !failed.empty()) {
+        std::unordered_set<std::string> missing(failed.begin(), failed.end());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (missing.erase(keys[i])) {
+                results[i] = Status(K_RUNTIME_ERROR, "Fixed-owner immutable publication failed");
+            }
+        }
+        if (!missing.empty()) {
+            throw std::runtime_error("Unknown key in immutable publication response");
+        }
+    }
+    return results;
+}
+
+std::vector<Status> SetImmutableBatch(ObjectClientImpl &client, const std::vector<std::string> &keys,
+                                      const std::vector<py::buffer> &values, WriteMode mode, const std::string &host,
+                                      int port)
+{
+    auto buffers = ImmutableBuffers(keys, values);
     std::vector<Status> results;
     results.reserve(keys.size());
     const HostPort owner(host, port);
@@ -417,6 +461,7 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
                  return SetImmutableEntry(client, key, info, mode, HostPort(host, port), dependencies);
              })
         .def("SetImmutableBatch", &SetImmutableBatch)
+        .def("SetImmutableGroup", &SetImmutableGroup)
         .def("ChangeReferences",
              [](ObjectClientImpl &client, const std::vector<std::string> &keys, bool increase) {
                  py::gil_scoped_release release;

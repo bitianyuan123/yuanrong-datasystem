@@ -133,6 +133,163 @@ class NativeMemoryKV(MemoryKV):
             self.set_immutable(key, data, durable=durable)
 
 
+class GroupMemoryKV(NativeMemoryKV):
+    supports_immutable_group = True
+
+    def __init__(self):
+        super().__init__()
+        self.groups = []
+
+    def set_immutable_group(self, entries, *, durable):
+        self.groups.append([key for key, _ in entries])
+        for key, data in entries:
+            self.set_immutable(key, data, durable=durable)
+
+
+class SealedBatchTest(unittest.TestCase):
+    def setUp(self):
+        flags = patch.dict("os.environ", HISPARSE_SEAL_MULTI_PUBLISH="1", HISPARSE_NATIVE_NX_BATCH="0",
+                           HISPARSE_PRIVATE_DATA_RECEIPT="0")
+        flags.start()
+        self.addCleanup(flags.stop)
+        self.kv = GroupMemoryKV()
+
+    def test_shared_op_id_distinct_scopes_and_exact_profiles(self):
+        for receipt in ("0", "1"):
+            for mode in ("strict", "standard"):
+                with self.subTest(receipt=receipt, mode=mode):
+                    self.kv.groups.clear()
+                    with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT=receipt):
+                        root = HiSparseStore(self.kv, 12, profile=True, integrity_mode=mode,
+                                             sparse_chunk_bytes=2 if mode == "strict" else 0)
+                    a, b = root.private_request(), root.private_request()
+                    self.assertEqual(a.store.sealed_batch_domain, b.store.sealed_batch_domain)
+                    for req in (a, b):
+                        self.assertEqual(req.store.scope_write_snapshot(), {})
+                    x = a.store.begin_write("same", 6)
+                    x.view[:] = b"abcdef"
+                    y = b.store.begin_sealed_write("same", memoryview(b"1234"))
+                    z = a.store.begin_sealed_write("other", memoryview(b"78"))
+                    sample = {}
+                    refs = a.store.commit_sealed_batch([x, y, z], profile_out=sample)
+                    self.assertEqual(sample["write_intent_verify_calls"], 1)
+                    self.assertEqual(sample["write_data_set_keys"], 3)
+                    self.assertGreater(sample["write_owner_ns"], 0)
+                    self.assertEqual(root.window_used, 0)
+                    self.assertEqual(root.peak_window_bytes, 12)
+                    self.assertEqual([r.size for r in refs], [6, 4, 2])
+                    self.assertEqual([self.kv.values[r.key] for r in refs], [b"abcdef", b"1234", b"78"])
+                    self.assertEqual([lease.store.commit(lease) for lease in (x, y, z)], refs)
+                    stats = root.profile_snapshot()
+                    phases = 3 - int(receipt)
+                    self.assertEqual(stats["write_multi_publish_calls"], phases)
+                    self.assertEqual(stats["write_batch_verify_calls"], phases - 1)
+                    self.assertEqual([len(g) for g in self.kv.groups], [3] * phases)
+                    self.assertEqual(stats.get("write_confirm_calls", 0), int(mode == "standard"))
+                    self.assertEqual(stats.get("write_native_batch_calls", 0), 0)
+                    sa, sb = a.store.scope_write_snapshot(), b.store.scope_write_snapshot()
+                    for key, count in stats.items():
+                        if key.startswith("write_"):
+                            self.assertEqual(sa[key] + sb[key], count, key)
+                    self.assertEqual([sa["write_data_set_keys"], sb["write_data_set_keys"]], [2, 1])
+                    if mode == "standard":
+                        self.assertEqual([sa["write_confirm_bytes"], sb["write_confirm_bytes"]], [8, 4])
+                    a.close(batch_size=16)
+                    self.assertEqual(b.store.query_commit("same"), refs[1])
+                    self.assertEqual(self.kv.values[refs[1].key], b"1234")
+                    b.close()
+                    self.assertFalse(self.kv.values)
+
+    def test_preflight_rejects_invalid_batches_and_missing_binding(self):
+        root = HiSparseStore(NativeMemoryKV(), 1024)
+        a, b = root.private_request(), root.private_request()
+        other = HiSparseStore(root._writer, 10).private_request()
+        durable = HiSparseStore(root._writer, 10, durable=True).private_request()
+        self.assertIsNone(durable.store.sealed_batch_domain)
+        alternate = root.private_request("dr1-" + "a" * 32)
+        alias = root.private_request(a.secret)
+        root._writer.writes.clear()
+        x, y = a.store.begin_write("x", 1), b.store.begin_write("x", 1)
+        closed = a.store.begin_write("aborted", 1)
+        a.store.abort(closed)
+        invalid = [scope.store.begin_write("x", 1) for scope in (other, durable, alternate, alias)]
+        invalid.extend((root.begin_write("public", 1), closed, x))
+        for candidate in invalid:
+            with self.assertRaises(ValueError):
+                a.store.commit_sealed_batch([x, candidate])
+        extra = [a.store.begin_write(str(i), 1) for i in range(257)]
+        for entries in ([], extra):
+            with self.assertRaises(ValueError):
+                a.store.commit_sealed_batch(entries)
+        with self.assertRaises(NotImplementedError):
+            a.store.commit_sealed_batch([x, y])
+        self.assertFalse(root._writer.writes)
+        for lease in invalid + extra + [y]:
+            lease.store.abort(lease)
+        self.assertEqual(root.window_used, 0)
+
+    def test_unknown_completion_keeps_window_and_blocks_handoff_until_reconciled(self):
+        for stage in (".intent.", ".data.", ".receipt."):
+            with self.subTest(stage=stage):
+                root = HiSparseStore(self.kv, 8, profile=True)
+                a, b = root.private_request(), root.private_request()
+                a.store.scope_write_snapshot()
+                leases = [req.store.begin_sealed_write("x", memoryview(b"1234")) for req in (a, b)]
+                self.kv.fail_write = stage
+                with self.assertRaises(TimeoutError):
+                    a.store.commit_sealed_batch(leases)
+                self.assertEqual(root.profile_snapshot()["write_failed_groups"], 1)
+                self.assertEqual(a.store.scope_write_snapshot(), {})
+                self.assertEqual(root.window_used, 8)
+                self.assertEqual(a.store.query_commit("x") is not None, stage == ".receipt.")
+                self.assertIsNone(b.store.query_commit("x"))
+                with self.assertRaises(BufferError):
+                    b.seal_handoff("test", {}, {})
+                with self.assertRaises(BufferError):
+                    a.close()
+                for lease in leases:
+                    lease.store.abort(lease)
+                self.assertEqual(root.window_used, 0)
+                leases = [req.store.begin_sealed_write("x", memoryview(b"1234")) for req in (a, b)]
+                refs = a.store.commit_sealed_batch(leases)
+                self.assertEqual([req.store.query_commit("x") for req in (a, b)], refs)
+                a.close()
+                b.close()
+                self.assertFalse(self.kv.values)
+
+    def test_conflicting_intent_stops_group_before_data_without_changing_original(self):
+        root = HiSparseStore(self.kv, 8)
+        a, b = root.private_request(), root.private_request()
+        previous = a.put("x", b"wxyz")
+        leases = [req.store.begin_sealed_write("x", memoryview(b"1234")) for req in (a, b)]
+        with self.assertRaises(CommitConflict):
+            b.store.commit_sealed_batch(leases)
+        self.assertEqual(len(self.kv.groups), 1)
+        self.assertEqual(self.kv.values[previous.key], b"wxyz")
+        for lease in leases:
+            lease.store.abort(lease)
+        a.close()
+        b.close()
+        self.assertFalse(self.kv.values)
+
+    def test_nx_and_single_write_fallbacks_keep_batch_readback(self):
+        for native in ("0", "1"):
+            with patch.dict("os.environ", HISPARSE_NATIVE_NX_BATCH=native, HISPARSE_SEAL_MULTI_PUBLISH="0"):
+                root = HiSparseStore(self.kv, 8, profile=True)
+            a, b = root.private_request(), root.private_request()
+            leases = [req.store.begin_sealed_write("x", memoryview(b"1234")) for req in (a, b)]
+            with ThreadPoolExecutor(2) as pool:
+                refs = b.store.commit_sealed_batch(leases, executor=pool)
+            self.assertEqual([req.store.query_commit("x") for req in (a, b)], refs)
+            self.assertFalse(self.kv.groups)
+            stats = root.profile_snapshot()
+            self.assertEqual(stats["write_batch_verify_calls"], 2)
+            self.assertEqual(stats.get("write_native_batch_calls", 0), int(native) * 6)
+            a.close()
+            b.close()
+            self.assertFalse(self.kv.values)
+
+
 class ImmutablePublicationTest(unittest.TestCase):
     def setUp(self):
         enabled = patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT="1", HISPARSE_NATIVE_NX_BATCH="1")

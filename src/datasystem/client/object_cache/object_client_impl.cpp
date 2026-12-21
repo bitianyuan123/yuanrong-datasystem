@@ -3715,6 +3715,43 @@ Status ObjectClientImpl::MSet(const std::vector<std::shared_ptr<Buffer>> &buffer
     return rc.IsError() ? rc : routedRc;
 }
 
+Status ObjectClientImpl::SetImmutableGroupOnWorker(const std::vector<std::string> &keys,
+                                                   const std::vector<StringView> &values, const HostPort &owner,
+                                                   std::vector<std::string> &failed)
+{
+    AccessTransportTracker::Reset();
+    PerfPoint point(PerfKey::CLIENT_MSET_INPUT_CHECK);
+    CHECK_FAIL_RETURN_STATUS(!owner.Empty() && !keys.empty() && keys.size() == values.size()
+                                 && Validator::IsBatchSizeUnderLimit(keys.size()),
+                             K_INVALID, "Invalid immutable group");
+    std::unordered_set<std::string_view> distinct;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        RETURN_IF_NOT_OK(CheckValidObjectKey(keys[i]));
+        CHECK_FAIL_RETURN_STATUS(!keys[i].empty() && !values[i].empty() && distinct.emplace(keys[i]).second,
+                                 K_INVALID, "Expected distinct keys and nonempty values");
+    }
+    failed.clear();
+    MSetParam param;
+    param.existence = ExistenceOpt::NX;
+    param.writeMode = WriteMode::NONE_L2_CACHE;
+    std::shared_lock<std::shared_timed_mutex> shutdownLck(shutdownMux_);
+    RETURN_IF_NOT_OK(IsClientReady());
+    RETURN_IF_NOT_OK(CheckLocalUbNodeAdmission());
+    ApiDeadlineGuard deadlineGuard(requestTimeoutMs_);
+    GetRequestContext()->reqTimeoutDuration.InitUs(ApiDeadline::Instance().ApiRemainingUs());
+    SetRouteContext route;
+    RETURN_IF_NOT_OK(BuildSetRouteContext(owner, route));
+    MSetRouteGroup group;
+    group.worker = owner;
+    group.keys = keys;
+    group.values = values;
+    client::TransportMSetResult result;
+    SetFailureStage stage = SetFailureStage::CREATE;
+    auto rc = ProcessTransportMSet(group, param, route, result, stage, point);
+    failed.assign(result.failedKeys.begin(), result.failedKeys.end());
+    return rc;
+}
+
 Status ObjectClientImpl::SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
                                               const HostPort &owner,
                                               const std::unordered_set<std::string> &dependencies)
