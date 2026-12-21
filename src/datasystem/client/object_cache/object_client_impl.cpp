@@ -4087,6 +4087,35 @@ Status ObjectClientImpl::MSet(const std::vector<std::shared_ptr<Buffer>> &buffer
     return HandleShmRefCountAfterMultiPublish(buffers, rsp);
 }
 
+Status ObjectClientImpl::SetImmutableGroupOnWorker(const std::vector<std::string> &keys,
+                                                   const std::vector<StringView> &values, const HostPort &owner,
+                                                   std::vector<std::string> &failed)
+{
+    AccessTransportTracker::Reset();
+    PerfPoint point(PerfKey::CLIENT_MSET_INPUT_CHECK);
+    CHECK_FAIL_RETURN_STATUS(!owner.Empty() && !keys.empty() && keys.size() == values.size()
+                                 && Validator::IsBatchSizeUnderLimit(keys.size()),
+                             K_INVALID, "Invalid immutable group");
+    std::unordered_set<std::string_view> distinct;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        RETURN_IF_NOT_OK(CheckValidObjectKey(keys[i]));
+        CHECK_FAIL_RETURN_STATUS(!keys[i].empty() && !values[i].empty() && distinct.emplace(keys[i]).second,
+                                 K_INVALID, "Expected distinct keys and nonempty values");
+    }
+    failed.clear();
+    MSetParam param;
+    param.existence = ExistenceOpt::NX;
+    param.writeMode = WriteMode::NONE_L2_CACHE;
+    CHECK_FAIL_RETURN_STATUS(!enableCrossNodeConnection_, K_INVALID, "Immutable writes require a fixed worker");
+    RETURN_IF_NOT_OK(IsClientReady());
+    ApiDeadlineGuard deadlineGuard(requestTimeoutMs_);
+    std::shared_ptr<IClientWorkerApi> worker;
+    std::unique_ptr<Raii> guard;
+    RETURN_IF_NOT_OK(GetAvailableWorkerApi(worker, guard));
+    CHECK_FAIL_RETURN_STATUS(worker->hostPort_ == owner, K_RUNTIME_ERROR, "Immutable group owner changed");
+    return MSetCreateCopyAndPublish(keys, values, {}, {}, param, worker, failed, point);
+}
+
 Status ObjectClientImpl::SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
                                               const HostPort &owner,
                                               const std::unordered_set<std::string> &dependencies)

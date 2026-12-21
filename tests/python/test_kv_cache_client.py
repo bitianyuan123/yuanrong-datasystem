@@ -96,6 +96,40 @@ class TestReadIntervalBatches(unittest.TestCase):
         self.status = Mock()
         self.status.is_error.return_value = False
 
+    def test_immutable_group_status_binding_and_frozen_payload(self):
+        self.client._endpoint = ("owner", 1234)
+        submit = self.client._client.SetImmutableGroup
+        submit.return_value = [self.status, self.status]
+        raw = bytearray(b"abc")
+        items = [("k", memoryview(raw).toreadonly()), ("j", memoryview(b"def"))]
+        self.client.set_immutable_group(items)
+        args = submit.call_args.args
+        self.assertEqual(args[0], ["k", "j"])
+        self.assertIsNot(args[1][0].obj, raw)
+        self.assertEqual(args[2:], (WriteMode.NONE_L2_CACHE.value, "owner", 1234))
+        self.client._set_immutable_values(items, group=True, frozen=True, durable=False)
+        self.assertIs(submit.call_args.args[1][0].obj, raw)
+        with self.assertRaises(ValueError):
+            self.client._set_immutable_values([("k", memoryview(raw))], group=True, frozen=True, durable=False)
+        for bad in ([], [items[0]] * 2, [("x", b"")], [(str(i), b"a") for i in range(257)]):
+            with self.assertRaises(ValueError):
+                self.client.set_immutable_group(bad)
+        with self.assertRaises(ValueError):
+            self.client.set_immutable_group(items, durable=True)
+        self.assertEqual(submit.call_count, 2)
+        submit.return_value = [self.status]
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            self.client.set_immutable_group(items)
+        failure = Mock()
+        failure.is_error.return_value = True
+        submit.return_value = [self.status, failure]
+        with self.assertRaisesRegex(RuntimeError, r"indices \[1\]"):
+            self.client.set_immutable_group(items)
+        self.client._endpoint = None
+        self.assertFalse(self.client.supports_immutable_group)
+        with self.assertRaises(NotImplementedError):
+            self.client.set_immutable_group(items)
+
     def test_batch_limit_and_duplicate_order(self):
         calls = []
 
@@ -487,6 +521,44 @@ class TestKVClientMethods(unittest.TestCase):
             self.assertIsNone(store.query_commit("conflict"))
         finally:
             store.purge_offline(["a", "b", "conflict"])
+
+    def test_hisparse_fixed_owner_sealed_group(self):
+        writer = KVClient(self.host, self.port, enable_cross_node_connection=False)
+        writer.init()
+        self.assertTrue(writer.supports_immutable_group)
+        with patch.dict(os.environ, HISPARSE_SEAL_MULTI_PUBLISH="1", HISPARSE_PRIVATE_DATA_RECEIPT="1"):
+            root = HiSparseStore(writer, 8192, namespace=self.random_str(), profile=True)
+        a, b = root.private_request(), root.private_request()
+
+        def seal(data):
+            writes = [req.store.begin_sealed_write("x", memoryview(value)) for req, value in zip((a, b), data)]
+            try:
+                return a.store.commit_sealed_batch(writes)
+            finally:
+                for lease in writes:
+                    lease.store.abort(lease)
+
+        payloads = (b"a" * 4096, b"b" * 4096)
+        try:
+            if os.getenv("HISPARSE_TEST_SEAL_GROUP", "distributed") == "distributed":
+                with self.assertRaisesRegex(RuntimeError, "NX existence option is not supported in distributed"):
+                    seal(payloads)
+                self.assertEqual(root.window_used, 0)
+                self.assertIsNone(a.store.query_commit("x"))
+                self.assertIsNone(b.store.query_commit("x"))
+                return
+            refs = seal(payloads)
+            self.assertEqual(seal(payloads), refs)
+            self.assertEqual(root.profile_snapshot()["write_multi_publish_calls"], 4)
+            with self.assertRaises(CommitConflict):
+                seal((payloads[0], b"changed"))
+            for req, ref, payload in zip((a, b), refs, payloads):
+                self.assertEqual(req.store.query_commit("x"), ref)
+                with req.store.acquire_read(ref) as read:
+                    self.assertEqual(bytes(read.view), payload)
+        finally:
+            a.close(batch_size=16)
+            b.close(batch_size=16)
 
     def test_hisparse_fixed_owner_batch_and_private_receipts(self):
         movable_writer = KVClient(self.host, self.port, enable_cross_node_connection=True)

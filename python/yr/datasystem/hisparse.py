@@ -1302,6 +1302,7 @@ class HiSparseStore:
             raise TypeError("durable must be bool")
         self.durable = durable
         self._native_nx_batch = os.getenv("HISPARSE_NATIVE_NX_BATCH") == "1"
+        self._seal_multi_publish = os.getenv("HISPARSE_SEAL_MULTI_PUBLISH") == "1"
         self._private_data_receipts = not durable and os.getenv("HISPARSE_PRIVATE_DATA_RECEIPT") == "1"
         self._data_receipt = False
         self._claim_registry = None
@@ -1490,7 +1491,7 @@ class HiSparseStore:
     def _payload_keys(self, op_id, target):
         return [target] if self._data_receipt else [target, self._key("receipt", op_id)]
 
-    def _verify_memory_commit(self, refs):
+    def _verify_memory_commit(self, refs, samples=None):
         # NX can report an existing key as a successful put. Validate before publishing its receipt.
         read = getattr(self._writer, "get_commit_buffers", None) or self._writer.get_read_only_buffers
         start = perf_counter_ns() if self._profile else 0
@@ -1520,13 +1521,16 @@ class HiSparseStore:
         if self._profile:
             sample = dict(write_confirm_calls=calls, write_confirm_bytes=sum(ref.size for ref in refs),
                           write_confirm_ns=perf_counter_ns() - start)
-            self._profile.add(**sample)
-            if self._scope_write_profile is not None:
-                self._scope_write_profile.add(**sample)
+            if samples is not None:
+                samples.update(sample)
+            else:
+                self._profile.add(**sample)
+                if self._scope_write_profile is not None:
+                    self._scope_write_profile.add(**sample)
 
     def _commit_bytes(self, op_id, data):
         if self._profile or self.integrity_mode != "strict":
-            return self._commit_group({op_id: data}, None, batch=False)[0]
+            return self._commit_group([(self, op_id, data)], None, batch=False)[0]
         ref = self._payload_ref(op_id, data)
         record = _encode({"type": "object", "ref": ref.to_dict()})
         self._checked_bytes(self._key("intent", op_id), record)
@@ -1573,14 +1577,17 @@ class HiSparseStore:
         finally:
             ticket.append(perf_counter_ns())
 
-    def _write_group(self, entries, executor, stage, samples):
+    def _write_group(self, entries, executor, stage, samples, *, sealed=False):
         many = len(entries) > 1
+        group = many and sealed and self._seal_multi_publish
         requested = many and self._native_nx_batch
         native = requested and getattr(self._writer, "supports_immutable_batch", False) is True
-        if native:
-            write = self._writer.set_immutable_batch
+        if group or native:
+            write = self._writer.set_immutable_group if group else self._writer.set_immutable_batch
+            if sealed and stage == "data" and callable(getattr(type(self._writer), "_set_immutable_values", None)):
+                write = partial(self._writer._set_immutable_values, group=group, frozen=True)
             # Keep owner RPCs overlapped when the caller supplies a publication pool.
-            chunk = min(4, max(1, len(entries) // 2)) if executor is not None else len(entries)
+            chunk = len(entries) if group or executor is None else min(4, max(1, len(entries) // 2))
             tasks = ((entries[i:i + chunk],) for i in range(0, len(entries), chunk))
         else:
             write = self._writer.set_immutable
@@ -1591,7 +1598,7 @@ class HiSparseStore:
             tickets = []
             calls = keys = 0
             start = perf_counter_ns()
-        parallel = many and executor is not None
+        parallel = many and not group and executor is not None
         try:
             if parallel:
                 # Drain every submitted operation before releasing its source window.
@@ -1610,7 +1617,7 @@ class HiSparseStore:
                 for args in tasks:
                     if profile:
                         calls += 1
-                        keys += len(args[0]) if native else 1
+                        keys += len(args[0]) if group or native else 1
                     write(*args, durable=self.durable)
         finally:
             if profile:
@@ -1618,7 +1625,9 @@ class HiSparseStore:
                 samples[prefix + "_set_ns"] = elapsed
                 samples[prefix + "_set_calls"] = calls
                 samples[prefix + "_set_keys"] = keys
-                if native:
+                if group:
+                    samples["write_multi_publish_calls"] += calls
+                elif native:
                     samples["write_native_batch_calls"] += calls
                 elif requested:
                     samples["write_native_fallback_groups"] += 1
@@ -1657,28 +1666,53 @@ class HiSparseStore:
                        write_chunk_count=raw // _DIGEST_BYTES, write_chunk_table_bytes=raw,
                        write_chunk_base64_bytes=encoded, write_record_bytes=copies * sum(map(len, records)))
 
-    def _commit_group(self, pending, executor, *, batch=True):
+    def _record_scope_writes(self, entries, refs, records, samples):
+        if all(store is self for store, _, _ in entries):
+            if self._scope_write_profile is not None:
+                self._scope_write_profile.add(**samples)
+            return
+        # Split shared counters and wall time once. Keep object and byte accounting exact.
+        scopes = {}
+        for (store, _, _), ref, record in zip(entries, refs, records):
+            group_refs, group_records = scopes.setdefault(store, ([], []))
+            group_refs.append(ref)
+            group_records.append(record)
+        end = 0
+        for store, (group_refs, group_records) in scopes.items():
+            begin = end
+            end += len(group_refs)
+            if store._scope_write_profile is None:
+                continue
+            share = {key: value * end // len(refs) - value * begin // len(refs)
+                     for key, value in samples.items()}
+            store._record_write_sizes(share, group_refs, group_records)
+            if "write_confirm_bytes" in samples:
+                share["write_confirm_bytes"] = sum(ref.size for ref in group_refs)
+            store._scope_write_profile.add(**share)
+
+    def _commit_group(self, entries, executor, *, batch=True, sealed=False, profile_out=None):
         profile = self._profile
         samples = Counter() if profile else None
         start = perf_counter_ns() if profile else 0
-        refs = [self._payload_ref(op_id, data) for op_id, data in pending.items()]
+        refs = [store._payload_ref(op_id, data) for store, op_id, data in entries]
         hashed = perf_counter_ns() if profile else 0
         records = [_encode({"type": "object", "ref": ref.to_dict()}) for ref in refs]
-        intents = [(self._key("intent", op_id), record) for op_id, record in zip(pending, records)]
+        intents = [(s._key("intent", op_id), record) for (s, op_id, _), record in zip(entries, records)]
         if not self._data_receipt:
-            receipts = [(self._key("receipt", op_id), record) for op_id, record in zip(pending, records)]
+            receipts = [(s._key("receipt", op_id), record) for (s, op_id, _), record in zip(entries, records)]
         if profile:
             samples["write_checksum_ns"] = hashed - start
             samples["write_metadata_prepare_ns"] = perf_counter_ns() - hashed
         try:
-            self._write_group(intents, executor, "intent", samples)
+            self._write_group(intents, executor, "intent", samples, sealed=sealed)
             sending = perf_counter_ns() if profile else 0
-            self._write_group([(ref.key, pending[ref.op_id]) for ref in refs], executor, "data", samples)
+            payloads = [(ref.key, data) for ref, (_, _, data) in zip(refs, entries)]
+            self._write_group(payloads, executor, "data", samples, sealed=sealed)
             if self.integrity_mode != "strict":
-                self._verify_memory_commit(refs)
+                self._verify_memory_commit(refs, samples)
             received = perf_counter_ns() if profile else 0
             if not self._data_receipt:
-                self._write_group(receipts, executor, "receipt", samples)
+                self._write_group(receipts, executor, "receipt", samples, sealed=sealed)
         except BaseException:
             if profile:
                 profile.add(write_failed_groups=1, **samples)
@@ -1692,8 +1726,9 @@ class HiSparseStore:
                 samples["write_data_receipts"] = len(refs)
             self._record_write_sizes(samples, refs, records)
             profile.add(commits=len(refs), committed_bytes=sum(ref.size for ref in refs), **samples)
-            if self._scope_write_profile is not None:
-                self._scope_write_profile.add(**samples)
+            self._record_scope_writes(entries, refs, records, samples)
+            if profile_out is not None:
+                profile_out.update(samples)
         return refs
 
     def put_batch(self, items, *, executor=None):
@@ -1708,7 +1743,8 @@ class HiSparseStore:
         def flush():
             nonlocal held
             if pending:
-                results.extend(self._commit_group(pending, executor))
+                entries = [(self, op_id, data) for op_id, data in pending.items()]
+                results.extend(self._commit_group(entries, executor))
                 pending.clear()
                 self._window.release(held)
                 held = 0
@@ -2508,6 +2544,7 @@ class _PrivateStore(HiSparseStore):
         self._profile = parent._profile
         self._data_receipt = data_receipt
         self._native_nx_batch = parent._native_nx_batch
+        self._seal_multi_publish = parent._seal_multi_publish
         self._packed_reorder = parent._packed_reorder
         self._parent = parent
         self._source_scope = scope
@@ -2572,6 +2609,52 @@ class _PrivateStore(HiSparseStore):
             self._active[op_id] -= 1
             if not self._active[op_id]:
                 del self._active[op_id]
+
+    @property
+    def sealed_batch_domain(self):
+        """Opaque batch identity shared by compatible private writers in this process."""
+        return None if self.durable else (self._parent, self._data_receipt)
+
+    def commit_sealed_batch(self, leases, *, executor=None, profile_out=None):
+        """Commit 1–256 frozen private writes in order, without a second window reservation.
+
+        Callers must drain device writes and keep all aliases frozen. On failure, reconcile
+        each operation independently and abort remaining leases before reclaiming buffers.
+        An optional executor for independent NX writes must not run this call itself.
+        A fresh profile_out dict receives only this group's successful SDK stages.
+        """
+        if profile_out is not None and (type(profile_out) is not dict or profile_out or self._profile is None):
+            raise ValueError("group tracing requires an empty dict and an enabled profile")
+        domain = self.sealed_batch_domain
+        if domain is None:
+            raise ValueError("sealed batches require a non-durable private request")
+        writes, identities = [], set()
+        for lease in leases:
+            if (len(writes) >= 256 or not isinstance(lease, WriteLease)
+                    or not isinstance(lease.store, _PrivateStore) or lease.store.sealed_batch_domain != domain):
+                raise ValueError("expected at most 256 private leases in the same sealed batch domain")
+            identity = (lease.store._scope, lease.op_id)
+            if identity in identities:
+                raise ValueError("duplicate private operation in sealed batch")
+            identities.add(identity)
+            writes.append(lease)
+        if not writes:
+            raise ValueError("empty sealed batch")
+        with ExitStack() as locked:
+            for lease in sorted(writes, key=id):
+                locked.enter_context(lease._lock)
+                if lease._state != "open" or lease._on_release is None or lease.view.nbytes != lease.size:
+                    raise ValueError("expected open private write leases")
+            if len(writes) > 1 and self._seal_multi_publish:
+                if (getattr(self._writer, "supports_immutable_group", False) is not True
+                        or not callable(getattr(self._writer, "set_immutable_group", None))):
+                    raise NotImplementedError("sealed multi-publish requires a fixed-owner group binding")
+            entries = [(lease.store, lease.op_id, locked.enter_context(lease.view.toreadonly())) for lease in writes]
+            refs = self._commit_group(entries, executor, sealed=True, profile_out=profile_out)
+            for lease, ref in zip(writes, refs, strict=True):
+                lease._receipt = ref
+                lease._finish("committed")
+            return refs
 
     def begin_sealed_write(self, op_id, payload):
         """Borrow frozen private bytes until commit succeeds or abort releases the lease.

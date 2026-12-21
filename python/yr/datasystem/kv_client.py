@@ -414,23 +414,48 @@ class KVClient:
         Existing values are preserved. The group is not atomic. Verify record contents
         separately and reconcile an uncertain response before reusing an operation.
         """
-        if not self.supports_immutable_batch:
-            raise NotImplementedError("fixed-owner immutable batches require the new client binding")
+        self._set_immutable_values(entries, durable=durable, group=False)
+
+    @property
+    def supports_immutable_group(self):
+        return self._endpoint is not None and callable(getattr(self._client, "SetImmutableGroup", None))
+
+    def set_immutable_group(self, entries, *, durable=False):
+        """Multi-publish distinct fixed-owner NX values. Reconcile each key after an error."""
+        self._set_immutable_values(entries, durable=durable, group=True)
+
+    def _set_immutable_values(self, entries, *, durable, group, frozen=False):
         if type(durable) is not bool:
             raise TypeError("durable must be bool")
+        if group:
+            if durable:
+                raise ValueError("immutable groups only support volatile writes")
+            if not self.supports_immutable_group:
+                raise NotImplementedError("fixed-owner immutable groups require the new client binding")
+            submit = self._client.SetImmutableGroup
+        else:
+            if not self.supports_immutable_batch:
+                raise NotImplementedError("fixed-owner immutable batches require the new client binding")
+            submit = self._client.SetImmutableBatch
         keys, buffers = [], []
         for key, value in entries:
             if not isinstance(key, str) or not key or len(keys) >= 256:
                 raise ValueError("invalid immutable key or batch larger than 256")
-            view = memoryview(value).cast("B")
+            if frozen:
+                if (not isinstance(value, memoryview) or not value.readonly or value.ndim != 1
+                        or value.format != "B" or not value.c_contiguous):
+                    raise ValueError("sealed immutable batches require read-only bytes")
+                view = value
+            else:
+                view = memoryview(value).cast("B")
             if not view.nbytes:
                 raise ValueError("empty immutable object")
             keys.append(key)
-            buffers.append(view if isinstance(view.obj, bytes) else memoryview(bytes(view)))
+            buffers.append(view if frozen or isinstance(view.obj, bytes) else memoryview(bytes(view)))
         if not keys or len(set(keys)) != len(keys):
             raise ValueError("expected a nonempty batch of distinct keys")
         mode = WriteMode.WRITE_THROUGH_L2_CACHE if durable else WriteMode.NONE_L2_CACHE
-        statuses = self._client.SetImmutableBatch(keys, buffers, mode.value, *self._endpoint)
+        statuses = submit(keys, buffers, mode.value, *self._endpoint)
         if len(statuses) != len(keys):
             raise RuntimeError("incomplete immutable batch response")
         failures = [idx for idx, status in enumerate(statuses) if status.is_error()]

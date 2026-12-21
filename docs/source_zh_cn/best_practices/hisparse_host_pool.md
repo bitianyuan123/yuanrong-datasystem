@@ -300,6 +300,30 @@ with ExitStack() as held:
 
 先对比同一流量下专用完成线程的自愿切换、CPU 时间、唤醒至运行延迟和应用尾时延，同时记录空闲开销。整个进程的切换数除以墙钟时间得到每秒切换数，除以 task-clock 得到每 CPU 秒切换数。单凭汇总值无法将所有唤醒归因给完成线程。实际选择需兼顾完成延迟与 CPU。
 
+## 跨请求合并 decode 封页
+
+只对写满、已排空设备写入且所有别名已冻结的私有内存页使用 `private.store.commit_sealed_batch(leases, executor=None)`。同一进程内以 `sealed_batch_domain` 的相等性分组。它绑定根会话和私有凭据格式，不包含可跨进程传递的凭据。公共 store 没有这个入口，持久私有请求的分组标识为 `None`。
+
+| 阶段 | 输入和处理 | 结果 |
+| --- | --- | --- |
+| 预留 | 每页一次 `begin_write`，或在设备写完后用 `begin_sealed_write` 借用连续只读字节 | 一份已计入窗口预算的 `WriteLease`，整批不再预留窗口 |
+| 装配 | 1 至 256 个未结束租约。按租约身份排序加锁，以各自作用域和 `op_id` 生成键 | 同一请求内操作 ID 唯一，跨请求可重复，结果保持输入顺序 |
+| 提交 | 每页生成摘要和引用。合批写 intent、合批读回并逐项比较、写数据。按原策略执行数据确认与 receipt 写回和回读 | 每项收到独立的不可变对象凭据。两键模式省去 receipt 写回及回读，`data3` 仍需写入端确认 |
+| 完成 | 成功后统一结束租约，按序返回 `list[ObjectRef]` | 上层装入各自的私有页表。没有跨请求共享 manifest，也不改变公共前缀发布 |
+| 失败 | 组内可能部分成功。逐项 `lease.store.query_commit(lease.op_id)`，核对作用域、操作 ID、长度、摘要，未确认则隔离或用同一 ID 和原内容重试 | 在所有提交任务排空后对剩余租约执行 `abort`。不能只凭部分结果发布整批或回收仍在使用的页 |
+
+调用同步返回。兼容模式下，独立的调用者线程池可并行同一阶段的 NX，提交本身不能占用该池的线程等待子任务。默认使用逐键写和批量回读。`HISPARSE_NATIVE_NX_BATCH=1` 让每个分组在原生绑定中顺序执行固定节点 NX。封页租约中的只读载荷可借给该同步绑定，免去一次 Python 快照。由客户端写入 worker 的拷贝和 D2H 仍要单独计量。
+
+`HISPARSE_SEAL_MULTI_PUBLISH=1` 在创建根 store 前设置，默认关闭。该选项仅改变两个及以上租约的封页组，优先于原生顺序 NX，不作用于历史页 `put_batch`。每阶段调用 `KVClient.set_immutable_group` 对应的固定节点 `MultiCreate / MultiPublish` 路径。仅允许易失内存和不同键。绑定缺失、节点变化、部分失败或 worker 拒绝 NX 都向上报错，禁止静默回退。属性 `KVClient.supports_immutable_group` 只能证明本机绑定有该入口。先在隔离命名空间实测服务端策略。
+
+B089 的默认 distributed master 禁止 NX MultiPublish。保留该约束。使用分布式主节点时采用兼容模式，测试默认按服务端显式拒绝验收。只有既有的单主测试部署才以 `HISPARSE_TEST_SEAL_GROUP=single` 验证允许路径。
+
+`write_multi_publish_calls` 统计分组写阶段的调用次数，协议内部仍可能多次通信。三键组成功时含三次分组写和两次元数据批量回读，两键组含两次分组写和一次元数据批量回读。对比 `write_*_set_keys`、`write_*_set_calls`、`write_*_verify_calls`、`write_confirm_bytes` 和 worker 访问日志。成功组在全局只记一次。跨请求 `scope_write_snapshot()` 按各自页数摊分共享时间和调用计数，整数余量按累计比例分配，字节量按实际对象计算。各请求从提交前开启统计，排空后合计方可还原整批计数。单请求摊分值不代表独占时延。
+
+按组诊断可在 profile 开启时传入全新的空字典 `profile_out={}`，成功后读取本组的 `write_*_ns`、键数和调用数。可避免通过全局计数差值错误计入同时运行的历史发布或其他提交组。
+
+原生验证入口为 `python -m unittest -v test_kv_cache_client.TestKVClientMethods.test_hisparse_fixed_owner_sealed_group`。固定节点、隔离测试命名空间，确认拒绝时无可见凭据，允许时同一操作可重放、冲突阻断且两请求互不覆盖。
+
 ## 缩短私有历史页的发布路径
 
 两个开关独立，均默认关闭。在创建 `HiSparseStore` 前设置环境变量。先固定布局、每页字节数、写者数量、窗口、目录 owner、客户端和同一条请求轨迹，分别测试全关、只开其一、同时开启。共享前缀和同步持久化继续保留 intent、数据、receipt 三类对象。

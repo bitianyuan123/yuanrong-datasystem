@@ -394,6 +394,8 @@ public:
     Status Set(const std::string &key, const StringView &val, const SetParam &setParam);
     Status SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
                                 const HostPort &owner, const std::unordered_set<std::string> &dependencies);
+    Status SetImmutableGroupOnWorker(const std::vector<std::string> &keys, const std::vector<StringView> &values,
+                                     const HostPort &owner, std::vector<std::string> &failed);
 
 
     /**
