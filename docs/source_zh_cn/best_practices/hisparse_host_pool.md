@@ -348,6 +348,38 @@ samples = store.profile_snapshot()
 3. 新请求的 secret 带 `dr1-` 标记，使用独立的 `private-d1` 作用域。恢复和接收 P/D 交接均按保存的版本识别，切换开关不会改写既有请求。旧版随机 secret 保持三键格式。持久化会话拒绝新格式。部署顺序为先升级所有读者、交接双方和回收程序的 Python SDK，再启用生产端。回滚时先停止产生新格式请求，排空并清理已有请求后再回退 SDK。
 4. `seal_handoff` 对每份去重后的分片核对 intent 和目录，再封存原有 fence、快照和依赖。领取方在抢占 gate 前核对来源作用域、预约记录和快照摘要。ACK 或取消成功并排空后才回收。释放时先删数据，后删 intent。部分失败重试同一清单。未封存就崩溃的请求需要外部保存完整操作 ID 清单，重连只恢复键空间，不能自动发现所有待回收对象。
 
+### 固定 owner 下按内容绑定的私有写入（实验接口）
+
+适用于同一私有请求只有一个写者、每次提交增加少量独立字节的场景。正常路径仍使用两键或三键协议。启用前升级所有写者、读者、交接和回收端，设置 `HISPARSE_PRIVATE_DATA_RECEIPT=1`，以 `integrity_mode="standard"`、非空 `expected_owner_id`、固定写入端和 `durable=False` 创建根会话。仅新建的 `private_request()` 可以创建绑定。前缀共享、跨进程并发写、持久化和未冻结的窗口继续使用原协议。
+
+```python
+scope = root.private_request()
+s = scope.store
+lease = s.begin_bound_write("step12.layer7", memoryview(frozen_row).toreadonly())
+# 在发起写入前，把 scope.secret 和 lease.op_id 登记到受保护的恢复清单。
+try:
+    ref = s.commit(lease)
+except Exception:
+    s.abort(lease)
+    ref = s.query_commit(lease.op_id)
+    if ref is None:
+        raise
+# 上层确认整步的依赖都已完成，才安装新引用。所有用户和设备完成后才退役。
+scope.discard_batch([ref])
+scope.close()
+```
+
+1. 调用者先排空生产者，冻结源缓冲区及所有别名直到 commit 成功或 abort 释放窗口。仅对只读、连续、非空的字节视图借用内存。只读视图自身不能阻止其他别名写入。
+2. SDK 将作用域摘要、逻辑操作号摘要、长度和内容 SHA-256 编入 `lease.op_id`，保留 `hbd1:` 前缀。真实键仍为 `data3`。逻辑号在当前写者中只允许绑定一种内容，提交前再核对一次，确认后才可更新页表。退役后只保留逻辑号摘要以拒绝迟到重放，绑定表空间随本请求操作数增长，关闭后释放。该表不提供跨进程写仲裁。
+3. 通过 `commit` 或跨作用域 `commit_sealed_batch` 提交。对绑定行只做数据 NX 和逐字节长度、完整摘要回读核验。每项省去一个 intent 的序列化、NX、读回及最终删除，纯绑定批次省去整个 intent 阶段。普通项仍先核对各自的 intent。跨作用域混批和多键发布均没有整批原子性。
+4. `bound_ref(lease.op_id)` 可本地重建预计地址，普通 ID 返回 `None`，非法或外域绑定报错。预计地址不证明存在、完整性、写入确认或授权。读取方仍须核对租户、作用域、固定 owner 和实际载荷，导出和设备访问要持有有效租约。
+5. 响应丢失时以真实 ID 调用 `query_commit` 或 `query_commits(op_ids)`。后者去重查询并按输入顺序恢复结果，缺失项返回 `None`，可能仍有在途写入。D1 检查目录和固定 owner，`data3` 对所有存在项批量回读并完整校验。异常须逐项查证，禁止安装未确认的引用。原写者可用同一逻辑号、同一内容重试。进程重启后用原 secret 恢复身份，按保存的真实 ID 查证及离线回收，禁止重新绑定。外部必须持有完整操作清单，不能仅靠 secret 枚举未封存对象。
+6. 交接时先核对真实载荷，再将真实操作号写入原有 fence。等待终态并排空消费者后才清理。回滚先停止新绑定，按原凭据完成存量交接与清理，再回退旧版 SDK。绑定记录依赖该版本的身份解析，旧版仅按 intent 查找会漏掉它们。
+
+`scope.discard_batch(refs)` 和 `scope.store.discard_batch(refs)` 每次最多接收 500 个同一私有作用域的引用，空批次无操作。调用者先等待远端和设备读取完成，排空本机缓存租约。SDK 在锁内检查活跃操作和冲突，冻结待删除 ID，释放锁后再校验身份和发送删除请求。已知的纯绑定组只需一次批量删除，普通组先查 intent，数据和收据全部删除成功后再删 intent。失败时保留待退役状态，以原引用重试。期间同一对象的新访问和交接被拒绝，其他对象可以继续读写。成功后相同批次可再次提交。
+
+开启 `profile=True` 对比 `write_bound_objects`、`write_bound_bytes`、`write_bound_bind_ns`、`write_intent_set_keys`、`write_record_bytes` 和 `write_confirm_calls/bytes/ns`。绑定准备时间计入根会话，提交阶段另计。观察 `discard_batch_groups/ops/failed/retries/ns` 与前台等待、未回收字节峰值。比较同一批量、行宽和写并发下的普通 D1 与绑定 D1，在固定 owner 进程核对 RPC 数、确认字节及排空后的对象数。单键路径只减少元数据工作，仍需真实数据写入和完整回读。
+
 ### 固定 owner 的 Python 批量接口
 
 `KVClient.set_immutable_batch(entries, *, durable=False)` 接收 1 至 256 个互异的 `(key, buffer)`，每个 buffer 为非空连续字节。原始缓冲区可变时先固定快照。成功返回 `None`，部分写入或未知结果时抛出异常。错误结果按输入索引报告。该接口没有跨键事务，也不自动比较已存在的数据，HiSparse 通过 intent 读回保证操作身份。依赖清单仍走带 dependencies 的单键接口。
