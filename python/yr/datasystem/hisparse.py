@@ -29,6 +29,8 @@ from types import MappingProxyType
 
 _DATA_RECEIPT_SECRET = re.compile(r"dr1-[0-9a-f]{32}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_BOUND_PREFIX = "hbd1:"
+_BOUND_OP = re.compile(r"hbd1:([0-9a-f]{64}):([0-9a-f]{64}):([1-9][0-9]{0,18}):([0-9a-f]{64})")
 _MAX_CHUNKS = 4096
 _MAX_CHUNK_BYTES = (1 << 63) - 1
 _DIGEST_BYTES = hashlib.sha256().digest_size
@@ -1432,6 +1434,8 @@ class HiSparseStore:
         return [records.get(key) for key in keys]
 
     def _delete_existing(self, keys):
+        if not keys:
+            return
         present = self._present(self._writer, keys)
         if len(present) != len(keys):
             raise RuntimeError("incomplete cleanup lookup")
@@ -1661,6 +1665,10 @@ class HiSparseStore:
                 payload += ref.size
                 raw += length
                 encoded += 4 * ((length + 2) // 3)
+        if self._data_receipt:
+            samples["write_bound_objects"] = records.count(b"")
+            samples["write_bound_bytes"] = sum(ref.size for ref, record in zip(refs, records) if not record)
+            samples["write_intent_set_keys"] = len(records) - samples["write_bound_objects"]
         copies = 1 if self._data_receipt else 2
         samples.update(write_indexed_objects=indexed, write_indexed_bytes=payload,
                        write_chunk_count=raw // _DIGEST_BYTES, write_chunk_table_bytes=raw,
@@ -1696,15 +1704,23 @@ class HiSparseStore:
         start = perf_counter_ns() if profile else 0
         refs = [store._payload_ref(op_id, data) for store, op_id, data in entries]
         hashed = perf_counter_ns() if profile else 0
-        records = [_encode({"type": "object", "ref": ref.to_dict()}) for ref in refs]
-        intents = [(s._key("intent", op_id), record) for (s, op_id, _), record in zip(entries, records)]
+        records, intents = [], []
+        for (store, op_id, _), ref in zip(entries, refs):
+            if self._data_receipt and op_id.startswith(_BOUND_PREFIX):
+                store._check_bound_write(ref)
+                records.append(b"")
+            else:
+                record = _encode({"type": "object", "ref": ref.to_dict()})
+                records.append(record)
+                intents.append((store._key("intent", op_id), record))
         if not self._data_receipt:
             receipts = [(s._key("receipt", op_id), record) for (s, op_id, _), record in zip(entries, records)]
         if profile:
             samples["write_checksum_ns"] = hashed - start
             samples["write_metadata_prepare_ns"] = perf_counter_ns() - hashed
         try:
-            self._write_group(intents, executor, "intent", samples, sealed=sealed)
+            if intents:
+                self._write_group(intents, executor, "intent", samples, sealed=sealed)
             sending = perf_counter_ns() if profile else 0
             payloads = [(ref.key, data) for ref, (_, _, data) in zip(refs, entries)]
             self._write_group(payloads, executor, "data", samples, sealed=sealed)
@@ -1721,7 +1737,8 @@ class HiSparseStore:
             samples["write_metadata_ns"] = (sending - hashed) + (perf_counter_ns() - received)
             samples["write_owner_ns"] = received - sending
             if batch:
-                samples.update(write_batch_groups=1, write_batch_verify_calls=1 if self._data_receipt else 2)
+                samples.update(write_batch_groups=1,
+                               write_batch_verify_calls=int(bool(intents)) + int(not self._data_receipt))
             if self._data_receipt:
                 samples["write_data_receipts"] = len(refs)
             self._record_write_sizes(samples, refs, records)
@@ -2438,6 +2455,8 @@ class HiSparseStore:
         return self._subscribe(ref, executor)
 
     def _owner_records(self, *keys):
+        if not keys:
+            return []
         present = self._present(self._writer, list(keys))
         if len(present) != len(keys):
             raise RuntimeError("incomplete handoff lookup")
@@ -2507,6 +2526,7 @@ class HiSparseStore:
             raise ValueError("unsupported private request secret version")
         scope = self._key("private-d1" if data_receipt else "private", request_secret)
         private = _PrivateStore(self, scope)
+        private._fresh_writer = not restoring
         if restoring:
             fence, retired = self._owner_records(private._fence_key, private._retired_key)
             if fence is None and retired is None:
@@ -2548,10 +2568,14 @@ class _PrivateStore(HiSparseStore):
         self._packed_reorder = parent._packed_reorder
         self._parent = parent
         self._source_scope = scope
+        self._bound_scope = self._scope.split(".")[1]
         self._sealed_ticket = None
         self._cached_versions = None
         self._retired = False
         self._ops = set()
+        self._fresh_writer = False
+        self._bindings = None
+        self._retiring = {}
         self._active = {}
         self._lock = threading.Lock()
         self._closed = False
@@ -2590,17 +2614,57 @@ class _PrivateStore(HiSparseStore):
             self._require_mutable()
             if self._active:
                 raise BufferError("private request still has active accesses")
-            super().purge_offline(op_ids)
+            if isinstance(op_ids, (str, bytes)):
+                raise TypeError("supply a collection of operation IDs")
+            ops = list(dict.fromkeys(op_ids))
+            bound = [self.bound_ref(op).key for op in ops if op.startswith(_BOUND_PREFIX)]
+            super().purge_offline([op for op in ops if not op.startswith(_BOUND_PREFIX)])
+            for offset in range(0, len(bound), 1000):
+                self._delete_existing(bound[offset:offset + 1000])
             self._delete_existing([self._fence_key])
+            self._ops.difference_update(ops)
+            for op in ops:
+                self._retiring.pop(op, None)
 
-    def _enter_op(self, op_id, *, writing):
+    def bound_ref(self, op_id):
+        """Derive a private immutable address. Only query_commit or a verified write proves presence."""
+        if not isinstance(op_id, str) or not op_id:
+            raise ValueError("expected a non-empty operation ID")
+        if not op_id.startswith(_BOUND_PREFIX):
+            return None
+        match = _BOUND_OP.fullmatch(op_id)
+        if (not self._data_receipt or not match or match[1] != self._bound_scope
+                or int(match[3]) > _MAX_CHUNK_BYTES):
+            raise ValueError("invalid or foreign bound operation ID")
+        size, digest = int(match[3]), match[4]
+        key = f"{self._key('data3', op_id)}.{size}.{digest}"
+        return ObjectRef(key, size, digest, False, op_id)
+
+    def _check_bound_write(self, ref):
+        if self.bound_ref(ref.op_id) != ref:
+            raise CommitConflict("bound payload changed before submission")
+        logical_id = ref.op_id.split(":", 3)[2]
+        with self._lock:
+            if (self._bindings is None or self._bindings.get(logical_id) != ref.op_id
+                    or ref.op_id not in self._active or ref.op_id in self._retiring):
+                raise CommitConflict("missing active bound operation")
+
+    def _enter_op(self, op_id, *, writing, binding=None):
         if writing:
-            _identifier(op_id)
+            identity = _identifier(op_id) if binding is None else binding
+            if binding is None and op_id.startswith(_BOUND_PREFIX):
+                raise ValueError("reserved private operation prefix")
         with self._lock:
             if self._closed:
                 raise ValueError("private request closed")
             self._require_mutable()
+            if op_id in self._retiring:
+                raise BufferError("private object is retiring")
             if writing:
+                if binding is not None and self._bindings is None:
+                    self._bindings = {_identifier(op): op for op in self._ops}
+                if self._bindings is not None and self._bindings.setdefault(identity, op_id) != op_id:
+                    raise CommitConflict("logical operation already bound to a different identity")
                 self._ops.add(op_id)
             self._active[op_id] = self._active.get(op_id, 0) + 1
 
@@ -2661,6 +2725,16 @@ class _PrivateStore(HiSparseStore):
 
         The caller must drain all writers and forbid writes through any alias until release.
         """
+        return self._begin_frozen_write(op_id, payload, bind=False)
+
+    def begin_bound_write(self, op_id, payload):
+        """Bind a single-writer logical ID to frozen bytes. Journal lease.op_id before submitting."""
+        if (not self._fresh_writer or not self._data_receipt or self._expected_owner_id is None
+                or self.integrity_mode != "standard"):
+            raise ValueError("bound writes require a fresh D1 private writer, fixed owner and standard integrity")
+        return self._begin_frozen_write(op_id, payload, bind=True)
+
+    def _begin_frozen_write(self, op_id, payload, *, bind):
         if self.durable:
             raise ValueError("sealed writes require a non-durable private request")
         if not isinstance(payload, memoryview):
@@ -2669,7 +2743,16 @@ class _PrivateStore(HiSparseStore):
                 or payload.itemsize != 1 or payload.format not in ("B", "b", "c")):
             raise ValueError("sealed payload must contain nonempty read-only contiguous bytes")
         size = payload.nbytes
-        self._enter_op(op_id, writing=True)
+        binding = None
+        if bind:
+            start = perf_counter_ns() if self._profile else 0
+            binding = _identifier(op_id)
+            if op_id.startswith(_BOUND_PREFIX):
+                raise ValueError("reserved private operation prefix")
+            op_id = f"{_BOUND_PREFIX}{self._bound_scope}:{binding}:{size}:{_digest(payload)}"
+            if self._profile:
+                self._profile.add(write_bound_bind_ns=perf_counter_ns() - start)
+        self._enter_op(op_id, writing=True, binding=binding)
         try:
             self._window.reserve(size)
             try:
@@ -2720,6 +2803,8 @@ class _PrivateStore(HiSparseStore):
             if self._closed:
                 raise ValueError("private request closed")
             self._require_mutable()
+            if self._retiring and any(ref.op_id in self._retiring for ref in refs):
+                raise BufferError("private object is retiring")
             reserved = self._reads.reserve(refs)
             for ref in refs:
                 self._active[ref.op_id] = self._active.get(ref.op_id, 0) + 1
@@ -2776,75 +2861,178 @@ class _PrivateStore(HiSparseStore):
             raise CommitConflict("intent does not match the private operation")
         return ref
 
-    def _confirm_payloads(self, refs):
+    def _confirmed_payloads(self, refs):
         owner = self._expected_owner_id
-        confirmed = True
+        confirmed = []
         for ref, (size, workers) in zip(refs, self.locations(refs)):
             if size == 0 or not workers:
-                confirmed = False
-            elif size != ref.size:
+                confirmed.append(None)
+                continue
+            if size != ref.size:
                 raise CommitConflict("private payload length differs from immutable intent")
-            elif owner is not None and owner not in workers:
+            if owner is not None and owner not in workers:
                 raise RuntimeError("private payload is missing from the fixed owner")
-        if confirmed:
-            memory = [ref for ref in refs if ".m.data3." in ref.key]
-            if memory:
-                self._verify_memory_commit(memory)
+            confirmed.append(ref)
+        memory = [ref for ref in confirmed if ref is not None and ".m.data3." in ref.key]
+        if memory:
+            self._verify_memory_commit(memory)
         return confirmed
 
+    def query_commits(self, op_ids):
+        """Reconcile private writes in input order, preserving duplicates and missing receipts."""
+        if isinstance(op_ids, (str, bytes)):
+            raise TypeError("supply a collection of operation IDs")
+        ops = list(op_ids)
+        unique = list(dict.fromkeys(ops))
+        resolved = {}
+        kind = "intent" if self._data_receipt else "receipt"
+        for offset in range(0, len(unique), 1000):
+            chunk = unique[offset:offset + 1000]
+            refs = {op: self.bound_ref(op) for op in chunk}
+            ordinary = [op for op, ref in refs.items() if ref is None]
+            keys = [self._key(kind, op) for op in ordinary]
+            records = self._owner_records(*keys) if self._data_receipt else self._read_records(keys)
+            for op, record in zip(ordinary, records):
+                if record is not None:
+                    refs[op] = self._private_intent_ref(op, record)
+            if self._data_receipt:
+                found = [ref for ref in refs.values() if ref is not None]
+                for ref, confirmed in zip(found, self._confirmed_payloads(found)):
+                    refs[ref.op_id] = confirmed
+            resolved.update(refs)
+        return [resolved[op] for op in ops]
+
     def query_commit(self, op_id):
-        if not self._data_receipt:
-            return super().query_commit(op_id)
-        record, = self._owner_records(self._key("intent", op_id))
-        if record is None:
-            return None
-        ref = self._private_intent_ref(op_id, record)
-        return ref if self._confirm_payloads([ref]) else None
+        return self.query_commits([op_id])[0]
 
     def _confirm_handoff(self, refs):
         kind = "intent" if self._data_receipt else "receipt"
         for offset in range(0, len(refs), 1000):
             chunk = refs[offset:offset + 1000]
-            keys = [self._key(kind, ref.op_id) for ref in chunk]
+            ordinary = []
+            for ref in chunk:
+                bound = self.bound_ref(ref.op_id)
+                if bound is None:
+                    ordinary.append(ref)
+                elif bound != ref:
+                    raise ValueError("handoff contains an unconfirmed bound shard")
+            keys = [self._key(kind, ref.op_id) for ref in ordinary]
             records = self._owner_records(*keys) if self._data_receipt else self._read_records(keys)
-            for ref, record in zip(chunk, records):
+            for ref, record in zip(ordinary, records):
                 if record != {"type": "object", "ref": ref.to_dict()}:
                     raise ValueError("handoff contains an unconfirmed private shard")
-            if self._data_receipt and not self._confirm_payloads(chunk):
+            if self._data_receipt and not all(self._confirmed_payloads(chunk)):
                 raise ValueError("handoff contains an unconfirmed private payload")
 
-    def _discard(self, op_id, expected=None):
+    def _discard(self, op_id):
         if op_id in self._active:
             raise BufferError("private object still has active accesses")
         if self._cached_versions is not None:
             self._cached_versions.pop(op_id, None)
-        intent = self._key("intent", op_id)
-        record, = self._owner_records(intent)
-        if record is not None:
-            ref = self._private_intent_ref(op_id, record)
-            if expected is not None and ref != expected:
-                raise CommitConflict("ref does not match the private operation")
-            self._delete_existing(self._payload_keys(op_id, ref.key))
-            self._delete_known([intent])
+        targets, intents = self._retire_keys([op_id])
+        self._delete_existing(targets)
+        self._delete_known(intents)
         self._ops.discard(op_id)
 
     def discard(self, ref):
-        self._check_ref(ref)
-        with self._lock:
-            self._require_mutable()
-            self._discard(ref.op_id, ref)
+        self.discard_batch([ref])
 
-    def _discard_group(self, op_ids):
-        intents = [self._key("intent", op_id) for op_id in op_ids]
-        records = self._owner_records(*intents)
-        targets, live_intents = [], []
-        for op_id, intent, record in zip(op_ids, intents, records):
+    def _retire_keys(self, op_ids, expected=None, *, known=False):
+        targets, live_intents, ordinary, missing = [], [], [], []
+        for op_id in op_ids:
+            bound = self.bound_ref(op_id)
+            if bound is None:
+                ordinary.append(op_id)
+            elif expected is not None and expected[op_id] != bound:
+                raise CommitConflict("ref does not match the bound operation")
+            else:
+                targets.append(bound.key)
+        intents = [self._key("intent", op_id) for op_id in ordinary]
+        if known and intents:
+            values = self._writer.get(intents)
+            if len(values) != len(intents) or any(value is None for value in values):
+                raise CommitConflict("missing private retirement intent")
+            records = [json.loads(value) for value in values]
+        else:
+            records = self._owner_records(*intents)
+        for op_id, intent, record in zip(ordinary, intents, records):
             if record is None:
+                if expected is not None:
+                    missing.extend(self._payload_keys(op_id, expected[op_id].key))
                 continue
             ref = self._private_intent_ref(op_id, record)
+            if expected is not None and expected[op_id] != ref:
+                raise CommitConflict("ref does not match the private operation")
             targets.extend(self._payload_keys(op_id, ref.key))
             live_intents.append(intent)
-        # Keep intents available to a retry until every payload and receipt has been removed.
+        if missing:
+            present = self._present(self._writer, missing)
+            if len(present) != len(missing) or any(present):
+                raise CommitConflict("private payload or receipt without retirement intent")
+        return targets, live_intents
+
+    def discard_batch(self, refs):
+        """Retire up to 500 drained references. Retry with the same refs after partial failure."""
+        if isinstance(refs, (str, bytes)):
+            raise TypeError("supply a collection of object references")
+        expected = {}
+        for index, ref in enumerate(refs):
+            if index >= PrivateRequest.max_close_batch_size:
+                raise ValueError("discard batch exceeds 500 references")
+            self._check_ref(ref)
+            if expected.setdefault(ref.op_id, ref) != ref:
+                raise CommitConflict("conflicting identities in discard batch")
+        if not expected:
+            return
+        start = perf_counter_ns() if self._profile else 0
+        with self._lock:
+            self._require_mutable()
+            pending = set()
+            for op_id, ref in expected.items():
+                if op_id in self._active:
+                    raise BufferError("private object still has active accesses")
+                if self._bindings is not None and op_id.startswith(_BOUND_PREFIX):
+                    bound = self._bindings.get(op_id.split(":", 3)[2])
+                    if bound is not None and bound != op_id:
+                        raise CommitConflict("retirement conflicts with a live binding")
+                if op_id in self._retiring:
+                    if self._retiring[op_id] != ref:
+                        raise CommitConflict("retirement already pending for another version")
+                    pending.add(op_id)
+            known = not pending and self._ops.issuperset(expected)
+            self._retiring.update(expected)
+            self._active.update(dict.fromkeys(expected, 1))
+        submitted = success = False
+        try:
+            targets, intents = self._retire_keys(expected, expected, known=known)
+            submitted = True
+            if known:
+                self._delete_known(targets)
+            else:
+                self._delete_existing(targets)
+            self._delete_known(intents)
+            success = True
+        finally:
+            with self._lock:
+                for op_id in expected:
+                    del self._active[op_id]
+                    if success or (not submitted and op_id not in pending):
+                        del self._retiring[op_id]
+                    if submitted and self._cached_versions is not None:
+                        self._cached_versions.pop(op_id, None)
+                    if success and self._bindings is not None and op_id.startswith(_BOUND_PREFIX):
+                        logical = op_id.split(":", 3)[2]
+                        if self._bindings.get(logical) == op_id:
+                            self._bindings[logical] = None
+                if success:
+                    self._ops.difference_update(expected)
+            if self._profile:
+                self._profile.add(discard_batch_groups=1, discard_batch_ops=len(expected),
+                                  discard_batch_failed=int(not success), discard_batch_retries=len(pending),
+                                  discard_batch_ns=perf_counter_ns() - start)
+
+    def _discard_group(self, op_ids):
+        targets, live_intents = self._retire_keys(op_ids)
         if targets:
             self._delete_existing(targets)
             self._delete_known(live_intents)
@@ -2871,6 +3059,8 @@ class _PrivateStore(HiSparseStore):
                     self._cached_versions.clear()
                 for offset in range(0, len(ops), batch_size):
                     self._discard_group(ops[offset:offset + batch_size])
+            self._retiring.clear()
+            self._bindings = None
 
 
 class PrivateRequest:
@@ -2888,6 +3078,9 @@ class PrivateRequest:
 
     def discard(self, ref):
         self.store.discard(ref)
+
+    def discard_batch(self, refs):
+        self.store.discard_batch(refs)
 
     def close(self, *, batch_size=1):
         """Call after handoff and all local and remote consumers have drained."""
@@ -2912,7 +3105,7 @@ class PrivateRequest:
         with store._lock:
             if store._closed or store._sealed_ticket not in (None, ticket_hash):
                 raise CommitConflict("source already retired or sealed for a different ticket")
-            if store._active:
+            if store._active or store._retiring:
                 raise BufferError("drain source accesses before sealing")
             existing, = parent._owner_records(parent._key("handoff-owner", ticket))
             if existing is not None and existing != reservation:
@@ -2983,6 +3176,7 @@ class PrivateRequest:
                 store._discard(op_id)
             store._checked_record(store._retired_key, {"ticket": _identifier(ticket)})
             store._delete_existing([store._fence_key])
+            store._bindings = None
             store._retired = True
 
 

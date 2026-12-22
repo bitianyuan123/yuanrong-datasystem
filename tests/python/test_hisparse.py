@@ -146,6 +146,224 @@ class GroupMemoryKV(NativeMemoryKV):
             self.set_immutable(key, data, durable=durable)
 
 
+class BoundPrivateCommitTest(unittest.TestCase):
+    def setUp(self):
+        self.kv = GroupMemoryKV()
+        with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT="1", HISPARSE_SEAL_MULTI_PUBLISH="1"):
+            self.root = HiSparseStore(self.kv, 1024, integrity_mode="standard",
+                                      expected_owner_id="owner", profile=True)
+        self.req = self.root.private_request()
+        self.store = self.req.store
+
+    def prepare(self, name, data=b"abc"):
+        return self.store.begin_bound_write(name, memoryview(data).toreadonly())
+
+    def test_bound_batch_has_no_intent_but_reads_back_every_byte(self):
+        other = self.root.private_request()
+        first = self.prepare("row")
+        second = other.store.begin_bound_write("row", memoryview(b"defg"))
+        expected = self.store.bound_ref(first.op_id)
+        self.assertIsNone(self.store.query_commit(first.op_id))
+        self.assertIsNone(self.store.bound_ref("row"))
+        with self.assertRaises(ValueError):
+            self.store.bound_ref(second.op_id)
+        sample = {}
+        with patch.object(self.kv, "exist", side_effect=AssertionError("unexpected metadata lookup")):
+            a, b = self.store.commit_sealed_batch([first, second], profile_out=sample)
+        self.assertEqual(a, expected)
+        self.assertEqual(self.kv.groups, [[a.key, b.key]])
+        self.assertEqual(self.kv.writes, [a.key, b.key])
+        self.assertEqual(self.kv.reads, [a.key, b.key])
+        for field in ("write_bound_bytes", "write_confirm_bytes"):
+            self.assertEqual(sample[field], 7)
+        for field in ("write_record_bytes", "write_batch_verify_calls", "write_intent_set_keys"):
+            self.assertEqual(sample.get(field, 0), 0)
+        self.assertEqual(self.store.commit(self.prepare("row")), a)
+        self.assertEqual(self.root.window_used, 0)
+        self.req.close(batch_size=2)
+        self.assertEqual(other.store.query_commit(b.op_id), b)
+        other.close()
+        self.assertFalse(self.kv.values)
+
+    def test_mixed_batch_reconciles_misses_duplicates_and_corruption(self):
+        a = self.prepare("a")
+        b = self.store.begin_sealed_write("b", memoryview(b"b"))
+        first, second = self.store.commit_sealed_batch([a, b])
+        self.assertEqual(len(self.kv.writes), 3)
+        missing = self.prepare("absent")
+        self.store.abort(missing)
+        self.kv.reads.clear()
+        self.assertEqual(self.store.query_commits([a.op_id, missing.op_id, "b", "absent", a.op_id]),
+                         [first, None, second, None, first])
+        self.assertEqual(self.kv.reads, [first.key, second.key])
+        self.kv.values[first.key] = b"bad"
+        with self.assertRaises(CommitConflict):
+            self.store.query_commits([missing.op_id, a.op_id])
+        retry = self.prepare("a")
+        with self.assertRaises(CommitConflict):
+            self.store.commit(retry)
+        self.store.abort(retry)
+        self.req.close(batch_size=16)
+        self.assertFalse(self.kv.values)
+
+    def test_rebinding_mutation_and_noncanonical_tokens_fail_closed(self):
+        mutable = bytearray(b"abc")
+        lease = self.prepare("row", mutable)
+        mutable[0] = ord("X")
+        with self.assertRaises(CommitConflict):
+            self.store.commit(lease)
+        self.assertFalse(self.kv.writes)
+        self.store.abort(lease)
+        with self.assertRaises(CommitConflict):
+            self.prepare("row", b"new")
+        with self.assertRaises(CommitConflict):
+            self.req.put("row", b"abc")
+        self.req.put("ordinary", b"123")
+        with self.assertRaises(CommitConflict):
+            self.prepare("ordinary")
+        token = lease.op_id
+        forged = self.store.begin_sealed_write("unrelated", memoryview(b"abc"))
+        forged.op_id = token
+        with self.assertRaises(CommitConflict):
+            self.store.commit(forged)
+        self.store.abort(forged)
+        for bad in ("hbd1:", token + "0", token.replace(":3:", ":03:"),
+                    token.replace(":3:", ":9223372036854775808:"), token.replace(":3:", ":0:")):
+            with self.assertRaises(ValueError):
+                self.store.bound_ref(bad)
+        for action in (lambda: self.req.put(token, b"abc"), lambda: self.prepare(token),
+                       lambda: self.store.begin_write(token, 3),
+                       lambda: self.store.begin_sealed_write(token, memoryview(b"abc"))):
+            with self.assertRaises(ValueError):
+                action()
+        self.req.close()
+        self.assertFalse(self.kv.values)
+
+    def test_requires_fresh_d1_standard_fixed_owner(self):
+        with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT="1"):
+            stores = [HiSparseStore(self.kv, 16, integrity_mode="standard"),
+                      HiSparseStore(self.kv, 16, integrity_mode="sample", expected_owner_id="owner"),
+                      HiSparseStore(self.kv, 16, expected_owner_id="owner")]
+        with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT="0"):
+            stores.append(HiSparseStore(self.kv, 16, integrity_mode="standard", expected_owner_id="owner"))
+        for root in stores:
+            with self.assertRaises(ValueError):
+                root.private_request().store.begin_bound_write("row", memoryview(b"a"))
+        with self.assertRaises(ValueError):
+            self.store.begin_bound_write("row", memoryview(bytearray(3)))
+        self.assertFalse(self.kv.writes)
+
+    def test_lost_ack_reopens_by_actual_id_and_purges_offline(self):
+        lease = self.prepare("row")
+        self.kv.fail_write = ".data3."
+        with self.assertRaises(TimeoutError):
+            self.store.commit(lease)
+        self.store.abort(lease)
+        restored = self.root.private_request(self.req.secret)
+        with self.assertRaises(ValueError):
+            restored.store.begin_bound_write("row", memoryview(b"other"))
+        self.assertEqual(restored.store.query_commit(lease.op_id), self.store.bound_ref(lease.op_id))
+        restored.store.purge_offline([lease.op_id])
+        self.assertIsNone(restored.store.query_commit(lease.op_id))
+        self.assertFalse(self.kv.values)
+
+    def test_handoff_validates_bound_shards_and_retains_cleanup_inventory(self):
+        ref = self.store.commit(self.prepare("row"))
+        unused = self.store.commit(self.prepare("other"))
+        self.kv.values[ref.key] = b"bad"
+        with self.assertRaises(CommitConflict):
+            self.req.seal_handoff("ticket", {"kv": ref}, {})
+        self.kv.values[ref.key] = b"abc"
+        self.req.seal_handoff("ticket", {"kv": ref}, {})
+        recovered = self.root.private_request(self.req.secret)
+        claim = self.root.claim_handoff("ticket", "decoder")
+        with claim.store.acquire_read(ref) as lease:
+            self.assertEqual(bytes(lease.view), b"abc")
+        claim.ack()
+        recovered.finish_handoff("ticket")
+        self.assertNotIn(ref.key, self.kv.values)
+        self.assertNotIn(unused.key, self.kv.values)
+
+    def test_discard_batch_refuses_active_mismatch_and_missing_credential(self):
+        a = self.store.commit(self.prepare("a"))
+        b = self.req.put("b", b"123")
+        with self.store.acquire_read(b):
+            with self.assertRaises(BufferError):
+                self.req.discard_batch([a, b])
+        with self.assertRaises(ValueError):
+            self.req.discard_batch([a] * 501)
+        with self.assertRaises(ValueError):
+            self.root.private_request().discard_batch([a])
+        wrong = self.store._payload_ref(a.op_id, memoryview(b"xyz"))
+        with self.assertRaises(CommitConflict):
+            self.req.discard_batch([b, wrong])
+        forged = self.store.bound_ref(a.op_id.rsplit(":", 1)[0] + ":" + wrong.digest)
+        with self.assertRaises(CommitConflict):
+            self.req.discard_batch([forged])
+        intent = self.store._key("intent", "b")
+        record = self.kv.values.pop(intent)
+        with self.assertRaises(CommitConflict):
+            self.req.discard_batch([a, b])
+        self.assertIn(a.key, self.kv.values)
+        self.assertIn(b.key, self.kv.values)
+        self.kv.values[intent] = record
+        self.req.discard_batch([a, b, b])
+        self.req.discard_batch([a, b])
+        with self.assertRaises(CommitConflict):
+            self.prepare("a")
+        with self.assertRaises(CommitConflict):
+            self.prepare("a", b"different")
+        self.assertFalse(self.kv.values)
+
+    def test_partial_retirement_pins_identical_retry_through_failed_intent_cleanup(self):
+        a, b = self.req.put_batch([("a", b"abc"), ("b", b"xyz")])
+        self.kv.fail_delete = b.key
+        with self.assertRaises(RuntimeError):
+            self.req.discard_batch([a, b])
+        with self.assertRaises(BufferError):
+            self.store.acquire_reads([b])
+        with self.assertRaises(BufferError):
+            self.req.seal_handoff("ticket", {"kv": b}, {})
+        with self.assertRaises(CommitConflict):
+            self.req.discard_batch([self.store._payload_ref("a", memoryview(b"bad"))])
+        self.kv.fail_delete = self.store._key("intent", "b")
+        with self.assertRaises(RuntimeError):
+            self.req.discard_batch([a, b])
+        self.req.discard_batch([a, b])
+        self.assertFalse(self.kv.values)
+        self.assertEqual(self.root.profile_snapshot()["discard_batch_retries"], 4)
+
+    def test_discard_rpc_does_not_block_unrelated_writes(self):
+        ref = self.store.commit(self.prepare("a"))
+        started, resume = threading.Event(), threading.Event()
+        delete = self.kv.delete
+
+        def slow(keys):
+            started.set()
+            if not resume.wait(3):
+                raise TimeoutError("unrelated operations blocked")
+            return delete(keys)
+
+        with patch.object(self.kv, "delete", side_effect=slow) as rpc, ThreadPoolExecutor(1) as executor:
+            future = executor.submit(self.req.discard_batch, [ref])
+            try:
+                self.assertTrue(started.wait(1))
+                with self.assertRaises(BufferError):
+                    self.store.acquire_read(ref)
+                with self.assertRaises(BufferError):
+                    self.store.acquire_cached_read_guard(ref)
+                with self.assertRaises(BufferError):
+                    self.req.close()
+                other = self.store.commit(self.prepare("b"))
+            finally:
+                resume.set()
+            future.result()
+            rpc.assert_called_once_with([ref.key])
+        self.assertEqual(self.store.query_commit(other.op_id), other)
+        self.req.close()
+        self.assertFalse(self.kv.values)
+
+
 class SealedBatchTest(unittest.TestCase):
     def setUp(self):
         flags = patch.dict("os.environ", HISPARSE_SEAL_MULTI_PUBLISH="1", HISPARSE_NATIVE_NX_BATCH="0",

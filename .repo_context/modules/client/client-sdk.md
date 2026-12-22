@@ -189,6 +189,13 @@
 
 ## HiSparse immutable pages
 
+- Private D1 `begin_bound_write` is opt-in for a fresh single writer, fixed owner and standard integrity.
+  Journal the actual `lease.op_id` before sending. Its encoded identity replaces only the intent,
+  never the full memory write confirmation. `bound_ref` derives an address, `query_commits` verifies
+  results. Preserve real IDs across handoff and offline cleanup. `discard_batch` freezes operation IDs
+  under the private lock, drops it before I/O, and retries partial deletes with the original refs.
+  Run `BoundPrivateCommitTest` in `tests/python/test_hisparse.py` on both SDK lines.
+
 - Use `resolve_snapshot(...).retain_group(keys)` for a common release boundary. Distinct immutable
   dependencies are held once and validated with all manifests in bounded groups. Independent eviction
   still requires `retain(key)`. Packed range reads interleave distinct keys only if this reduces
