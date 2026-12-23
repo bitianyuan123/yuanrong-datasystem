@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
@@ -37,6 +38,7 @@
 #include "datasystem/client/embedded_client_worker_api.h"
 #include "datasystem/client/listen_worker.h"
 #include "datasystem/client/mmap_manager.h"
+#include "datasystem/client/object_cache/async_release_batch.h"
 #include "datasystem/client/object_cache/client_memory_ref_table.h"
 #include "datasystem/client/object_cache/client_worker_api/iclient_worker_api.h"
 #include "datasystem/client/object_cache/client_worker_api/client_worker_local_api.h"
@@ -1637,6 +1639,10 @@ private:
     std::shared_ptr<ThreadPool> asyncGetCopyPool_;
     std::shared_ptr<ThreadPool> asyncSwitchWorkerPool_;
     std::shared_ptr<ThreadPool> asyncDevDeletePool_;
+    using ReleaseQueue = AsyncReleaseBatch<ShmKey>;
+    void RunReleaseBatch(const ReleaseQueue::Batch &batch, ReleaseQueue::Counters &sample);
+    std::unique_ptr<ReleaseQueue> releaseQueue_;
+    std::optional<uint32_t> releaseRpcVersion_;
     std::shared_ptr<ThreadPool> asyncReleasePool_;
 
     // Listenworker needs to be placed at the bottom to ensure that it is destructed first.
