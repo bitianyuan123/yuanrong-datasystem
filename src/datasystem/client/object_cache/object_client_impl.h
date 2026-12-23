@@ -44,6 +44,7 @@
 #include "datasystem/client/client_state_manager.h"
 #include "datasystem/client/worker_api/listen_worker.h"
 #include "datasystem/client/mmap_manager/mmap_manager.h"
+#include "datasystem/client/object_cache/async_release_batch.h"
 #include "datasystem/client/object_cache/client_memory_ref_table.h"
 #include "datasystem/client/object_cache/object_client_types.h"
 #include "datasystem/client/object_cache/client_worker_api/iclient_worker_api.h"
@@ -1485,6 +1486,10 @@ private:
     std::shared_ptr<ThreadPool> asyncPipelineRH2DPool_;
     std::shared_ptr<ThreadPool> asyncGetCopyPool_;
     std::shared_ptr<ThreadPool> asyncDevDeletePool_;
+    using ReleaseQueue = AsyncReleaseBatch<ShmKey>;
+    void RunReleaseBatch(const ReleaseQueue::Batch &batch, ReleaseQueue::Counters &sample);
+    std::unique_ptr<ReleaseQueue> releaseQueue_;
+    std::optional<uint32_t> releaseRpcVersion_;
     std::shared_ptr<ThreadPool> asyncReleasePool_;
     std::shared_ptr<Signature> transportSignature_;
     std::shared_ptr<const SensitiveValue> transportToken_;

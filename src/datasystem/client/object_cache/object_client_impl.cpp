@@ -451,6 +451,15 @@ Status ObjectClientImpl::ShutDown(bool &needRollbackState, bool isDestruct)
         asyncReleasePool_ = nullptr;
     }
     asyncReleasePool = nullptr;
+    if (releaseQueue_) {
+        const auto stats = releaseQueue_->Drain();
+        LOG(INFO) << "async_release_summary tasks=" << stats.tasks << " keys=" << stats.keys
+                  << " peak=" << stats.peak << " skipped_stale=" << stats.stale << " retained=" << stats.retained
+                  << " single_fallback=" << stats.single << " submit_fallback=" << stats.submitFallback
+                  << " rpc_calls=" << stats.calls << " rpc_keys=" << stats.sent
+                  << " errors=" << stats.errors << " queue_ns=" << stats.queueNs << " service_ns=" << stats.serviceNs
+                  << " rpc_ns=" << stats.sendNs;
+    }
     auto routing = std::atomic_exchange(&routing_, std::shared_ptr<client::Routing>{});
     if (routing != nullptr) {
         routing->Shutdown();
@@ -505,6 +514,8 @@ void ObjectClientImpl::ConstructTreadPool()
     asyncGetRPCPool_ = std::make_shared<ThreadPool>(0, threadCount, "async_get_rpc");
     asyncPipelineRH2DPool_ = std::make_shared<ThreadPool>(0, threadCount, "async_pipeline_rh2d");
     asyncDevDeletePool_ = std::make_shared<ThreadPool>(0, threadCount);
+    auto releaseLimit = ReleaseQueue::Parse(std::getenv("DATASYSTEM_ASYNC_RELEASE_BATCH"));
+    releaseQueue_ = releaseLimit ? std::make_unique<ReleaseQueue>(releaseLimit) : nullptr;
     asyncReleasePool_ = std::make_shared<ThreadPool>(0, 4, "async_release_buffer");
 }
 
@@ -847,6 +858,12 @@ Status ObjectClientImpl::InitClientRuntime(bool routedWorkerIsLocal)
 
     RETURN_IF_NOT_OK(workerApi->PrepareForDecreaseShmRef(std::bind(
         &client::MmapManager::LookupUnitsAndMmapFd, mmapManager_.get(), std::placeholders::_1, std::placeholders::_2)));
+    // A replacement connection may negotiate a different release transport. Keep it on the legacy path.
+    releaseRpcVersion_.reset();
+    if (releaseQueue_
+        && (!workerApi->IsShmEnable() || (workerApi->decShmUnit_ && workerApi->decShmUnit_->fd <= 0))) {
+        releaseRpcVersion_ = workerApi->workerVersion_.load();
+    }
     RETURN_IF_NOT_OK(workerApi->InitPipelineRH2DQueue([this](std::shared_ptr<ShmUnitInfo> &shmUnitInfo) {
         return mmapManager_->LookupUnitsAndMmapFd("", shmUnitInfo);
     }));
@@ -5204,6 +5221,17 @@ void ObjectClientImpl::DecreaseReferenceCnt(const ShmKey &shmId, bool isShm, uin
     auto dispatchTime = std::chrono::steady_clock::now();
     bool async = true;
     INJECT_POINT("client.DecreaseReferenceCnt", [&async](bool value) { async = value; });
+    if (async && releaseQueue_) {
+        if (releaseRpcVersion_ && workerApi_->workerVersion_.load() == *releaseRpcVersion_) {
+            const auto generation = isShm ? version : *releaseRpcVersion_;
+            releaseQueue_->Dispatch(
+                shmId, generation, isShm, dispatchTime, apiRemainingUs,
+                [this](auto task) { asyncReleasePool_->Execute(std::move(task)); },
+                [this](const auto &batch, auto &sample) { RunReleaseBatch(batch, sample); });
+            return;
+        }
+        releaseQueue_->Legacy();
+    }
     if (async) {
         asyncReleasePool_->Execute([this, shmId, isShm, version, apiRemainingUs, dispatchTime] {
             ApiDeadline::Instance().Push();
@@ -5220,6 +5248,29 @@ void ObjectClientImpl::DecreaseReferenceCnt(const ShmKey &shmId, bool isShm, uin
     } else {
         LOG_IF_ERROR(DecreaseReferenceCntImpl(shmId, isShm, version), "DecreaseReferenceCntImpl failed");
     }
+}
+
+void ObjectClientImpl::RunReleaseBatch(const ReleaseQueue::Batch &batch, ReleaseQueue::Counters &sample)
+{
+    ApiDeadline::Instance().Push();
+    Raii deadlineRaii([]() { ApiDeadline::Instance().Pop(); });
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::microseconds>(batch.deadline - ReleaseQueue::Clock::now()).count();
+    if (remaining > 0) {
+        ApiDeadline::Instance().InitUs(remaining);
+    }
+    const auto &api = workerApi_;
+    const auto sameWorker = [this, &batch, &api](bool sending) {
+        return (!sending || CheckConnection().IsOk()) && api->workerVersion_.load() == batch.version;
+    };
+    ReleaseQueue::Release(
+        batch, sample, sameWorker, [this](const ShmKey &id) { return memoryRefCount_.DecreaseRef(id); },
+        [&api](const std::vector<ShmKey> &keys) {
+            PerfPoint point(PerfKey::CLIENT_DECREASE_MEM_REF);
+            auto rc = api->DecreaseWorkerRef(keys);
+            LOG_IF_ERROR(rc, "Asynchronous DecreaseWorkerRef failed");
+            return rc.IsOk();
+        });
 }
 
 Status ObjectClientImpl::DecreaseReferenceCntImpl(const ShmKey &shmId, bool isShm, uint32_t version)

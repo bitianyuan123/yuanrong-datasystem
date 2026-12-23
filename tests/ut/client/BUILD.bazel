@@ -318,3 +318,12 @@ ds_cc_test(
         "//tests/ut:ut_common",
     ],
 )
+
+ds_cc_test(
+    name = "async_release_batch_test",
+    srcs = ["async_release_batch_test.cpp"],
+    deps = [
+        "//src/datasystem/client/object_cache:object_client",
+        "//tests/ut:ut_common",
+    ],
+)
