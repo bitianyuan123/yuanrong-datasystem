@@ -711,6 +711,7 @@ void WorkerOCServiceImpl::InitServiceImpl()
         std::make_shared<MigrateDataRateController>(FLAGS_data_migrate_rate_limit_mb * 1024ul * 1024ul);
     getProc_ = std::make_shared<WorkerOcServiceGetImpl>(param, memCpyThreadPool_, threadPool_, requestAuthenticator_,
                                                         localAddress_, migrateRateController_, ubAdmission_);
+    publishProc_->SetNativeReadExports(getProc_->NativeReadExports());
     getProc_->SetAppendService(*appendProc_);
     ConfigurePeerUbHealthCallbacks();
     queryAndGetProc_ = std::make_shared<WorkerQueryAndGetImpl>(getProc_, memoryRefTable_, localAddress_, ubAdmission_);

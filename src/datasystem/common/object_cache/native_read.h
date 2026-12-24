@@ -51,14 +51,146 @@ struct Window {
     std::vector<uint64_t> sizes;
 };
 
+// Recheck after Pin so an in-flight request cannot undo a newer drop.
+struct GrantFence {
+    uint64_t sequence = 0;
+    Op::Operation last = Op::UNSPECIFIED;
+    bool Advance(uint64_t next, Op::Operation op)
+    {
+        if (!next || next < sequence || (next == sequence && op != last)
+            || ((last == Op::RELEASE || last == Op::CLOSE) && last != op)) {
+            return false;
+        }
+        sequence = next;
+        last = op;
+        return true;
+    }
+};
+
+// Protected by Session::mutex. Shared keys have one physical pin per session.
+class GrantSets {
+public:
+    void Add(const std::string &id, const std::vector<std::string> &keys)
+    {
+        auto &members = groups_[id];
+        for (const auto &key : keys) {
+            if (members.insert(key).second) {
+                ++refs_[key];
+            }
+        }
+    }
+
+    std::vector<std::string> LastHolders(const std::string &id, const std::vector<std::string> &subset = {}) const
+    {
+        std::vector<std::string> keys;
+        if (!subset.empty()) {
+            for (const auto &key : subset) {
+                if (Contains(id, key) && refs_.at(key) == 1) {
+                    keys.push_back(key);
+                }
+            }
+            return keys;
+        }
+        auto it = groups_.find(id);
+        if (it != groups_.end()) {
+            for (const auto &key : it->second) {
+                if (refs_.at(key) == 1) {
+                    keys.push_back(key);
+                }
+            }
+        }
+        return keys;
+    }
+
+    bool Contains(const std::string &id, const std::string &key) const
+    {
+        auto it = groups_.find(id);
+        return it != groups_.end() && it->second.count(key) != 0;
+    }
+
+    void Remove(const std::string &id, const std::string &key)
+    {
+        auto it = groups_.find(id);
+        if (it == groups_.end() || !it->second.erase(key)) {
+            return;
+        }
+        if (--refs_.at(key) == 0) {
+            refs_.erase(key);
+        }
+        if (it->second.empty()) {
+            groups_.erase(it);
+        }
+    }
+
+    void Forget(const std::string &id)
+    {
+        auto it = groups_.find(id);
+        if (it == groups_.end()) {
+            return;
+        }
+        for (const auto &key : it->second) {
+            if (--refs_.at(key) == 0) {
+                refs_.erase(key);
+            }
+        }
+        groups_.erase(it);
+    }
+
+    bool Held(const std::string &key) const { return refs_.count(key) != 0; }
+    size_t Keys() const { return refs_.size(); }
+    size_t Count() const { return groups_.size(); }
+
+private:
+    std::unordered_map<std::string, std::unordered_set<std::string>> groups_;
+    std::unordered_map<std::string, size_t> refs_;
+};
+
 struct Session {
     std::mutex mutex;
     std::unordered_map<std::string, NativeReadGrantPb> bindings;
     std::unordered_map<std::string, std::string> peers;
     std::unordered_set<std::string> proxyKeys;
+    std::unordered_set<std::string> pendingDrops;
+    std::unordered_map<std::string, std::unordered_set<std::string>> pendingPeers;
     std::string id;
     std::string mode;
     std::string firstKey;
+    GrantSets grants;
+    GrantFence inbound;
+    uint64_t sequence = 0;
+    uint64_t NextSequence() { return ++sequence; }
+    bool Has(const std::string &key) const
+    {
+        return mode == "worker" ? proxyKeys.count(key) != 0 : bindings.count(key) != 0;
+    }
+    void UpdateGauge()
+    {
+        residentKeys = mode == "worker" ? proxyKeys.size() : bindings.size();
+        counters["resident_keys"] = residentKeys;
+        counters["peak_keys"] = std::max(counters["peak_keys"], residentKeys);
+        counters["pending_drops"] = pendingDrops.size();
+        counters["held_keys"] = grants.Keys();
+        counters["grant_sets"] = grants.Count();
+    }
+    void Invalidate(const std::vector<std::string> &keys)
+    {
+        for (const auto &key : keys) {
+            bindings.erase(key);
+            proxyKeys.erase(key);
+            pendingDrops.insert(key);
+        }
+        UpdateGauge();
+    }
+
+    void ConfirmDrop(const std::vector<std::string> &keys)
+    {
+        for (const auto &key : keys) {
+            pendingDrops.erase(key);
+        }
+        counters["pending_drops"] = pendingDrops.size();
+        counters["dropped_keys"] += keys.size();
+    }
+
     std::string principal;
     std::string tenant;
     bool closed = false;
@@ -99,7 +231,14 @@ struct Session {
         residentKeys = 0;
         counters["resident_keys"] = 0;
         proxyKeys.clear();
+        pendingDrops.clear();
+        pendingPeers.clear();
         bindings.clear();
+        grants = {};
+        inbound = {};
+        counters["pending_drops"] = 0;
+        counters["held_keys"] = 0;
+        counters["grant_sets"] = 0;
         peers.clear();
         id.clear();
         firstKey.clear();
@@ -110,7 +249,7 @@ struct Session {
 
     void Record(const NativeReadReplyPb &stats)
     {
-        residentKeys += stats.binds();
+        residentKeys = mode == "worker" ? proxyKeys.size() : bindings.size();
         counters["resident_keys"] = residentKeys;
         counters["peak_keys"] = std::max(counters["peak_keys"], residentKeys);
         counters["hits"] += stats.hits();

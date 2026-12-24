@@ -134,6 +134,9 @@ Status BuildSetRequest(const ObjectBufferInfo &info, const TransportSetParam &pa
     request.set_shm_id(info.shmId);
     request.set_keep(param.keep);
     request.set_is_retry(param.isRetry);
+    if (param.commitGrant) {
+        *request.mutable_commit_grant() = *param.commitGrant;
+    }
     return Status::OK();
 }
 

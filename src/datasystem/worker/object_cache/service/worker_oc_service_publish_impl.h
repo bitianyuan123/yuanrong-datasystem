@@ -40,6 +40,10 @@
 namespace datasystem {
 namespace object_cache {
 
+namespace native_read {
+class Exports;
+}
+
 class WorkerOcServicePublishImpl : public WorkerOcServiceCrudCommonApi {
 public:
     /**
@@ -68,7 +72,13 @@ public:
         appendService_ = &service;
     }
 
+    void SetNativeReadExports(const std::shared_ptr<native_read::Exports> &exports)
+    {
+        nativeExports_ = exports;
+    }
+
 private:
+    std::shared_ptr<native_read::Exports> nativeExports_;
     WorkerOcServiceAppendImpl *appendService_ = nullptr;
 
     struct MetadataOwnerProbe {

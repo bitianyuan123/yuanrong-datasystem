@@ -425,16 +425,43 @@ class KVClient:
     def supports_immutable_batch(self):
         return self._endpoint is not None and callable(getattr(self._client, "SetImmutableBatch", None))
 
-    def set_immutable_batch(self, entries, *, durable=False):
-        """Submit 1–256 independent fixed-owner NX writes, checking every native status.
+    @property
+    def supports_commit_and_bind(self):
+        return self._endpoint is not None and callable(getattr(self._client, "SetImmutableBatchAndBind", None))
 
-        Existing values are preserved. The group is not atomic. Verify record contents
-        separately and reconcile an uncertain response before reusing an operation.
+    def set_immutable_and_bind(self, key, value, *, grant_set, trusted, durable=False, dependencies=()):
+        """Return True only when the server verified the data3 payload and installed the grant."""
+        if tuple(dependencies):
+            raise ValueError("commit-and-bind does not accept dependent objects")
+        return self.set_immutable_batch_and_bind([(key, value)], grant_set=grant_set, trusted=trusted,
+                                                 durable=durable)[0]
+
+    def set_immutable_batch_and_bind(self, entries, *, grant_set, trusted, durable=False):
+        """Publish independent NX objects. False requires ordinary content verification.
+
+        A failed call can have committed some objects. Reconcile writes and release
+        grant_set even when the transport did not confirm the entire batch.
         """
-        if not self.supports_immutable_batch:
-            raise NotImplementedError("fixed-owner immutable batches require the new client binding")
-        if type(durable) is not bool:
-            raise TypeError("durable must be bool")
+        if trusted is not True or durable is not False:
+            raise ValueError("commit-and-bind requires explicit trust and in-memory objects")
+        self._check_grant_name(grant_set)
+        if not self.supports_commit_and_bind:
+            raise NotImplementedError("commit-and-bind requires a fixed owner and matching native bindings")
+        keys, buffers = self._immutable_entries(entries)
+        replies = self._client.SetImmutableBatchAndBind(keys, buffers, *self._endpoint, grant_set)
+        if len(replies) != len(keys):
+            raise RuntimeError("incomplete commit-and-bind response")
+        installed = []
+        for index, (status, bound) in enumerate(replies):
+            if status.is_error():
+                raise RuntimeError(f"immutable write failed at index {index}: {status.to_string()}")
+            if type(bound) is not bool:
+                raise RuntimeError("invalid commit-and-bind response")
+            installed.append(bound)
+        return installed
+
+    @staticmethod
+    def _immutable_entries(entries):
         keys, buffers = [], []
         for key, value in entries:
             if not isinstance(key, str) or not key or len(keys) >= 256:
@@ -446,6 +473,19 @@ class KVClient:
             buffers.append(view if isinstance(view.obj, bytes) else memoryview(bytes(view)))
         if not keys or len(set(keys)) != len(keys):
             raise ValueError("expected a nonempty batch of distinct keys")
+        return keys, buffers
+
+    def set_immutable_batch(self, entries, *, durable=False):
+        """Submit 1–256 independent fixed-owner NX writes, checking every native status.
+
+        Existing values are preserved. The group is not atomic. Verify record contents
+        separately and reconcile an uncertain response before reusing an operation.
+        """
+        if not self.supports_immutable_batch:
+            raise NotImplementedError("fixed-owner immutable batches require the new client binding")
+        if type(durable) is not bool:
+            raise TypeError("durable must be bool")
+        keys, buffers = self._immutable_entries(entries)
         mode = WriteMode.WRITE_THROUGH_L2_CACHE if durable else WriteMode.NONE_L2_CACHE
         statuses = self._client.SetImmutableBatch(keys, buffers, mode.value, *self._endpoint)
         if len(statuses) != len(keys):
@@ -691,6 +731,60 @@ class KVClient:
         if not groups:
             return _PackedIntervalBuffers()
         return _read_packed_intervals(self._client, groups, mode)
+
+    def supports_native_grants(self) -> bool:
+        """Local ABI check. Use the same control protocol on both workers."""
+        return all(callable(getattr(self._client, name, None)) for name in (
+            "PrepareNativeReads", "ReleaseNativeGrants", "ReleaseNativeKeys"
+        ))
+
+    @staticmethod
+    def _check_grant_name(grant_set):
+        if not isinstance(grant_set, str) or not grant_set.isascii() or not 0 < len(grant_set) <= 128:
+            raise ValueError("expected a grant set with 1 to 128 ASCII characters")
+
+    @staticmethod
+    def _grant_keys(keys):
+        if isinstance(keys, (str, bytes)):
+            raise TypeError("expected a sequence of object keys")
+        unique = {}
+        for key in keys:
+            if not isinstance(key, str) or not key:
+                raise ValueError("invalid grant key")
+            unique[key] = None
+        return list(unique)
+
+    def prepare_native_reads(self, mode, grant_set, keys, *, trusted=False):
+        """Bind without payloads. On failure release the same group before abort."""
+        if mode not in ("worker", "client") or type(trusted) is not bool or trusted != (mode == "client"):
+            raise ValueError("explicit trust is required only for direct client binding")
+        self._check_grant_name(grant_set)
+        if not self.supports_native_grants():
+            raise RuntimeError("native grant bindings are unavailable")
+        unique = self._grant_keys(keys)
+        for start in range(0, len(unique), 10000):
+            rc = self._client.PrepareNativeReads(mode, grant_set, unique[start:start + 10000])
+            if rc.is_error():
+                raise RuntimeError(rc.to_string())
+
+    def release_native_grants(self, grant_set, keys=None):
+        """After consumer drain, retire selected keys. None or an empty list retires the group."""
+        self._check_grant_name(grant_set)
+        if not self.supports_native_grants():
+            raise RuntimeError("native grant bindings are unavailable")
+        rc = self._client.ReleaseNativeGrants(grant_set, [] if keys is None else self._grant_keys(keys))
+        if rc.is_error():
+            raise RuntimeError(rc.to_string())
+
+    def release_native_keys(self, keys):
+        """Trim lazy keys. Older extensions only support session-wide release."""
+        if not self.supports_native_grants():
+            return
+        unique = self._grant_keys(keys)
+        for start in range(0, len(unique), 10000):
+            rc = self._client.ReleaseNativeKeys(unique[start:start + 10000])
+            if rc.is_error():
+                raise RuntimeError(rc.to_string())
 
     def native_read_stats(self):
         """Snapshot the cumulative device and transport counters for this endpoint."""

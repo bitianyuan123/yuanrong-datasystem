@@ -155,6 +155,42 @@ class TestReadIntervalBatches(unittest.TestCase):
             KVClient(host="localhost", port=10001, fast_transport_mem_size=128 << 20)
             self.assertEqual(constructor.call_args.args[-3], 128 << 20)
 
+    def test_native_grant_control_without_payload(self):
+        native = self.client._client
+        native.PrepareNativeReads.return_value = self.status
+        native.ReleaseNativeGrants.return_value = self.status
+        native.ReleaseNativeKeys.return_value = self.status
+        self.assertTrue(self.client.supports_native_grants())
+        self.client.prepare_native_reads("worker", "set1", ["a", "b", "a"])
+        native.PrepareNativeReads.assert_called_once_with("worker", "set1", ["a", "b"])
+        self.client.prepare_native_reads("client", "set2", map(str, range(10001)), trusted=True)
+        self.assertEqual([len(c.args[2]) for c in native.PrepareNativeReads.call_args_list], [2, 10000, 1])
+        self.client.release_native_grants("set1")
+        self.client.release_native_keys(["a", "a"])
+        native.ReleaseNativeGrants.assert_called_once_with("set1", [])
+        self.client.release_native_grants("set2", ["a", "a", "b"])
+        native.ReleaseNativeGrants.assert_called_with("set2", ["a", "b"])
+        native.ReleaseNativeKeys.assert_called_once_with(["a"])
+        native.Get.assert_not_called()
+        native.ReadNativeIntervals.assert_not_called()
+
+    def test_native_grant_control_rejects_bad_arguments_and_missing_abi(self):
+        native = self.client._client
+        for mode, name, keys in [("client", "set", ["a"]), ("strange", "set", ["a"]),
+                                 ("worker", "", ["a"]), ("worker", "x" * 129, ["a"]),
+                                 ("worker", "set", [""])]:
+            with self.assertRaises(ValueError):
+                self.client.prepare_native_reads(mode, name, keys)
+        native.PrepareNativeReads.assert_not_called()
+        native.PrepareNativeReads.return_value.is_error.return_value = True
+        native.PrepareNativeReads.return_value.to_string.return_value = "incomplete"
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            self.client.prepare_native_reads("client", "set", ["a"], trusted=True)
+        native.ReleaseNativeKeys = None
+        self.assertFalse(self.client.supports_native_grants())
+        with self.assertRaises(RuntimeError):
+            self.client.prepare_native_reads("worker", "set", ["a"])
+
     def test_native_read_route_keeps_compact_group_and_never_issues_get(self):
         key, key2 = self.indexed_key(), self.indexed_key("b").replace(".data2.", ".data3.")
         batch = [(key, 1, 2), (key2, 0, 1), (key, 8, 2)]

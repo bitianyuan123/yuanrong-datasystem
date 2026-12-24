@@ -103,7 +103,13 @@ struct P2PPeer {
     uint64_t count;
 };
 
+struct CommitGrantTarget {
+    const std::string &group;
+    bool installed = false;
+};
+
 struct FullParam : public CreateParam {
+    CommitGrantTarget *commitGrant = nullptr;
     WriteMode writeMode = WriteMode::NONE_L2_CACHE;
     uint32_t ttlSecond = 0;
     ExistenceOpt existence = ExistenceOpt::NONE;
@@ -332,6 +338,9 @@ public:
 
     Status ReadNativeIntervals(const std::string &mode, const std::vector<ReadRangeParam> &intervals,
                                native_read::Window &window);
+    Status PrepareNativeReads(const std::string &mode, const std::string &group, const std::vector<std::string> &keys);
+    Status ReleaseNativeGrants(const std::string &group, const std::vector<std::string> &keys = {});
+    Status ReleaseNativeKeys(const std::vector<std::string> &keys);
     Status ReleaseNativeReads();
     std::unordered_map<std::string, uint64_t> NativeReadStatsSnapshot()
     {
@@ -373,7 +382,8 @@ public:
      */
     Status Set(const std::string &key, const StringView &val, const SetParam &setParam);
     Status SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
-                                const HostPort &owner, const std::unordered_set<std::string> &dependencies);
+                                const HostPort &owner, const std::unordered_set<std::string> &dependencies,
+                                CommitGrantTarget *grant = nullptr);
 
 
     /** @brief Reserve and publish one binary suffix on the routed primary Worker. */
@@ -732,8 +742,17 @@ public:
     Status SetWorkerHealthCallback(std::function<void(const Status &)> callback, uint32_t intervalMs);
 
 private:
+    using PublishCall = std::function<Status(const NativeReadRequestPb *, NativeReadReplyPb *)>;
+    Status PublishAndBind(const std::string &key, uint64_t size, const std::shared_ptr<IClientWorkerApi> &worker,
+                          CommitGrantTarget &target, const PublishCall &publish);
     native_read::Session nativeReader_;
     Status CloseNativeSession();
+    Status ReserveNativeGrants(const std::string &mode, const std::string &group, const std::vector<std::string> &keys,
+                               NativeReadRequestPb &request);
+    Status InstallNativeGrants(const std::vector<std::string> &keys, const NativeReadReplyPb &reply, bool warm);
+    Status WarmNativeGrants(const std::vector<std::string> &keys);
+    Status CheckNativeCapacity(const std::vector<std::string> &keys);
+    Status DropNativeKeys(const std::vector<std::string> &keys);
     Status NativeReadRpc(NativeReadRequestPb::Operation op, const std::vector<std::string> &keys,
                          const std::vector<ReadRangeParam> &ranges, GetRspPb &response, uint32_t &version);
     Status PullNativeRanges(const std::vector<std::string> &keys, const std::vector<ReadRangeParam> &ranges,

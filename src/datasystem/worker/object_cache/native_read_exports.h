@@ -14,6 +14,7 @@
 #ifndef DATASYSTEM_WORKER_OBJECT_CACHE_NATIVE_READ_EXPORTS_H
 #define DATASYSTEM_WORKER_OBJECT_CACHE_NATIVE_READ_EXPORTS_H
 
+#include "datasystem/common/ak_sk/hasher.h"
 #include "datasystem/common/flags/flags.h"
 #include "datasystem/common/object_cache/native_read.h"
 #include "datasystem/worker/object_cache/packed_intervals.h"
@@ -29,24 +30,41 @@ struct Pinned {
     NativeReadGrantPb grant;
 };
 
+inline Status VerifyCommit(std::string_view key, const char *payload, uint64_t size)
+{
+    CHECK_FAIL_RETURN_STATUS(payload && size, K_INVALID, "Empty native commit");
+    Hasher hasher;
+    std::unique_ptr<unsigned char[]> bytes;
+    unsigned int length = 0;
+    RETURN_IF_NOT_OK(hasher.HashSHA256(payload, size, bytes, length));
+    CHECK_FAIL_RETURN_STATUS(MatchesData3Digest(key, size, bytes.get(), length), K_INVALID,
+                             "Published immutable payload differs from digest");
+    return Status::OK();
+}
+
 class Exports {
 public:
     Status Apply(ObjectTable &objects, const HostPort &address, bool latch, const std::string &principal,
                  const NativeReadRequestPb &request, const std::vector<std::string> &keys,
-                 const std::vector<uint64_t> &versions, NativeReadReplyPb &reply)
+                 const std::vector<uint64_t> &versions, NativeReadReplyPb &reply, bool verifyCommit = false)
     {
         CHECK_FAIL_RETURN_STATUS(request.session().size() == UUID_SIZE && !principal.empty(), K_INVALID,
                                  "Missing native reader identity");
         auto id = principal + request.session();
         reply.set_session(request.session());
-        if (request.operation() == Op::RELEASE) {
-            return Release(id);
+        reply.set_sequence(request.sequence());
+        if (request.operation() == Op::RELEASE || request.operation() == Op::DROP) {
+            return Release(id, request, keys);
         }
         CHECK_FAIL_RETURN_STATUS(request.operation() == Op::BIND && FLAGS_native_read_pool_mb && IsUrmaEnabled()
                                      && IsRegisterWholeArenaEnabled(), K_NOT_SUPPORTED,
                                  "Native export requires enabled, pre-registered trusted DS pool");
         CHECK_FAIL_RETURN_STATUS(!keys.empty() && keys.size() == versions.size() && keys.size() <= packed::MAX_RANGES,
                                  K_INVALID, "Invalid native bind count");
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            RETURN_IF_NOT_OK(Advance(id, request));
+        }
         std::string instance;
         RETURN_IF_NOT_OK(GetLocalTransportInstanceId(instance));
         const uint64_t limit = uint64_t{ FLAGS_native_read_pool_mb } << 20;
@@ -60,6 +78,10 @@ public:
             RETURN_IF_NOT_OK(packed::Pin(objects, keys[i], packed::Group{ 0, 1, size, size }, versions[i],
                                          latch, pin.source));
             auto &src = pin.source;
+            if (verifyCommit) {
+                auto *data = reinterpret_cast<const char *>(src.unit->GetPointer()) + src.meta;
+                RETURN_IF_NOT_OK(VerifyCommit(keys[i], data, size));
+            }
             auto &grant = pin.grant;
             grant.set_version(src.version);
             grant.set_size(size);
@@ -70,22 +92,32 @@ public:
             extra += size;
         }
         std::lock_guard<std::mutex> guard(mutex_);
+        RETURN_IF_NOT_OK(Advance(id, request));
         auto found = sessions_.find(id);
+        size_t newKeys = 0;
         for (const auto &key : keys) {
             auto &pin = additions.at(key);
             if (found != sessions_.end() && found->second.count(key)) {
                 const auto &old = found->second.at(key).grant;
                 CHECK_FAIL_RETURN_STATUS(old.version() == pin.grant.version()
                                              && old.instance_id() == instance, K_INVALID, "Native version changed");
+                if (verifyCommit) {
+                    const auto &before = old.urma_info();
+                    const auto &after = pin.grant.urma_info();
+                    CHECK_FAIL_RETURN_STATUS(before.seg_va() == after.seg_va()
+                                                 && before.seg_data_offset() == after.seg_data_offset(),
+                                             K_INVALID, "Verified allocation differs from held grant");
+                }
                 extra -= old.size();
                 *reply.add_grants() = old;
             } else {
+                ++newKeys;
                 *reply.add_grants() = pin.grant;
             }
         }
         CHECK_FAIL_RETURN_STATUS(extra <= limit && bytes_ <= limit - extra, K_OUT_OF_MEMORY,
                                  "Native read lease budget exhausted");
-        CHECK_FAIL_RETURN_STATUS(additions.size() <= MAX_KEYS && keys_ <= MAX_KEYS - additions.size(),
+        CHECK_FAIL_RETURN_STATUS(newKeys <= MAX_KEYS && keys_ <= MAX_KEYS - newKeys,
                                  K_OUT_OF_MEMORY, "Too many exported bindings");
         const auto count = additions.size();
         sessions_[id].merge(additions);
@@ -95,17 +127,35 @@ public:
     }
 
 private:
-    Status Release(const std::string &id)
+    Status Advance(const std::string &id, const NativeReadRequestPb &request)
+    {
+        CHECK_FAIL_RETURN_STATUS(fences_.count(id) || fences_.size() < MAX_KEYS, K_OUT_OF_MEMORY,
+                                 "Native session fence budget exhausted");
+        CHECK_FAIL_RETURN_STATUS(fences_[id].Advance(request.sequence(), request.operation()), K_INVALID,
+                                 "Stale native grant control");
+        return Status::OK();
+    }
+
+    Status Release(const std::string &id, const NativeReadRequestPb &request, const std::vector<std::string> &keys)
     {
         std::unordered_map<std::string, Pinned> retired;
         {
             std::lock_guard<std::mutex> guard(mutex_);
+            RETURN_IF_NOT_OK(Advance(id, request));
             auto entry = sessions_.find(id);
             if (entry == sessions_.end()) {
                 return Status::OK();
             }
-            retired.swap(entry->second);
-            sessions_.erase(entry);
+            if (request.operation() == Op::DROP) {
+                for (const auto &key : keys) {
+                    retired.insert(entry->second.extract(key));
+                }
+            } else {
+                retired.swap(entry->second);
+            }
+            if (entry->second.empty()) {
+                sessions_.erase(entry);
+            }
             keys_ -= retired.size();
             for (const auto &item : retired) {
                 bytes_ -= item.second.grant.size();
@@ -114,6 +164,7 @@ private:
         return Status::OK();
     }
 
+    std::unordered_map<std::string, GrantFence> fences_;
     std::mutex mutex_;
     std::unordered_map<std::string, std::unordered_map<std::string, Pinned>> sessions_;
     static constexpr size_t MAX_KEYS = 1U << 20;
@@ -124,6 +175,7 @@ private:
 struct ProxyTable {
     std::mutex mutex;
     std::unordered_map<std::string, std::shared_ptr<Session>> sessions;
+    std::unordered_set<std::string> closed;
 };
 }  // namespace native_read
 }  // namespace object_cache

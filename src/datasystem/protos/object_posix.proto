@@ -171,6 +171,8 @@ message PublishReqPb {
   uint32 initial_capacity_bytes = 20;
   uint64 max_append_total_bytes = 21;
 
+  NativeReadRequestPb commit_grant = 40;
+
   // put to the end, the previous data is used to generate AK and SK signatures.
   uint64 timestamp = 100;
   string signature = 101;
@@ -185,6 +187,7 @@ message PublishRspPb {
   repeated uint32 latency_phase_us = 20;
   uint32 latency_tick_dropped_count = 21; // Stores total dropped tick+phase count. See FormatLatencySummary for breakdown.
   UbHealthSummaryPb ub_health_summary = 22;
+  NativeReadReplyPb commit_grant = 40;
 }
 
 message MultiPublishReqPb {
@@ -253,9 +256,13 @@ message NativeReadRequestPb {
     READ = 2;
     RELEASE = 3;
     CLOSE = 4;
+    PREPARE = 5;
+    DROP = 6;
+    TRIM = 7;
   }
   Operation operation = 1;
   bytes session = 2;
+  uint64 sequence = 3;
 }
 
 message NativeReadGrantPb {
@@ -282,6 +289,7 @@ message NativeReadReplyPb {
   uint64 dst_sges = 14;
   uint64 post_ns = 15;
   uint64 wait_ns = 16;
+  uint64 sequence = 17;
 }
 
 message GetReqPb {

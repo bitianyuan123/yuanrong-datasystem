@@ -16,6 +16,7 @@
 
 #include "datasystem/worker/object_cache/interval_owner_hints.h"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -97,6 +98,24 @@ struct OwnerInfo {
 
 using Hints = object_cache::IntervalOwnerHints<OwnerInfo>;
 constexpr Hints::Time START{};
+
+TEST(IntervalOwnerHintsTest, OnlyVerifiedData3CanAcknowledgeCommitAndBind)
+{
+    using object_cache::MatchesData3Digest;
+    std::array<unsigned char, DIGEST_CHARS / 2> digest{};
+    digest.fill(0xff);
+    auto key = IndexedKey();
+    EXPECT_FALSE(MatchesData3Digest(".m.data3.$" + key, PAGE_BYTES, digest.data(), digest.size()));
+    key.replace(key.find("data2"), 5, "data3");
+    EXPECT_TRUE(MatchesData3Digest("tenant$" + key, PAGE_BYTES, digest.data(), digest.size()));
+    EXPECT_FALSE(MatchesData3Digest(key, PAGE_BYTES - 1, digest.data(), digest.size()));
+    EXPECT_FALSE(MatchesData3Digest(key, PAGE_BYTES, digest.data(), digest.size() - 1));
+    digest.back() = 0xa1;
+    EXPECT_FALSE(MatchesData3Digest(key, PAGE_BYTES, digest.data(), digest.size()));
+    key.replace(key.size() - 2, 2, "a1");
+    EXPECT_TRUE(MatchesData3Digest(key, PAGE_BYTES, digest.data(), digest.size()));
+    EXPECT_FALSE(MatchesData3Digest(key, PAGE_BYTES, nullptr, digest.size()));
+}
 
 TEST(IntervalOwnerHintsTest, AcceptsOnlyIndexedMemoryKeysWithExactCanonicalSize)
 {
