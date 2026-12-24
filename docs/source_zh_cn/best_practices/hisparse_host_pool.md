@@ -449,9 +449,11 @@ prefill 和 decode 使用同一租户、namespace、写入 owner 和持久化级
 | `private.seal_handoff(ticket, shards, metadata)` | 使用 `store.private_request()` 新建的独占源 owner。源 D2H、提交和所有本地读写租约已排空。角色映射指向此 owner 的已提交版本；全部为公共前缀时允许空映射。metadata 是应用定义的 JSON 对象，可记录公共前缀键和有效行数。密封后源 owner 停止新的读写、丢弃和提前关闭。 |
 | `store.claim_handoff(ticket, claimant)` | decode 侧在写入 owner 上用原生不可变条件写争抢单一接收权。得到 `claim.metadata`、`claim.shards` 和只允许读取清单内分片的 `claim.store`。同一存活的 store 与 claimant 可重试。其他接收会话被拒绝。 |
 | `claim.ack()` 或 `claim.abort()` | 接收方先排空源快照的设备读取并归还租约。ACK 表示导入已完成，abort 表示接收失败且已排空。后续 decode 使用 `store.private_request()` 新建的独立可写代次。两种终态互斥，重复同一种结果是幂等的。 |
-| `store.handoff_status(ticket)` | 单次查询，返回 `missing`、`offered`、`claimed`、`acked`、`aborted` 或 `cancelled`。应用在调度回调中按截止时间和间隔检查，SDK 不启动后台轮询。 |
-| `private.cancel_handoff(ticket)` | 尚未被领取时通过同一条件写门闩取消并返回 True。接收者已赢得领取时返回 False，生产端继续持有数据直至可见 ACK 或 abort。 |
-| `private.finish_handoff(ticket)` | 在 acked、aborted、cancelled 后移除快照并回收源 owner 的全部版本及收据。清理失败可重试，进程重启后用保存的 source secret 和 ticket 恢复。 |
+| `held = claim.adopt()` | 在同一接收会话中持有源对象的独立逻辑引用，保留原有只读访问与设备授权。与 ACK、abort 互斥。仅新 SDK 两端都部署且支持此协议时使用。 |
+| `held.release()` | 停发和排空后归还引用及 Worker 授权，回收源域的全部版本、意图和收据。失败用同一持有者重试。 |
+| `store.handoff_status(ticket)` | 返回 `missing`、`offered`、`claimed`、`acked`、`aborted`、`cancelled`、`adopted` 或 `released`。应用在调度回调中按截止时间和间隔检查，SDK 不启动后台轮询。 |
+| `private.cancel_handoff(ticket)` | 尚未被领取时通过同一条件写门闩取消并返回 True。接收者已赢得领取时返回 False，生产端继续持有数据直至可见 ACK、abort 或接管回执。 |
+| `private.finish_handoff(ticket)` | 在 acked、aborted、cancelled 后回收源对象及收据。遇到 adopted 或 released 只结束 P 本地的管理责任。清理失败可重试，进程重启后用保存的 source secret 和 ticket 恢复。 |
 
 下面的调用按两个进程的执行顺序排列。实际部署用调度器或 bootstrap 通道通知接收方。
 
@@ -473,6 +475,26 @@ new_owner.close()
 ```
 
 网络调用超时后可以用原参数重试或查询状态。ACK 写入已成功但响应丢失时，生产端可根据写入 owner 上的终态清理。ACK 尚未写入时，源页保留。进程重启可用 `prefill_store.private_request(saved_secret).finish_handoff(ticket)` 重试已终止请求的清理。曾用原始 secret 开启可写恢复会话的源不再适合独占交接，可以将所需字节置入新的独占 owner。接收者崩溃且没有可见终态时，记录维持 claimed；墙钟过期本身无法证明设备访问已排空，SDK 不自动将这次领取转给其他进程。
+
+### 免复制接管私有历史
+
+D 继续使用源 KV 时，用 `adopt` 代替上例中的导入和 ACK。P 冻结前先排空本地所有读写，D 可在领取后为本次允许的对象预先建立读租约。接管保留相同的 `claim.store` 和对象键，不重新写入历史数据。D 只在自己的新私有域追加。公共页仍由 D 独立解析和持有，不能依赖 `metadata` 中的前缀键保护数据。
+
+```python
+claim = decode_store.claim_handoff(ticket, claimant)
+held = claim.adopt()
+assert held.store is claim.store
+# P 看到 adopted 或 released 后可以关闭本地源管理。
+private.finish_handoff(ticket)
+with held.store.acquire_read(held.shards["tail"]) as lease:
+    assert bytes(lease.view) == b"abcd"
+held.release()
+```
+
+- 接管按快照校验冻结清单，批量增加所选对象的逻辑引用，再执行固定写入端的不可变终态写。待接管对象仍处在交接清单的依赖内。接管阶段只查询控制记录和目录，不读 KV 数据。P 封存时原有数据确认开销仍需单独统计。
+- `adopt()` 失败且 `claim.adoption_pending` 为真时，只能在原会话中重试同一调用。此时禁止进入 abort 或 ACK。未选择终态前可排空后 abort。多个分片的交接由上层协调，任一分片失败都不能把半张页表交给 attention。
+- 直读物理授权独立于逻辑引用。先停止新提交，排空所有 DMA 和缓存借用、解除本地导入并退役授权，最后调用 `held.release()`。若存在活动 guard 或租约，调用会被拒绝。已开始回收的持有者只能重试释放。D 的读写对象、公共前缀和私有历史分别回收。
+- 单次协议不自动转移执行权。D 崩溃、驱动排空未知、固定写入端不可用时隔离受影响会话，保留冻结清单，禁止依据超时重用票据或删除对象。回退版本前应先排空升级后的会话，新请求可保留原 ACK 路径。
 
 每个已结束票据保留小型控制记录，防止迟到的领取或旧应答复活请求。轮换并停用整个 namespace、所有参与方都已停机或完成排空后，维护端用保存的票据清单调用 `store.purge_handoffs_offline(tickets)` 回收这些记录。尚未完成 finish 的票据会被拒绝。部分删除可按相同清单重试，旧 namespace 和票据停止复用。
 
@@ -537,8 +559,10 @@ with leases[0] as lease:
 `snapshot = store.resolve_snapshot(keys)` 只返回只读元数据。先截断到最长连续命中，再用
 `with snapshot.retain_group(hit_keys) as pages` 同时持有这批页。访问方式为
 `pages[page_key][role]`。所有页一起释放时才使用此接口。相同依赖只加一次引用，
-按最多 10000 键分批，加引用后重新检查每个对象与清单，失败时回滚。需要独立淘汰时继续用
-`snapshot.retain(page_key)`。逻辑引用不固定物理地址，读取仍需持有读租约，完成后释放。
+按最多 10000 键分批，加引用后重新检查每个对象与清单，失败时回滚。需要独立淘汰时调用
+`held = snapshot.retain_independent(hit_keys)`。同一页键只返回一个 `LogicalRef`，各页按
+`held[page_key].release()` 单独归还。跨页共享同一个分片键时退回逐页获取，保持各页的独立引用数。
+仅保留一页也可用 `snapshot.retain(page_key)`。逻辑引用不固定物理地址，读取仍需持有读租约，完成后释放。
 
 开启 packed 读取时，同键的不同计划可分轮与其他键合批。只在批数减少时重排，设置
 `HISPARSE_PACKED_REORDER=0` 可在创建会话前关闭。通过 `read_reordered_calls_saved` 核实少发的批数。返回顺序、

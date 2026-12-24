@@ -1379,7 +1379,15 @@ vector+set per failover call.
 - Durable directory operations consult strict, tenant-authenticated QuerySize metadata, including
   versions available only in L2 after an in-place restart. Worker-resident existence is separate.
 - Private P/D transfer uses `seal_handoff` and `claim_handoff` in the same authenticated tenant. The
-  explicit owner arbitrates via NX and cleanup waits for a drained-consumer acknowledgement.
+  fixed writer arbitrates a single receiver via immutable NX records. Legacy ack/abort close the
+  snapshot. With explicit `claim.adopt()`, the receiver retains the offered payloads and owns
+  cleanup. The source's `finish_handoff` cannot delete these objects. The receiver drains all
+  leases and DMA, then retries `held.release()` until the retirement is confirmed. Do not purge
+  a live session or reassign a ticket on timeout. There is no general cross-request CAS.
+  See `AdoptedHandoffTest` and `TestKVClientMethods.test_hisparse_adopted_handoff_keeps_original_payload`.
+- `resolve_snapshot(...).retain_independent(keys)` batches acquisition and validation and returns
+  independent logical owners per distinct manifest. Cross-page dependency aliases fall back to
+  individual retains. The payload is still protected by a separate physical lease while reading.
 - HiSparse memory-only packed v1 accepts indexed `data2` and exact `data3` keys. The
   `KVClient.supports_exact_packed_intervals()` check is local. A probe with two ranges of one
   `data3` key must reach both upgraded workers. By default singleton batches use ordinary ReadIntervals.
