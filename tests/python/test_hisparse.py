@@ -3112,6 +3112,231 @@ class HiSparseTest(unittest.TestCase):
         owner.finish_handoff("one")
 
 
+class GrantKV(NativeReadKV):
+    def __init__(self):
+        super().__init__()
+        self.groups = {}
+        self.prepares = []
+        self.dropped = []
+        self.released = []
+        self.bind = True
+        self.lose_prepare = self.lose_release = False
+
+    def prepare_native_reads(self, mode, grant_set, keys, *, trusted):
+        if (mode == "client") != trusted or not all(self.exist(keys)):
+            raise ValueError("wrong route")
+        self.prepares.append((mode, keys))
+        self.groups.setdefault(grant_set, set()).update(keys)
+        if self.lose_prepare:
+            raise TimeoutError()
+
+    def release_native_grants(self, grant_set, keys=None):
+        if keys:
+            self.groups.get(grant_set, set()).difference_update(keys)
+        if not keys or not self.groups.get(grant_set):
+            self.groups.pop(grant_set, None)
+        self.released.append(grant_set)
+        if self.lose_release:
+            self.lose_release = False
+            raise TimeoutError()
+
+    def release_native_keys(self, keys):
+        self.dropped.extend(keys)
+
+    def set_immutable_and_bind(self, key, value, *, grant_set, trusted):
+        if not trusted:
+            raise ValueError()
+        self.set_immutable(key, value, durable=False)
+        if self.bind:
+            self.groups.setdefault(grant_set, set()).add(key)
+        return self.bind
+
+    def set_immutable_batch_and_bind(self, entries, **kwargs):
+        return [self.set_immutable_and_bind(k, v, **kwargs) for k, v in entries]
+
+
+class PreparedGrantTest(unittest.TestCase):
+    def setUp(self):
+        self.a, self.b = GrantKV(), GrantKV()
+        self.a.values = self.b.values
+        self.p = self.store()
+        self.source = self.p.private_request()
+        self.refs = [self.source.put("id" + str(i), bytes([i]) * 8) for i in range(3)]
+        self.entries = {str(i): (self.source.store, ref) for i, ref in enumerate(self.refs)}
+
+    def store(self, mode="client", **kwargs):
+        return HiSparseStore(self.a, 1 << 20, owner_client=self.b, native_read_mode=mode,
+                             integrity_mode="standard", native_read_trusted=mode == "client",
+                             profile=True, **kwargs)
+
+    def pair(self, mode="client", **kwargs):
+        self.p.publish_request("test", self.entries, {"rows": 21})
+        d = self.store(mode, **kwargs)
+        claim = d.claim_request("test", "D")
+        return claim, claim.adopt()
+
+    def test_all_is_explicit_and_does_not_read_payload(self):
+        for mode in ("worker", "client"):
+            self.setUp()
+            self.entries["alias"] = self.entries["2"]
+            claim, adopt = self.pair(mode, native_read_prebind="all")
+            active, other = (self.b, self.a) if mode == "client" else (self.a, self.b)
+            n = len(active.reads)
+            with self.assertRaises(BufferError):
+                claim.ack()
+            with self.assertRaises(KeyError):
+                adopt.prepare_native_reads(["foreign"])
+            for _ in range(2):
+                self.assertEqual(adopt.prepare_native_reads(), 3)
+            self.assertEqual(len(active.reads), n)
+            self.assertEqual(len(active.prepares), 1)
+            self.assertFalse(other.prepares)
+            claim.ack()
+            self.p.finish_request("test")
+            lease = adopt.acquire_read(self.refs[0])
+            with self.assertRaises(BufferError):
+                adopt.close()
+            self.assertTrue(active.groups)
+            lease.release()
+            adopt.close()
+            adopt.close()
+            self.assertFalse(active.groups)
+            self.assertEqual(len(active.released), 1)
+
+    def test_budget_order_and_alias(self):
+        claim, adopt = self.pair(native_read_prebind="prefetch", native_read_prebind_bytes=16)
+        self.assertEqual(adopt.prepare_native_reads(["2", "2", "0", "1"]), 2)
+        self.assertEqual(self.b.prepares, [("client", [self.refs[2].key, self.refs[0].key])])
+        with self.assertRaises(ValueError):
+            adopt.prepare_native_reads(["1"])
+        claim.abort()
+        self.assertFalse(self.b.groups)
+
+    def test_strict_over_budget(self):
+        claim, adopt = self.pair(native_read_prebind="all", native_read_prebind_bytes=16)
+        with self.assertRaises(BufferError):
+            adopt.prepare_native_reads()
+        self.assertFalse(self.b.groups)
+        claim.abort()
+
+    def test_partial_prepare_and_lost_release(self):
+        claim, adopt = self.pair(native_read_prebind="all")
+        self.b.lose_prepare = self.b.lose_release = True
+        with self.assertRaises(TimeoutError):
+            adopt.prepare_native_reads()
+        with self.assertRaises(BufferError):
+            claim.ack()
+        claim.abort()
+        self.assertFalse(self.b.groups)
+        self.assertEqual(len(self.b.released), 2)
+        self.assertEqual(self.b.released[0], self.b.released[1])
+        self.p.finish_request("test")
+
+    def test_request_index_formats_and_multiple_sources(self):
+        from yr.datasystem.hisparse import _RequestIndex
+        roles = {"public": (None, self.p.put("P", b"value"))}
+        for i in range(3):
+            roles[str(i)] = self.source.store._source_scope, self.refs[i]
+        block = _RequestIndex.encode(roles, {"layer": "L"})
+        for bad in (block[:-1], block + b"x"):
+            with self.assertRaises(ValueError):
+                _, entries = _RequestIndex.decode(self.p, bad)
+                list(entries)
+        sizes = []
+        for fmt in ("compact", "json"):
+            root = self.store(request_index_format=fmt)
+            private = root.private_request()
+            pages = {str(i): (private.store, private.put(str(i), b"payload")) for i in range(200)}
+            pages["pub"] = root, roles["public"][1]
+            offer = root.publish_request(fmt, pages, {"row": 7})
+            sizes.append(len(self.b.values[offer._part(0)]))
+            claim = self.store().claim_request(fmt, "D")
+            self.assertEqual(dict(claim.shards), {k: v[1] for k, v in pages.items()})
+            claim.abort()
+            root.finish_request(fmt)
+        self.assertLess(sizes[0], sizes[1] // 3)
+
+    def test_compact_index_balances_dependency_fanout(self):
+        with patch("yr.datasystem.hisparse._NATIVE_GET_LIMIT", 2):
+            offer = self.p.publish_request("fanout", self.entries, {})
+            self.assertIn(offer._part(1), self.b.values)
+            claim = self.store().claim_request("fanout", "D")
+            self.assertEqual(dict(claim.shards), {k: v[1] for k, v in self.entries.items()})
+            claim.abort()
+            self.p.finish_request("fanout")
+
+    def test_compact_strict_chunks_and_private_receipt(self):
+        for durable in (False, True):
+            with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT="1"):
+                p = HiSparseStore(self.b, 1024, sparse_chunk_bytes=2, durable=durable)
+                owner = p.private_request()
+                ref = owner.put("角色", b"0123")
+                p.publish_request("strict", {"层": (owner.store, ref)}, {})
+                claim = p.claim_request("strict", "read")
+                self.assertEqual(claim.shards["层"], ref)
+                claim.abort()
+                p.finish_request("strict")
+
+    def test_write_returns_verified_grant_and_drops_on_last_member(self):
+        s = self.store(native_commit_bind=True)
+        owner = s.private_request()
+        n = len(self.b.reads)
+        refs = owner.put_batch([("a", b"1"), ("b", b"2")])
+        self.assertEqual(len(self.b.reads), n)
+        self.assertEqual(len(self.b.groups), 1)
+        self.assertEqual(s.profile_snapshot()["write_commit_bind_keys"], 2)
+        owner.discard(refs[0])
+        self.assertEqual(list(self.b.groups.values()), [{refs[1].key}])
+        owner.discard(refs[1])
+        self.assertFalse(self.b.groups)
+        owner.close()
+
+    def test_seals_share_group_and_retry_partial_drop(self):
+        owner = self.store(native_commit_bind=True).private_request()
+        first, last = owner.put("a", b"1"), owner.put("b", b"2")
+        self.assertEqual(list(self.b.groups.values()), [{first.key, last.key}])
+        self.b.lose_release = True
+        with self.assertRaises(TimeoutError):
+            owner.discard(first)
+        self.assertIn(first.key, self.b.values)
+        owner.discard(first)
+        self.assertNotIn(first.key, self.b.values)
+        self.assertEqual(list(self.b.groups.values()), [{last.key}])
+        owner.close()
+        self.assertFalse(self.b.groups)
+
+    def test_write_bind_declined_keeps_confirmation(self):
+        self.b.bind = False
+        s = self.store(native_commit_bind=True)
+        owner = s.private_request()
+        ref = owner.put("one", b"payload")
+        self.assertIn(ref.key, self.b.reads)
+        self.assertEqual(s.profile_snapshot()["write_commit_bind_misses"], 1)
+        self.assertFalse(self.b.groups)
+        owner.close()
+
+    def test_writer_drops_grant_when_delegating(self):
+        s = self.store(native_commit_bind=True)
+        owner = s.private_request()
+        ref = owner.put("one", b"payload")
+        self.assertTrue(self.b.groups)
+        s.publish_request("transfer", {"role": (owner.store, ref)}, {})
+        self.assertFalse(self.b.groups)
+        self.assertTrue(s.cancel_request("transfer"))
+        s.finish_request("transfer")
+
+    def test_configuration(self):
+        with self.assertRaisesRegex(ValueError, "data3"):
+            HiSparseStore(self.a, 1024, native_read_mode="client", native_read_trusted=True,
+                          sparse_chunk_bytes=128, integrity_mode="strict", native_commit_bind=True)
+        for options in (dict(mode="worker", native_commit_bind=True),
+                        dict(mode="off", native_read_prebind="all"), dict(native_read_prebind="prefetch"),
+                        dict(native_read_prebind_bytes=-1), dict(request_index_format="invalid")):
+            with self.assertRaises(ValueError):
+                self.store(**options)
+
+
+
 class RequestTransferTest(unittest.TestCase):
     def setUp(self):
         self.kv = NativeReadKV()
