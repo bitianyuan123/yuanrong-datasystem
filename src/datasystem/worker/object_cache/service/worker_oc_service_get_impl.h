@@ -44,6 +44,8 @@
 #include "datasystem/worker/object_cache/worker_request_manager.h"
 #include "datasystem/worker/object_cache/worker_worker_transport_api.h"
 
+#include "datasystem/cluster/model/topology_snapshot.h"
+
 namespace datasystem {
 class PerfPoint;
 
@@ -259,6 +261,11 @@ public:
      * @param[out] failure Optional raw provider/CQE failure details.
      * @return K_OK only after the probe CQE succeeds.
      */
+    Status ResolvePeerUrma(const HostPort &peer, bool &useUrma);
+    void ObserveInboundPeerTransport(const HostPort &peer,
+                                     const std::shared_ptr<const cluster::TopologySnapshot> &topology,
+                                     TransportMode mode);
+    void RetirePeerTransport(const HostPort &peer, const std::string &memberId);
     Status ProbeUbConnectionToPeer(const HostPort &peerAddr, UrmaWriteFailure *failure = nullptr);
 
     Status QueryPeerUbPortHealth(const HostPort &peerAddr, const std::string &expectedIncarnation,
@@ -279,7 +286,11 @@ private:
     Status FetchPacked(const std::string &address, BatchGetObjectRemoteReqPb &batch, std::vector<RpcMessage> &out,
                        bool &rejected);
 
-    using TbbTransportStubTable = tbb::concurrent_hash_map<std::string, std::shared_ptr<WorkerRemoteWorkerTransApi>>;
+    struct PeerTransportEntry {
+        std::shared_ptr<WorkerRemoteWorkerTransApi> api;
+        std::weak_ptr<const cluster::TopologySnapshot> topology;
+    };
+    using TbbTransportStubTable = tbb::concurrent_hash_map<std::string, PeerTransportEntry>;
 
     struct QueryMetadataFromMasterResult {
         std::vector<master::QueryMetaInfoPb> queryMetas;
@@ -449,6 +460,24 @@ private:
      */
     Status TryGetObjectFromRemote(int64_t subTimeout, std::shared_ptr<GetRequest> &request,
                                   std::set<ReadKey> remoteObjectKeys);
+
+    /**
+     * @brief Check whether the selected primary is the only source for an object and is absent from local membership.
+     * @param[in] queryMeta Object metadata and the location selected by the Master.
+     * @return True only for a single copy without L2 backing when the endpoint check returns K_NOT_FOUND.
+     */
+    bool IsSoleSourceAbsent(const master::QueryMetaInfoPb &queryMeta) const;
+
+    /**
+     * @brief Stop retrying a key when the same version fails again and its only source is absent.
+     * @param[in] queryMetas Metadata returned for the current attempt.
+     * @param[in] failedKeyVersions Last failed version per key, before recording the current attempt.
+     * @param[in,out] needRetryIds Keys pending retry. Completed keys are removed.
+     * @param[in,out] request Non-subscribing Get request that records K_NOT_FOUND for each completed key.
+     */
+    void FinishGetsWithMissingSource(const std::vector<master::QueryMetaInfoPb> &queryMetas,
+                                     const std::unordered_map<std::string, uint64_t> &failedKeyVersions,
+                                     std::set<ReadKey> &needRetryIds, GetRequest &request) const;
 
     /**
      * @brief Delete failed objects not ack meta info.
@@ -1206,7 +1235,7 @@ private:
                                   NotifyRemoteGetRspPb &rsp);
 
     Status CheckRemoteReadAdmission(const std::string &address, ReadTransportFallback fallback,
-                                    bool &useFastTransport) const;
+                                    bool &useFastTransport);
 
     void ReportRemoteReadOutcome(const std::string &address, const Status &status,
                                  const std::string &learnedFrom) const;
@@ -1243,7 +1272,8 @@ private:
 
     std::unique_ptr<AsyncUpdateLocationManager> asyncUpdateLocationManager_{ nullptr };
 
-    TbbTransportStubTable tarnsportApiTable_;
+    Status GetPeerTransportApi(const HostPort &peer, std::shared_ptr<WorkerRemoteWorkerTransApi> &api);
+    TbbTransportStubTable transportApiTable_;
     std::shared_ptr<packed::ReadConsumer> readConsumer_;
     std::shared_ptr<IntervalOwnerTable> ownerHints_;
 };
