@@ -227,3 +227,5 @@
 
 - Which worker flags are safe to classify as “hot config” versus startup-only in future docs?
 - Should hash-ring CLI operations live in this document permanently, or move to a deployment/ops-focused module later?
+
+The optional `hisparse_owner_hint_trace` also records successful direct_export batches with lock, snapshot, registration and revoke times in microseconds. Do not log segment capabilities.

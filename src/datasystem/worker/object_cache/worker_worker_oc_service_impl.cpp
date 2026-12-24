@@ -66,6 +66,7 @@
 #include "datasystem/common/perf/perf_manager.h"
 #include "datasystem/worker/object_cache/worker_oc_service_impl.h"
 
+DS_DECLARE_bool(hisparse_owner_hint_trace);
 DS_DEFINE_bool(hisparse_direct_read_exports, false, "Allow scoped, read-only URMA exports to DS clients.");
 DS_DECLARE_uint64(hisparse_worker_read_lease_bytes);
 DS_DECLARE_uint32(hisparse_worker_read_lease_entries);
@@ -185,16 +186,37 @@ struct ReadOwner {
 };
 
 #ifdef USE_URMA
-static Status ExportSnapshot(PhysicalPin &pin, uint64_t bytes, ReadOwner &owner)
+struct ExportStats {
+    std::unique_ptr<Timer> timer;
+    double lockUs = 0;
+    double copyUs = 0;
+    double registerUs = 0;
+    double revokeUs = 0;
+    uint64_t copied = 0;
+    uint64_t charged = 0;
+
+    double Now() const
+    {
+        return timer ? timer->ElapsedMicroSecond() : 0;
+    }
+};
+
+static Status ExportSnapshot(PhysicalPin &pin, uint64_t bytes, ReadOwner &owner, ExportStats &stats)
 {
     auto &manager = UrmaManager::Instance();
+    const auto start = stats.Now();
     pin.image = std::make_unique<ReadExportSnapshot>();
     auto *data = static_cast<const uint8_t *>(pin.source.unit->GetPointer()) + pin.source.meta;
     CHECK_FAIL_RETURN_STATUS(pin.image->Copy(data, bytes, pin.rails), K_OUT_OF_MEMORY, "READ snapshot allocation failed");
+    const auto copied = stats.Now();
+    stats.copyUs += copied - start;
+    stats.copied += bytes;
+    stats.charged += pin.charge;
     pin.source.guard.reset();
     pin.source.unit.reset();
     pin.publicId = GetStringUuid();
     CHECK_FAIL_RETURN_STATUS(!pin.publicId.empty(), K_RUNTIME_ERROR, "Cannot generate grant identity");
+    const auto registering = stats.Now();
     for (uint32_t i = 0; i < pin.rails; ++i) {
         auto &endpoint = owner.endpoints[i];
         if (!endpoint) {
@@ -203,6 +225,7 @@ static Status ExportSnapshot(PhysicalPin &pin, uint64_t bytes, ReadOwner &owner)
         CHECK_FAIL_RETURN_STATUS(endpoint, K_NOT_SUPPORTED, "Dedicated URMA READ endpoint unavailable");
         CHECK_FAIL_RETURN_STATUS(pin.image->Register(endpoint), K_URMA_ERROR, "READ snapshot registration rejected");
     }
+    stats.registerUs += stats.Now() - registering;
     return Status::OK();
 }
 
@@ -264,8 +287,13 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
     CHECK_FAIL_RETURN_STATUS(!instance.empty() && (req.packed_owner_epoch().empty()
                                  || req.packed_owner_epoch() == instance), K_INVALID, "Owner epoch changed");
 
+    ExportStats stats;
+    if (direct && FLAGS_hisparse_owner_hint_trace) {
+        stats.timer = std::make_unique<Timer>();
+    }
     auto &control = direct ? readOwner_->direct : readOwner_->worker;
-    std::lock_guard<std::mutex> transaction(control.transaction);
+    std::unique_lock<std::mutex> transaction(control.transaction);
+    stats.lockUs = stats.Now();
     RETURN_IF_NOT_OK(UrmaManager::Instance().CheckUrmaConnectionStable(peer, req.urma_instance_id()));
     auto &sessions = control.retired;
     CHECK_FAIL_RETURN_STATUS(sessions.count(peer) || sessions.size() < FLAGS_hisparse_worker_read_lease_entries,
@@ -337,7 +365,7 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
                                                   direct ? nullptr : &allocation),
                                      K_OUT_OF_MEMORY, "Physical read lease budget exhausted");
             if (direct) {
-                RETURN_IF_NOT_OK(ExportSnapshot(*pin, item.data_size(), *readOwner_));
+                RETURN_IF_NOT_OK(ExportSnapshot(*pin, item.data_size(), *readOwner_, stats));
             }
         }
         if (direct) {
@@ -361,6 +389,7 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
         for (auto serial : req.packed_lease_serials()) {
             session.second.Mark(serial);
         }
+        const auto revoking = stats.Now();
         bool complete = true;
         for (const auto &change : changes) {
             if (change.second->Revoke()) {
@@ -369,12 +398,21 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
                 complete = false;
             }
         }
+        stats.revokeUs = stats.Now() - revoking;
         CHECK_FAIL_RETURN_STATUS(complete, K_TRY_AGAIN, "Unconfirmed direct READ revocation, retry release");
     }
     rsp.set_read_interval_version(packed::VERSION);
     rsp.set_packed_lease_mode(req.packed_lease_mode());
     rsp.set_packed_owner_epoch(instance);
     accepted = true;
+    transaction.unlock();
+    if (stats.timer) {
+        LOG(INFO) << "HiSparse direct_export mode=" << req.packed_lease_mode() << " keys=" << count
+                  << " changed=" << changes.size() << " rails=" << req.direct_read_rails()
+                  << " copied=" << stats.copied << " charged=" << stats.charged
+                  << " lock_us=" << stats.lockUs << " copy_us=" << stats.copyUs << " register_us=" << stats.registerUs
+                  << " revoke_us=" << stats.revokeUs << " total_us=" << stats.Now();
+    }
     VLOG(1) << "HiSparse Worker READ operation=" << req.packed_lease_mode() << " keys=" << count
             << " changed=" << changes.size();
     return Status::OK();
