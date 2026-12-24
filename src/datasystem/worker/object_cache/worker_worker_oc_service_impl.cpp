@@ -1115,6 +1115,10 @@ Status WorkerWorkerOCServiceImpl::BatchGetObjectRemoteImpl(BatchGetObjectRemoteR
                                                            BatchGetObjectRemoteRspPb &rsp,
                                                            std::vector<RpcMessage> &payload)
 {
+    if (req.has_native_read()) {
+        CHECK_FAIL_RETURN_STATUS(ocClientWorkerSvc_->getProc_ != nullptr, K_NOT_READY, "Object service unavailable");
+        return ocClientWorkerSvc_->getProc_->ApplyPeerReadLease(req, *rsp.mutable_native_read());
+    }
     if (req.read_interval_counts_size()) {
         bool pending = false;
         auto rc = ReadPackedSources(req, rsp, payload, pending);

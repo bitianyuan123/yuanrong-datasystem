@@ -10,7 +10,7 @@ ds_cc_library(
         ["*.cpp"],
         exclude = ["buffer.cpp", "device_buffer.cpp"],
     ),
-    hdrs = glob(["*.h"]),
+    hdrs = glob(["*.h"], exclude = ["native_read.h"]),
     deps = [
         "//include/datasystem:headers",
         "//include/datasystem/hetero:hetero_headers",
@@ -77,3 +77,13 @@ alias(name = "shm_guard", actual = ":common_object_cache")
 alias(name = "safe_object", actual = ":common_object_cache")
 alias(name = "safe_table", actual = ":common_object_cache")
 alias(name = "node_info", actual = ":common_object_cache")
+
+ds_cc_library(
+    name = "native_read",
+    hdrs = ["native_read.h"],
+    deps = [
+        "//src/datasystem/common/rdma:fast_transport_manager_wrapper",
+        "//src/datasystem/common/util:uuid_generator",
+        "//src/datasystem/protos:object_posix_cc_proto",
+    ],
+)

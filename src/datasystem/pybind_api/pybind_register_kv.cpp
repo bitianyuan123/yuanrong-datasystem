@@ -237,6 +237,52 @@ int64_t StateValueBuffer::GetSize() const
 namespace {
 using ByteInterval = std::tuple<std::string, uint64_t, uint64_t>;
 
+struct NativeRegion {
+    uintptr_t base;
+    uint64_t length;
+    std::shared_ptr<void> mapping;
+};
+
+struct NativeReadPage {
+    std::shared_ptr<object_cache::native_read::Window> window;
+    const uint8_t *data;
+    uint64_t size;
+
+    py::tuple Region(const py::buffer &view) const
+    {
+        auto info = view.request();
+        if (!info.readonly || info.ndim != 1 || info.itemsize != 1 || info.strides.front() != 1
+            || info.ptr != data || info.size != static_cast<int64_t>(size)) {
+            throw py::value_error("Expected one complete native interval group");
+        }
+        return py::make_tuple(window->base, window->length, reinterpret_cast<uintptr_t>(data) - window->base,
+                              NativeRegion{ window->base, window->length, window->mapping });
+    }
+};
+
+std::pair<Status, std::vector<std::shared_ptr<NativeReadPage>>> NativeIntervals(
+    ObjectClientImpl &client, const std::string &mode, const std::vector<ByteInterval> &intervals)
+{
+    TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
+    std::vector<ReadParam> params;
+    params.reserve(intervals.size());
+    for (const auto &[key, offset, size] : intervals) {
+        params.push_back({ key, offset, size });
+    }
+    auto window = std::make_shared<object_cache::native_read::Window>();
+    auto rc = client.ReadNativeIntervals(mode, params, *window);
+    std::vector<std::shared_ptr<NativeReadPage>> pages;
+    if (rc.IsOk()) {
+        auto *data = window->data;
+        pages.reserve(window->sizes.size());
+        for (auto size : window->sizes) {
+            pages.emplace_back(std::make_shared<NativeReadPage>(NativeReadPage{ window, data, size }));
+            data += size;
+        }
+    }
+    return { rc, std::move(pages) };
+}
+
 template <bool packed>
 std::pair<Status, std::vector<std::shared_ptr<StateValueBuffer>>> ReadIntervals(
     ObjectClientImpl &client, const std::vector<ByteInterval> &intervals)
@@ -298,6 +344,19 @@ PybindDefineRegisterer g_pybind_define_f_ReadOnlyMemoryViewBuffer(
                 return reinterpret_cast<uintptr_t>(guard.mapping->Pointer());
             })
             .def_property_readonly("size", [](const ShmMappingGuard &guard) { return guard.mapping->GetMmapSize(); });
+        (void)py::class_<NativeRegion>(*m, "_NativeRegion")
+            .def_readonly("base", &NativeRegion::base)
+            .def_readonly("size", &NativeRegion::length);
+        (void)py::class_<NativeReadPage, std::shared_ptr<NativeReadPage>>(*m, "NativeReadPage", py::buffer_protocol())
+            .def("_ShmRegion", &NativeReadPage::Region)
+            .def("GetSize", [](const NativeReadPage &page) { return page.size; })
+            .def("ImmutableData", [](std::shared_ptr<NativeReadPage> page, bool latch, uint64_t) {
+                if (latch) {
+                    throw py::value_error("Native READ pages already own a completed slot");
+                }
+                return page;
+            })
+            .def_buffer([](NativeReadPage &page) { return py::buffer_info(page.data, page.size, true); });
         (void)py::class_<ReadOnlyMemoryViewBuffer, std::shared_ptr<ReadOnlyMemoryViewBuffer>>(
             *m, "ReadOnlyMemoryViewBuffer", pybind11::buffer_protocol())
             .def("_ShmRegion", &ReadOnlyMemoryViewBuffer::ShmRegion)
@@ -533,6 +592,9 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
                 return std::make_pair(lastRc, std::move(vals));
              })
         .def("ReadIntervals", &ReadIntervals<false>, py::call_guard<py::gil_scoped_release>())
+        .def("ReadNativeIntervals", &NativeIntervals, py::call_guard<py::gil_scoped_release>())
+        .def("ReleaseNativeReads", &ObjectClientImpl::ReleaseNativeReads, py::call_guard<py::gil_scoped_release>())
+        .def("NativeReadStats", &ObjectClientImpl::NativeReadStatsSnapshot, py::call_guard<py::gil_scoped_release>())
         .def("ReadPackedIntervals", &ReadIntervals<true>, py::call_guard<py::gil_scoped_release>())
         .def("GetReadOnlyBuffers",
              [](ObjectClientImpl &client, const std::vector<std::string> &keys, uint32_t timeout_ms) {

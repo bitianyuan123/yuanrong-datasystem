@@ -98,6 +98,7 @@ struct GetParam {
     AccessTransportKind *actualTransportKind = nullptr;  // Actual request transport after UB/TCP resolution.
     const void *ubPreAllocHandle = nullptr;  // Pre-allocated UB handle (type-erased, non-owning).
     bool packedIntervals = false;
+    const NativeReadRequestPb *nativeRead = nullptr;
 };
 
 struct PiplnRh2dParam {

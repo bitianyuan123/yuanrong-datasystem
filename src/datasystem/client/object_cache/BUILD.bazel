@@ -9,6 +9,7 @@ ds_cc_library(
     visibility = ["//visibility:public"],
     alwayslink = True,
     deps = [
+        "//src/datasystem/common/object_cache:native_read",
         "//include/datasystem:headers",
         "//include/datasystem/object:object_headers",
         "//src/datasystem/client:client_flags_monitor",

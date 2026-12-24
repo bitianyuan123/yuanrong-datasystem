@@ -72,6 +72,8 @@
 #include "datasystem/utils/string_view.h"
 #include "datasystem/utils/service_discovery.h"
 
+#include "datasystem/common/object_cache/native_read.h"
+
 namespace datasystem {
 namespace object_cache {
 using TbbGlobalRefTable = tbb::concurrent_hash_map<std::string, int>;
@@ -371,6 +373,15 @@ public:
      * @endverbatim
      */
     Status Read(const std::vector<ReadParam> &readParams, std::vector<Optional<Buffer>> &buffers);
+
+    Status ReadNativeIntervals(const std::string &mode, const std::vector<ReadParam> &intervals,
+                               native_read::Window &window);
+    Status ReleaseNativeReads();
+    std::unordered_map<std::string, uint64_t> NativeReadStatsSnapshot()
+    {
+        std::lock_guard<std::mutex> guard(nativeReader_.mutex);
+        return nativeReader_.counters;
+    }
 
     Status ReadPackedIntervals(const std::vector<ReadParam> &intervals,
                                std::vector<Optional<Buffer>> &buffers);
@@ -741,6 +752,12 @@ public:
     std::string GetTransportType() const;
 
 private:
+    native_read::Session nativeReader_;
+    Status CloseNativeSession();
+    Status NativeReadRpc(NativeReadRequestPb::Operation op, const std::vector<std::string> &keys,
+                         const std::vector<ReadParam> &ranges, GetRspPb &response, uint32_t &version);
+    Status PullNativeRanges(const std::vector<std::string> &keys, const std::vector<ReadParam> &ranges,
+                            uint64_t total, native_read::Window &window, NativeReadReplyPb &summary);
     friend Buffer;
     friend DeviceBuffer;
     friend ClientDeviceObjectManager;

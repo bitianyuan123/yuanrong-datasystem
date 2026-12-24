@@ -371,7 +371,10 @@ Status ClientWorkerBaseApi::PreGet(const GetParam &getParam, int64_t subTimeoutM
     CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(
         Validator::IsInNonNegativeInt32(subTimeoutMs), K_INVALID,
         FormatString("subTimeoutMs %lld is out of range, which should be between[%d, %d]", subTimeoutMs, 0, INT32_MAX));
-    const bool packed = getParam.packedIntervals || readParams.size() > objectKeys.size();
+    if (getParam.nativeRead) {
+        *req.mutable_native_read() = *getParam.nativeRead;
+    }
+    const bool packed = getParam.nativeRead || getParam.packedIntervals || readParams.size() > objectKeys.size();
     CHECK_FAIL_RETURN_STATUS(readParams.empty() || readParams.size() >= objectKeys.size(), K_INVALID,
                              "Missing interval for object");
     if (packed) {

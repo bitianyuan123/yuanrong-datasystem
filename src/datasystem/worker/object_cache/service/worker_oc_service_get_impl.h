@@ -40,6 +40,8 @@
 #include "datasystem/worker/object_cache/worker_request_manager.h"
 #include "datasystem/worker/object_cache/worker_worker_transport_api.h"
 
+#include "datasystem/worker/object_cache/native_read_exports.h"
+
 namespace datasystem {
 namespace object_cache {
 
@@ -72,6 +74,8 @@ public:
      * @return Status of the call.
      */
     Status Get(std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> &serverApi);
+
+    Status ApplyPeerReadLease(const BatchGetObjectRemoteReqPb &req, NativeReadReplyPb &reply);
 
     /**
      * @brief Process get request for these objects not exist in local, query object meta from master, then get
@@ -206,6 +210,15 @@ public:
     Status NotifyRemoteGet(const NotifyRemoteGetReqPb &req, QueryMetaMap queryMetas, NotifyRemoteGetRspPb &rsp);
 
 private:
+    native_read::Exports nativeExports_;
+    native_read::ProxyTable nativeProxies_;
+    Status NativePeerRequest(const std::string &address, const std::string &session,
+                             BatchGetObjectRemoteReqPb &batch, NativeReadReplyPb &reply);
+    Status BindNativeSources(const std::vector<std::string> &cold, native_read::Session &state);
+    Status ReadNativeWindow(const GetReqPb &req, const std::vector<std::string> &keys,
+                            const std::vector<packed::Group> &groups, native_read::Session &state, GetRspPb &rsp);
+    Status HandleNativeRead(const GetReqPb &req, const std::string &tenant, const std::vector<std::string> &keys,
+                            const std::vector<packed::Group> &groups, GetRspPb &rsp);
     Status GetPacked(const GetReqPb &req, const std::string &tenantId,
                      std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> api);
     Status LoadPacked(const GetReqPb &req, const std::vector<std::string> &keys,

@@ -13,7 +13,7 @@ ds_cc_test(
 
 ds_cc_test(
     name = "packed_intervals_test",
-    srcs = ["object_cache/packed_intervals_test.cpp"],
+    srcs = ["object_cache/packed_intervals_test.cpp", "object_cache/native_read_session_test.cpp"],
     deps = [
         "//src/datasystem/common/rpc:rpc_message",
         "//src/datasystem/common/shared_memory:common_shared_memory",

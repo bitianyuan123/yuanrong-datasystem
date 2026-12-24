@@ -161,6 +161,39 @@ message RemoteH2DHostInfoPb {
   RemoteH2DDataInfoPb data_info = 3;
 }
 
+message NativeReadRequestPb {
+  enum Operation {
+    UNSPECIFIED = 0;
+    BIND = 1;
+    READ = 2;
+    RELEASE = 3;
+    CLOSE = 4;
+  }
+  Operation operation = 1;
+  bytes session = 2;
+}
+
+message NativeReadGrantPb {
+  UrmaRemoteAddrPb urma_info = 1;
+  uint64 version = 2;
+  uint64 size = 3;
+  string instance_id = 4;
+}
+
+message NativeReadReplyPb {
+  bytes session = 1;
+  repeated NativeReadGrantPb grants = 2;
+  uint64 hits = 3;
+  uint64 binds = 4;
+  uint64 posts = 5;
+  uint64 wrs = 6;
+  uint64 completed = 7;
+  uint64 rails = 8;
+  uint64 bytes = 9;
+  uint64 bind_ns = 10;
+  uint64 read_ns = 11;
+}
+
 message GetReqPb {
   int64 sub_timeout = 1;
   repeated string object_keys = 2;
@@ -180,6 +213,7 @@ message GetReqPb {
 
   // One entry per unique key. Offsets and sizes are flat and grouped by key.
   repeated uint32 read_interval_counts = 40;
+  NativeReadRequestPb native_read = 50;
 
   // put to the end, the previous data is used to generate AK and SK signatures.
   uint64 timestamp = 100;
@@ -224,6 +258,7 @@ message GetRspPb {
   repeated uint32 latency_phase_us = 20;
   uint32 latency_tick_dropped_count = 21; // Stores total dropped tick+phase count. See FormatLatencySummary for breakdown.
   uint32 read_interval_version = 40;
+  NativeReadReplyPb native_read = 50;
 }
 
 message DecreaseReferenceRequest {

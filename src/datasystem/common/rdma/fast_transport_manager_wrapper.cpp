@@ -173,6 +173,78 @@ Status UrmaWritePayload(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localS
     return Status::OK();
 }
 
+Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBase, uint64_t localSize,
+                      uint64_t destination, uint64_t capacity, NativeReadStats &stats,
+                      const std::function<int64_t()> &remainingMs)
+{
+    stats = {};
+#ifdef USE_URMA
+    CHECK_FAIL_RETURN_STATUS(IsUrmaEnabled(), K_NOT_SUPPORTED, "Native READ requires URMA");
+    CHECK_FAIL_RETURN_STATUS(!spans.empty() && remainingMs && localBase && localSize <= UINT64_MAX - localBase
+                                 && destination >= localBase && destination - localBase < localSize
+                                 && capacity <= localSize - (destination - localBase),
+                             K_INVALID, "Invalid native READ window");
+    auto &manager = UrmaManager::Instance();
+    const auto count = manager.PackedRailCount();
+    CHECK_FAIL_RETURN_STATUS(count && count <= MAX_PACKED_RAILS, K_NOT_SUPPORTED, "Invalid READ rail count");
+    uint64_t limit = UINT32_MAX;
+    for (size_t i = 0; i < count; ++i) {
+        limit = std::min(limit, manager.PackedRail(i).MaxNativeReadBytes());
+    }
+    const auto &peer = spans.front().remote.request_address();
+    CHECK_FAIL_RETURN_STATUS(!peer.host().empty() && peer.port() && limit, K_INVALID, "Invalid native READ peer");
+    urma_read::Endpoint endpoint{ HostPort(peer.host(), peer.port()).ToString(), spans.front().instanceId,
+                                    localBase, localSize };
+    static const auto chain = GetUint32FromEnv("DS_NATIVE_READ_CHAIN", urma_read::CHAIN);
+    static const auto threshold = GetUint64FromEnv("DS_NATIVE_READ_STRIPE_BYTES", urma_read::STRIPE_THRESHOLD);
+    CHECK_FAIL_RETURN_STATUS(chain && chain <= urma_read::CHAIN, K_INVALID, "DS_NATIVE_READ_CHAIN must be in [1,32]");
+    static thread_local uint32_t nextRail = 0;
+    urma_read::Plan plan;
+    CHECK_FAIL_RETURN_STATUS(urma_read::Build(spans, destination, capacity, static_cast<uint32_t>(limit), count,
+                                               nextRail++ % count, plan, threshold),
+                             K_INVALID, "Invalid native READ ranges or mixed peer instances");
+    // A missing import must be detected before posting any other chain. Only zero-WR failures can refresh.
+    if ((plan.multipleSegments && plan.longest > chain) || (count > 1 && capacity >= threshold)) {
+        bool first = true;
+        for (size_t rail = 0; rail < count; ++rail) {
+            const auto &list = plan.rails[rail];
+            if (list.empty()) {
+                continue;
+            }
+            const size_t begin = first ? chain : 0;
+            first = false;
+            if (begin < list.size()) {
+                RETURN_IF_NOT_OK(manager.PackedRail(rail).CheckNativeReadSegments(endpoint, list, begin));
+            }
+        }
+    }
+    auto post = [&](size_t rail, const urma_read::Piece *pieces, size_t size, urma_read::Submitted &submitted) {
+        CHECK_FAIL_RETURN_STATUS(remainingMs() > 0, K_URMA_WAIT_TIMEOUT, "Native READ deadline before post");
+        return manager.PackedRail(rail).PostNativeReads(endpoint, pieces, size, submitted, stats.posts);
+    };
+    auto wait = [&](size_t rail, const urma_read::Submitted &submitted, uint64_t &completed) {
+        return manager.PackedRail(rail).WaitNativeReads(submitted, remainingMs, completed);
+    };
+    auto rc = urma_read::Execute<Status>(plan, stats, post, wait, chain);
+    RETURN_IF_NOT_OK(rc);
+    CHECK_FAIL_RETURN_STATUS(stats.wrs && stats.drained, K_URMA_ERROR, "Native READ completion mismatch");
+#ifdef __aarch64__
+    __asm__ __volatile__("dmb oshld" ::: "memory");
+#else
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+    return Status::OK();
+#else
+    (void)spans;
+    (void)localBase;
+    (void)localSize;
+    (void)destination;
+    (void)capacity;
+    (void)remainingMs;
+    RETURN_STATUS(K_NOT_SUPPORTED, "Native READ requires a URMA build");
+#endif
+}
+
 Status UrmaRead(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localSegAddress, const uint64_t &localSegSize,
                 const uint64_t &localObjectAddress, const uint64_t &dataSize, const uint64_t &metaSize,
                 std::vector<uint64_t> &keys)

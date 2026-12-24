@@ -44,6 +44,7 @@
 #include "datasystem/common/log/logging.h"
 #include "datasystem/common/perf/perf_manager.h"
 #include "datasystem/common/rdma/fast_transport_manager_wrapper.h"
+#include "datasystem/common/rpc/api_deadline.h"
 #include "datasystem/common/rpc/brpc_factory.h"
 #include "datasystem/common/rpc/unix_sock_fd.h"
 #include "datasystem/common/rpc/rpc_stub_cache_mgr.h"
@@ -1025,6 +1026,27 @@ void ClientWorkerRemoteCommonApi::PostRegisterClient(int32_t timeoutMs, const Re
     }
 }
 
+Status IClientWorkerCommonApi::RefreshNativeReadConnection(const std::string &, const std::string &)
+{
+    RETURN_STATUS(K_NOT_SUPPORTED, "Native READ requires a remote Worker connection");
+}
+
+Status ClientWorkerRemoteCommonApi::RefreshNativeReadConnection(const std::string &peer, const std::string &instanceId)
+{
+    CHECK_FAIL_RETURN_STATUS(!instanceId.empty() && peer == hostPort_.ToString(), K_URMA_NEED_CONNECT,
+                             "Native READ grant does not belong to the connected Worker");
+    CHECK_FAIL_RETURN_STATUS(IsUrmaEnabled(), K_NOT_SUPPORTED,
+                             "Native READ requires an enabled UB endpoint");
+    auto remaining = ApiDeadline::Instance().ApiRemainingUs();
+    CHECK_FAIL_RETURN_STATUS(remaining > 0, K_RPC_DEADLINE_EXCEEDED, "Native READ handshake deadline");
+    const auto version = workerVersion_.load(std::memory_order_relaxed);
+    reqTimeoutDuration.InitUs(remaining);
+    RETURN_IF_NOT_OK(TryUrmaHandshake());
+    CHECK_FAIL_RETURN_STATUS(workerVersion_.load(std::memory_order_relaxed) == version && IsUrmaEnabled(),
+                             K_URMA_NEED_CONNECT, "Worker changed or UB unavailable during native READ refresh");
+    return CheckTransportConnectionStable(peer, instanceId);
+}
+
 Status ClientWorkerRemoteCommonApi::TryFastTransportAfterHeartbeat()
 {
     if (!pendingFtHandshake_.has_value()) {
@@ -1122,7 +1144,11 @@ Status ClientWorkerRemoteCommonApi::TryUrmaHandshake()
         if (tarnsportApiTable.insert(acc, endPoint)) {
             std::shared_ptr<datasystem::object_cache::WorkerRemoteWorkerTransApi> transportApi =
                 std::make_shared<datasystem::object_cache::WorkerRemoteWorkerTransApi>(hostPort_, clientId_);
-            RETURN_IF_NOT_OK_PRINT_ERROR_MSG(transportApi->Init(), "Create transport api faild.");
+            auto rc = transportApi->Init();
+            if (rc.IsError()) {
+                tarnsportApiTable.erase(acc);
+                return rc;
+            }
             acc->second = std::move(transportApi);
         }
     }

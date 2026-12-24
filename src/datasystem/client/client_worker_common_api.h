@@ -265,6 +265,8 @@ public:
      */
     virtual Status TryFastTransportAfterHeartbeat() = 0;
 
+    virtual Status RefreshNativeReadConnection(const std::string &peer, const std::string &instanceId);
+
     /**
      * @brief Get the standby worker.
      * @return HostPort The standby worker.
@@ -434,6 +436,7 @@ public:
     Status Disconnect(bool isDestruct) override;
     Status Reconnect() override;
     Status TryFastTransportAfterHeartbeat() override;
+    Status RefreshNativeReadConnection(const std::string &peer, const std::string &instanceId) override;
     std::vector<HostPort> GetStandbyWorkers() override;
     Status UpdateToken(SensitiveValue &token) override;
     Status UpdateAkSk(const std::string &accessKey, SensitiveValue &secretKey) override;

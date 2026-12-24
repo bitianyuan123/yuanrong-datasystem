@@ -499,3 +499,39 @@ with leases[0] as lease:
 `HISPARSE_PACKED_REORDER=0` 可在创建会话前关闭。通过 `read_reordered_calls_saved` 核实少发的批数。返回顺序、
 校验范围和各自租约保持不变。`purge_offline` 只适用于已排空整个命名空间且有完整操作清单的维护期。
 每次至多删除 1000 个键，先清理清单再清理对象，数据和回执成功后才删除意图。部分失败用原清单重试。
+
+## DataSystem 原生单边 READ
+
+两端 Worker 和 Python wheel 应来自同一版本。仅用于专用可信集群。默认
+`native_read_pool_mb=0`，`native_read_trusted_client=false`，SDK 的
+`native_read_mode="off"`。原生 READ 与外置数据面、RH2D 和持久化对象互斥。
+`owner` 配置指向存放对象的 B Worker。应用中只加载 DS SDK，B 上不需要应用服务。
+
+1. 先开通既有 URMA 通路和整池注册。A 和 B 指定
+   `--enable_urma=true --urma_register_whole_arena=true --native_read_pool_mb=1024`。
+   数值为示例。B 的代理与直读共享这份按页大小计费的授权预算。同一页被多会话固定会重复计费。
+2. 使用两个显式端点分别初始化 KVClient。代理用 A 的本机共享内存连接。
+   `native_read_mode="worker"` 由 A Worker 对缺少绑定的页执行完整目录查询并向 B 申请授权，
+   每个读取批次仍需本机 Get。直读由连接 B 的那个 KVClient 提交，需要 B 另开
+   `--native_read_trusted_client=true` 且 SDK 设置 `native_read_trusted=True`。
+   只有在整个内存区都可被信任域访问时才允许开启，现有整池导入无法按对象硬件隔离。
+3. 示例采用 `integrity_mode="standard"`、`packed_intervals=True`、`durable=False`。
+   支持不可变 data3 或有分块索引的 data2。旧版 data、无分块的 strict、自动发现和地址漂移均不用于此实验。
+   两 KVClient 的 `fast_transport_mem_size` 以字节计且相等，默认 256 MiB。它与读取窗口是两项预算。
+4. 通过 `HiSparseStore.acquire_sparse_reads` 或跨请求的 `acquire_scoped_sparse_reads` 提交字节区间。
+   底层 `KVClient.native_read_intervals(mode, intervals, trusted=...)` 要求同一键的区间相邻且有序。
+   在最后一个使用者完成后释放每个 ReadLease。先排空写回、预取与 CUDA 操作，再在根 store 上调用
+   `release_native_reads()`。私有请求不能单独关闭共享读会话。
+5. `native_read_stats()` 区分绑定、命中、原生读控制调用、刷新、WR、提交、完成、字节与驻留峰值。
+   `DS_NATIVE_READ_WINDOW_KEYS` 默认 32768，达到预算且将引入新键时整会话轮换。预算需按并发会话、
+   原页大小和 B 上可用空间配置。发起端的 `DS_NATIVE_READ_CHAIN` 范围为 1 至 32。
+   `DS_NATIVE_READ_STRIPE_BYTES` 默认 16384。多路只在 Worker 已建立匹配的多设备连接时验证。
+6. 地址、注册身份和版本必须一致。缺段时只允许在零投递且已排空的状态刷新一次。完成状态不确定会隔离
+   目标并阻止正常释放。客户端失联可能导致 B 的源页持续占用，禁止按时间强行解锁。
+   隔离测试域，确认旧连接已撤销、设备操作已排空后再回收，未确认时禁止复用。
+   停用前先完成正常 CLOSE 或 RELEASE，再换回 off 及默认配置。
+
+回归入口为 `NativeReadSessionTest.*`、`tests/ut/common/rdma/native_read_plan_test.cpp`、
+`tests/python/test_hisparse.py` 和 `tests/python/test_kv_cache_client.py`。
+现场应验证 1 B 短读、分离的 value/scale、单页多次复用、越界、断连、池配额、旧协议拒绝、
+异常完成与正常关闭。首读成功后比较热读增量，防止普通 Get 被误记为单边 READ。

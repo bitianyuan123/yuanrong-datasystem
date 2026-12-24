@@ -66,6 +66,7 @@ message BatchGetObjectRemoteReqPb {
 
   // Packed interval v1. One span count per request, in request order.
   repeated uint32 read_interval_counts = 40;
+  NativeReadRequestPb native_read = 50;
   repeated uint64 interval_offsets = 41;
   repeated uint64 interval_sizes = 42;
   uint32 packed_rail_count = 43;
@@ -82,6 +83,7 @@ message BatchGetObjectRemoteRspPb {
   repeated uint32 latency_phase_us = 20;
   uint32 latency_tick_dropped_count = 21; // Stores total dropped tick+phase count. See FormatLatencySummary for breakdown.
   uint32 read_interval_version = 40;
+  NativeReadReplyPb native_read = 50;
   // One byte count per negotiated rail, including idle rails. Omitted on the legacy path.
   repeated uint64 packed_rail_bytes = 41;
 }

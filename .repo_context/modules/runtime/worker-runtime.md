@@ -184,3 +184,13 @@
 
 - Which worker flags are safe to classify as “hot config” versus startup-only in future docs?
 - Should hash-ring CLI operations live in this document permanently, or move to a deployment/ops-focused module later?
+
+## Native memory-only READ
+
+- `WorkerOcServiceGetImpl` handles proxy windows, per-client sessions and a shared export budget for
+  direct clients and peer Workers. `native_read_pool_mb=0` disables binding. Direct grants additionally
+  require `native_read_trusted_client`. Signed peer RPCs delegate to `ApplyPeerReadLease`.
+- `native_read_exports.h` holds the source allocation through explicit release. Uncertain DMA or missing
+  client teardown can retain memory. The trusted arena is not an object-scoped hardware permission.
+- Proxy results use the normal SHM metadata header and reference table. Test short reads as well as
+  refresh with zero WRs, per-rail completion failure and shutdown. See `NativeReadSessionTest`.

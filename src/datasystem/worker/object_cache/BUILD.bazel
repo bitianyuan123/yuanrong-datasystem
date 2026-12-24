@@ -513,6 +513,7 @@ ds_cc_library(
         "worker_worker_oc_service_impl.h",
     ],
     deps = [
+        ":packed_intervals",
         "//src/datasystem/common/ak_sk:ak_sk_manager",
         "//src/datasystem/common/inject:common_inject",
         "//src/datasystem/common/log:common_log",
@@ -651,11 +652,13 @@ ds_cc_library(
 ds_cc_library(
     name = "packed_intervals",
     hdrs = [
+        "native_read_exports.h",
         "packed_gather.h",
         "packed_intervals.h",
         "packed_multirail.h",
     ],
     deps = [
+        "//src/datasystem/common/object_cache:native_read",
         "//src/datasystem/common/rdma:packed_rails",
         "//src/datasystem/common/rdma:rdma_util",
         ":interval_owner_hints",
