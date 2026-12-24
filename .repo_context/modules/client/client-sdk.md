@@ -329,8 +329,9 @@
   segment uses network order `!16sIIQQII` for EID, UASID, token ID, base, registered bytes,
   attributes and segment token. The SDK checks the read-only access bits, object size,
   key/index and OS-page-rounded extent. Both hosts must agree on the page size.
-- The remote Worker copies a snapshot into a private, zero-padded allocation and registers
-  it read-only. Account for setup and registration separately from steady-state READ.
+- Grant fields `read_partition` and `preregistered` report borrowed native SHM and a claimed
+  registration respectively. Missing fields indicate the older snapshot path. A pre-registered
+  grant must use a partition. Separate publication and registration costs from steady-state READ.
   The client may read only offsets in `[0, size)`. Transport completion, GPU visibility
   and consumer lifetimes remain the responsibility of the issuer.
 - Stop new posts, drain every issued transfer, then unimport the segments. Call

@@ -29,12 +29,61 @@
 #endif
 #include "datasystem/common/metrics/kv_metrics.h"
 #include "datasystem/common/shared_memory/allocator.h"
+#include "datasystem/common/shared_memory/read_partition_layout.h"
 #include "datasystem/common/string_intern/string_ref.h"
 #include "datasystem/common/util/format.h"
 #include "datasystem/common/util/status_helper.h"
 #include "datasystem/utils/status.h"
 
 namespace datasystem {
+
+struct ShmUnit::Partition {
+    std::string key;
+    uint64_t bytes;
+    uint64_t meta;
+    bool initialPayload = false;
+    std::shared_ptr<ReadReservation> reservation;
+};
+
+bool ShmUnit::IsReadPartition(uint64_t bytes, uint64_t meta) const
+{
+    return partition_ && shmOwner_ && pointer && partition_->bytes == bytes && partition_->meta == meta
+           && size == meta + bytes;
+}
+
+bool ShmUnit::MatchesReadPartition(const std::string &key, uint64_t bytes, uint64_t meta) const
+{
+    return IsReadPartition(bytes, meta) && partition_->key == key;
+}
+
+std::shared_ptr<ShmUnit> ShmUnit::ReadPartitionOwner() const
+{
+    return partition_ ? shmOwner_ : nullptr;
+}
+
+void ShmUnit::SetReadReservation(std::shared_ptr<ReadReservation> value)
+{
+    if (partition_) {
+        partition_->reservation = std::move(value);
+    }
+}
+
+std::shared_ptr<ReadReservation> ShmUnit::GetReadReservation() const
+{
+    return partition_ ? partition_->reservation : nullptr;
+}
+
+void ShmUnit::ExpectInitialPayload()
+{
+    if (partition_) {
+        partition_->initialPayload = true;
+    }
+}
+
+bool ShmUnit::TakeInitialPayload()
+{
+    return partition_ && std::exchange(partition_->initialPayload, false);
+}
 
 ShmUnit::ShmUnit() : ShmUnitInfo()
 {
@@ -81,6 +130,13 @@ Status ShmUnit::FreeMemory()
     RETURN_OK_IF_TRUE(pointer == nullptr);
     // If shm owner exists, the memory will be freed together at shmOwner destruction.
     if (shmOwner_) {
+        if (partition_) {
+            if (needHardFree_) {
+                shmOwner_->SetHardFreeMemory();
+            }
+            partition_.reset();
+        }
+        pointer = nullptr;
         shmOwner_.reset();
         return Status::OK();
     }
@@ -113,6 +169,25 @@ Status ShmUnit::AllocateMemory(const std::string &tenantId, uint64_t needSize, b
         tenantId, needSize, populate, pointer, fd, offset, mmapSize, numaId, serviceType_, cacheType_));
     size = needSize;
     tenantId_ = tenantId;
+    return Status::OK();
+}
+
+Status ShmOwner::DistributeReadPartition(const std::string &key, const ReadPartitionLayout &layout, ShmUnit &unit)
+{
+    uint64_t skip = 0;
+    CHECK_FAIL_RETURN_STATUS(!unit.pointer && !cursor_.load(std::memory_order_relaxed) && !key.empty()
+                                 && layout.page == ReadPartitionLayout::PageSize() && layout.backing == size && offset >= 0
+                                 && static_cast<uint64_t>(offset) <= mmapSize && size <= mmapSize - offset
+                                 && layout.Place(pointer, size, skip),
+                             K_INVALID, "Invalid SHM read partition");
+    RETURN_IF_NOT_OK(DistributeMemory(size, unit));
+    unit.pointer = static_cast<uint8_t *>(pointer) + skip;
+    unit.offset += skip;
+    unit.size = layout.metadata + layout.bytes;
+    unit.partition_ = std::make_unique<ShmUnit::Partition>();
+    unit.partition_->key = key;
+    unit.partition_->bytes = layout.bytes;
+    unit.partition_->meta = layout.metadata;
     return Status::OK();
 }
 

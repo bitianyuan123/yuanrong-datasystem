@@ -33,6 +33,9 @@
 
 namespace datasystem {
 namespace object_cache {
+bool WantsReadPartition(const std::string &key, uint64_t bytes);
+using ReadPartitionInitializer = void (*)(ShmUnit &, uint64_t, uint64_t);
+void SetReadPartitionInitializer(ReadPartitionInitializer init);
 
 class ObjCacheShmUnit : public ObjectInterface {
 public:

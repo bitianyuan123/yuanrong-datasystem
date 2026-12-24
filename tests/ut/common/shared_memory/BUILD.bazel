@@ -31,3 +31,13 @@ ds_cc_test(
         "//tests/ut:ut_common",
     ],
 )
+
+ds_cc_test(
+    name = "read_partition_test",
+    srcs = ["read_partition_test.cpp"],
+    deps = [
+        "//src/datasystem/common/rdma:packed_rails",
+        "//src/datasystem/common/shared_memory:common_shared_memory",
+        "//tests/ut:ut_common",
+    ],
+)

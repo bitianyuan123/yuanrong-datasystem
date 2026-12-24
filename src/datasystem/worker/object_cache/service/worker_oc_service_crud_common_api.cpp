@@ -231,10 +231,14 @@ Status WorkerOcServiceCrudCommonApi::AttachShmUnitToObject(const ClientKey &clie
                 return status;
             }
         }
+        CHECK_FAIL_RETURN_STATUS(!shmUnit->HasReadPartition()
+                                     || shmUnit->MatchesReadPartition(objectKey, dataSize, GetMetadataSize()),
+                                 K_INVALID, "Published object does not match read partition");
     } else {
         uint64_t metaDataSz = GetMetadataSize();
         RETURN_IF_NOT_OK(AllocateNewShmUnit(objectKey, dataSize, metaDataSz, false, evictionManager_, shmUnit,
                                             entry->modeInfo.GetCacheType()));
+        shmUnit->ExpectInitialPayload();
     }
     entry->SetShmUnit(shmUnit);
     entry->SetDataSize(dataSize);

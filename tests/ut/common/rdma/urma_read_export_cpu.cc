@@ -128,6 +128,17 @@ int main()
     {
         auto endpoint = std::make_shared<UrmaReadExport>();
         assert(endpoint->Open(&device, &worker, 0, WORKER_TOKEN));
+        const auto page = ReadExportRegion::Cost(2, 1);
+        void *p = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(p != MAP_FAILED);
+        auto owner = std::shared_ptr<void>(p, [page](void *address) { munmap(address, page); });
+        auto budget = std::make_shared<ReadReservationBudget>();
+        ReadReservation pending;
+        assert(pending.Prepare(p, 2, 1, owner, budget->Reserve(page, page, 1), [&](uint32_t) { return endpoint; }));
+        assert(target.seg.ubva.va == reinterpret_cast<uintptr_t>(p) && target.seg.len == page);
+        auto region = pending.Take(p, 2, 1, owner, std::make_shared<int>(1));
+        assert(region && region->Wire(0) && region->Wire(0)->segment[43] == 0x41);
+        assert(region->Revoke());
         const uint8_t content[] = { 8, 9 };
         for (bool invalid : { false, true }) {
             widen = invalid;

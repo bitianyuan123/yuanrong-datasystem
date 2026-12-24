@@ -178,6 +178,8 @@ message DirectReadGrantPb {
   repeated DirectReadRailPb rails = 6;
   oneof identity { uint32 object_index = 7; }
   string key = 8;
+  bool read_partition = 9;
+  bool preregistered = 10;
 }
 
 message GetReqPb {

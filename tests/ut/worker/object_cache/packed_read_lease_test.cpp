@@ -51,6 +51,124 @@ public:
     int calls = 0;
 };
 
+std::shared_ptr<void> PartitionPages(size_t size)
+{
+    void *address = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return address == MAP_FAILED ? nullptr : std::shared_ptr<void>(address, [size](void *p) { munmap(p, size); });
+}
+
+TEST(PackedReadLease, TwoIndependentLeasesBorrowOnePartitionUntilLastConfirmedRevoke)
+{
+    const auto page = ReadExportRegion::Cost(1, 1);
+    auto backing = PartitionPages(page);
+    auto guardA = std::make_shared<int>(1);
+    auto guardB = std::make_shared<int>(2);
+    auto first = std::make_shared<FakeReadRail>();
+    auto second = std::make_shared<FakeReadRail>();
+    std::weak_ptr<void> storage = backing, old = guardA, current = guardB;
+    ReadExportRegion a, b;
+    ASSERT_TRUE(backing);
+    const auto *source = static_cast<uint8_t *>(backing.get());
+    ASSERT_FALSE(a.Borrow(source + 1, 19, 1, backing, guardA));
+    ASSERT_FALSE(a.Borrow(source, 19, 1, {}, guardA));
+    ASSERT_FALSE(a.Borrow(source, 19, 1, backing, {}));
+    ASSERT_TRUE(a.Borrow(source, 19, 1, backing, guardA));
+    ASSERT_TRUE(b.Borrow(source, 19, 1, backing, guardB));
+    ASSERT_TRUE(a.Register(first));
+    ASSERT_TRUE(b.Register(second));
+    EXPECT_EQ(first->base, source);
+    EXPECT_EQ(second->base, source);
+    EXPECT_EQ(first->size, page);
+    backing.reset();
+    guardA.reset();
+    guardB.reset();
+    ASSERT_TRUE(a.Revoke());
+    EXPECT_TRUE(old.expired());
+    EXPECT_FALSE(storage.expired());
+    EXPECT_NE(b.Wire(0), nullptr);
+    EXPECT_EQ(second->calls, 0);
+    second->drained = false;
+    EXPECT_FALSE(b.Revoke());
+    EXPECT_FALSE(storage.expired());
+    EXPECT_FALSE(current.expired());
+    EXPECT_EQ(b.Wire(0), nullptr);
+    second->drained = true;
+    EXPECT_TRUE(b.Revoke());
+    EXPECT_TRUE(storage.expired());
+    EXPECT_TRUE(current.expired());
+}
+
+TEST(PackedReadLease, PreRegistrationTransfersExactlyOnceAndChargesBothRails)
+{
+    const auto cost = ReadExportRegion::Cost(127, 2);
+    auto backing = PartitionPages(cost / 2);
+    auto guard = std::make_shared<int>(1);
+    auto budget = std::make_shared<ReadReservationBudget>();
+    auto first = std::make_shared<FakeReadRail>();
+    auto second = std::make_shared<FakeReadRail>();
+    ReadReservation prepared;
+    ASSERT_TRUE(backing);
+    auto *source = static_cast<uint8_t *>(backing.get());
+    auto rails = [&](uint32_t i) { return i ? second : first; };
+    EXPECT_FALSE(budget->Reserve(cost, cost - 1, 1));
+    ASSERT_TRUE(prepared.Prepare(source, 127, 2, backing, budget->Reserve(cost, cost, 1), rails));
+    EXPECT_FALSE(budget->Reserve(1, cost, 2));
+    EXPECT_FALSE(budget->Reserve(cost, 2 * cost, 1));
+    source[126] = 0xaf;
+    EXPECT_EQ(first->base[126], 0xaf);
+    EXPECT_EQ(second->base, source);
+    EXPECT_FALSE(prepared.Take(source, 127, 1, backing, guard));
+    EXPECT_FALSE(prepared.Take(source, 128, 2, backing, guard));
+    EXPECT_FALSE(prepared.Take(source, 127, 2, guard, guard));
+    EXPECT_FALSE(prepared.Take(source, 127, 2, backing, {}));
+    std::array<std::unique_ptr<ReadExportRegion>, 8> claims;
+    std::vector<std::thread> tasks;
+    for (auto &claim : claims) {
+        tasks.emplace_back([&claim, &prepared, source, backing, guard] {
+            claim = prepared.Take(source, 127, 2, backing, guard);
+        });
+    }
+    for (auto &thread : tasks) {
+        thread.join();
+    }
+    size_t winners = 0;
+    for (auto &claim : claims) {
+        if (claim) {
+            ++winners;
+            EXPECT_NE(claim->Wire(1), nullptr);
+            EXPECT_TRUE(claim->Revoke());
+        }
+    }
+    EXPECT_EQ(winners, 1U);
+    EXPECT_TRUE(budget->Reserve(cost, cost, 1));
+    EXPECT_EQ(first->calls, 1);
+    EXPECT_EQ(second->calls, 1);
+}
+
+TEST(PackedReadLease, UnpublishedAndPartiallyPreparedRegionsUnwind)
+{
+    const auto cost = ReadExportRegion::Cost(32, 2);
+    auto budget = std::make_shared<ReadReservationBudget>();
+    for (bool success : { false, true }) {
+        auto first = std::make_shared<FakeReadRail>();
+        auto second = std::make_shared<FakeReadRail>();
+        second->accept = success;
+        auto backing = PartitionPages(cost / 2);
+        std::weak_ptr<void> storage = backing;
+        {
+            ReadReservation reserved;
+            ASSERT_EQ(success, reserved.Prepare(backing.get(), 32, 2, backing, budget->Reserve(cost, cost, 1),
+                                                [&](uint32_t i) { return i ? second : first; }));
+            backing.reset();
+            EXPECT_FALSE(storage.expired());
+        }
+        EXPECT_TRUE(storage.expired());
+        EXPECT_EQ(first->calls, 1);
+        EXPECT_EQ(second->calls, 1);
+        EXPECT_TRUE(budget->Reserve(cost, cost, 1));
+    }
+}
+
 TEST(PackedReadLease, DedicatedExportContainsOnlyOneObjectAndZeroPadding)
 {
     ReadExportSnapshot snapshot;

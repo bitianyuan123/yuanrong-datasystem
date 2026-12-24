@@ -407,6 +407,7 @@ ds_cc_library(
         "worker_oc_spill.h",
     ],
     deps = [
+        ":interval_owner_hints",
         "//include/datasystem/hetero:hetero_headers",
         "//src/datasystem/client/hetero_cache:hetero_cache_headers",
         "//src/datasystem/common/device/ascend:acl_device_manager_header",
@@ -488,6 +489,7 @@ ds_cc_library(
         "obj_cache_shm_unit.h",
     ],
     deps = [
+        ":interval_owner_hints",
         "//src/datasystem/common:common_constants",
         "//src/datasystem/common/iam:common_iam",
         "//src/datasystem/common/object_cache:object_base",

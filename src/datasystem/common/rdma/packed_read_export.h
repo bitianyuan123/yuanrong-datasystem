@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -58,13 +59,13 @@ public:
     virtual bool Unregister(void *handle) = 0;
 };
 
-class ReadExportSnapshot {
+class ReadExportRegion {
 public:
     static constexpr uint32_t MAX_RAILS = 4;
 
     static uint64_t Cost(uint64_t bytes, uint32_t count)
     {
-        const long page = sysconf(_SC_PAGESIZE);
+        const auto page = PageSize();
         if (page <= 0 || !bytes || !count || count > MAX_RAILS || bytes > UINT64_MAX - (page - 1)) {
             return 0;
         }
@@ -72,11 +73,11 @@ public:
         return length <= UINT64_MAX / count && length <= SIZE_MAX ? length * count : 0;
     }
 
-    ReadExportSnapshot() = default;
-    ReadExportSnapshot(const ReadExportSnapshot &) = delete;
-    ReadExportSnapshot &operator=(const ReadExportSnapshot &) = delete;
+    ReadExportRegion() = default;
+    ReadExportRegion(const ReadExportRegion &) = delete;
+    ReadExportRegion &operator=(const ReadExportRegion &) = delete;
 
-    ~ReadExportSnapshot()
+    ~ReadExportRegion()
     {
         // Service teardown or a failed revoke is not a client drain acknowledgement.
         if (region_ && region_->active) {
@@ -87,7 +88,7 @@ public:
     bool Copy(const void *source, uint64_t bytes, uint32_t rails)
     {
         const auto charge = Cost(bytes, rails);
-        if (region_ || !source || !charge) {
+        if (region_ || retiring_ || !source || !charge) {
             return false;
         }
         region_ = std::make_unique<Region>();
@@ -99,6 +100,38 @@ public:
             return false;
         }
         std::memcpy(region_->base, source, bytes);
+        return true;
+    }
+
+    bool Borrow(const void *source, uint64_t bytes, uint32_t rails, std::shared_ptr<void> backing,
+                std::shared_ptr<void> guard, std::shared_ptr<void> credit = {})
+    {
+        const auto cost = Cost(bytes, rails);
+        const auto address = reinterpret_cast<uintptr_t>(source);
+        if (region_ || retiring_ || !source || !cost || !backing || (!guard && !credit)
+            || address % PageSize() || address > UINTPTR_MAX - cost / rails) {
+            return false;
+        }
+        region_ = std::make_unique<Region>();
+        region_->base = const_cast<void *>(source);
+        region_->length = cost / rails;
+        region_->logical = bytes;
+        region_->count = rails;
+        region_->backing = std::move(backing);
+        region_->guard = std::move(guard);
+        region_->credit = std::move(credit);
+        return true;
+    }
+
+    bool Claim(const void *source, uint64_t bytes, uint32_t rails, const std::shared_ptr<void> &backing,
+               const std::shared_ptr<void> &guard)
+    {
+        if (!guard || !backing || !Wire(0) || region_->guard || !region_->credit || region_->backing != backing
+            || region_->base != source || region_->logical != bytes || region_->count != rails) {
+            return false;
+        }
+        region_->guard = guard;
+        region_->credit.reset();
         return true;
     }
 
@@ -138,6 +171,12 @@ public:
     }
 
 private:
+    static long PageSize()
+    {
+        static const auto size = sysconf(_SC_PAGESIZE);
+        return size;
+    }
+
     struct Slot {
         std::shared_ptr<ReadExportEndpoint> endpoint;
         ReadExportWire wire;
@@ -146,10 +185,14 @@ private:
     struct Region {
         ~Region()
         {
-            if (base != MAP_FAILED) {
+            if (base != MAP_FAILED && !backing) {
                 munmap(base, length);
             }
         }
+        std::shared_ptr<void> backing;
+        std::shared_ptr<void> guard;
+        std::shared_ptr<void> credit;
+        uint64_t logical = 0;
         void *base = MAP_FAILED;
         uint64_t length = 0;
         uint32_t count = 0;
@@ -158,6 +201,91 @@ private:
     };
     std::unique_ptr<Region> region_;
     bool retiring_ = false;
+};
+
+using ReadExportSnapshot = ReadExportRegion;
+
+class ReadReservationBudget : public std::enable_shared_from_this<ReadReservationBudget> {
+public:
+    std::shared_ptr<void> Reserve(uint64_t bytes, uint64_t limit, uint32_t entries)
+    {
+        auto ticket = std::make_shared<Ticket>();
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!bytes || used_ > limit || bytes > limit - used_ || count_ >= entries) {
+            return {};
+        }
+        ticket->owner = shared_from_this();
+        ticket->bytes = bytes;
+        used_ += bytes;
+        ++count_;
+        return ticket;
+    }
+
+private:
+    struct Ticket {
+        ~Ticket()
+        {
+            if (owner) {
+                std::lock_guard<std::mutex> lock(owner->mu_);
+                owner->used_ -= bytes;
+                --owner->count_;
+            }
+        }
+        std::shared_ptr<ReadReservationBudget> owner;
+        uint64_t bytes = 0;
+    };
+    std::mutex mu_;
+    uint64_t used_ = 0;
+    uint32_t count_ = 0;
+};
+
+// Only one physical lease can claim an unpublished registration.
+class ReadReservation {
+public:
+    explicit ReadReservation(void (*onFailure)() = nullptr) : onFailure_(onFailure)
+    {
+    }
+
+    ~ReadReservation()
+    {
+        if (region_ && !region_->Revoke() && onFailure_) {
+            onFailure_();
+        }
+    }
+
+    template <typename Endpoint>
+    bool Prepare(const void *source, uint64_t bytes, uint32_t rails, const std::shared_ptr<void> &backing,
+                 std::shared_ptr<void> credit, Endpoint endpoint)
+    {
+        if (region_ || !credit) {
+            return false;
+        }
+        region_ = std::make_unique<ReadExportRegion>();
+        if (!region_->Borrow(source, bytes, rails, backing, {}, std::move(credit))) {
+            return false;
+        }
+        for (uint32_t i = 0; i < rails; ++i) {
+            if (!region_->Register(endpoint(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::unique_ptr<ReadExportRegion> Take(const void *source, uint64_t bytes, uint32_t rails,
+                                          const std::shared_ptr<void> &backing, const std::shared_ptr<void> &guard)
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!region_ || !region_->Claim(source, bytes, rails, backing, guard)) {
+            return {};
+        }
+        return std::move(region_);
+    }
+
+private:
+    std::mutex mu_;
+    void (*onFailure_)();
+    std::unique_ptr<ReadExportRegion> region_;
 };
 }  // namespace datasystem
 #endif

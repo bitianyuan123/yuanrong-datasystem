@@ -219,6 +219,19 @@ class TestReadIntervalBatches(unittest.TestCase):
         native.PrepareWorkerIntervals.assert_not_called()
         native.ReleaseWorkerIntervals.assert_not_called()
 
+    def test_direct_grant_memory_source(self):
+        native, key, session = self.client._client, self.indexed_key(), "c" * 32
+        row = self.direct_grant(key)
+        native.PrepareDirectReads.return_value = self.status, [row]
+        self.assertFalse(self.client.prepare_direct_reads([key], 2, session)[0]["read_partition"])
+        row.update(read_partition=True, preregistered=True)
+        result = self.client.prepare_direct_reads([key], 2, session)[0]
+        self.assertTrue(result["read_partition"] and result["preregistered"])
+        for partition, prepared in [(False, True), (1, True), (True, "1")]:
+            row.update(read_partition=partition, preregistered=prepared)
+            with self.assertRaises(RuntimeError):
+                self.client.prepare_direct_reads([key], 2, session)
+
     def test_direct_grants_validate_before_rpc(self):
         key, session = self.indexed_key(), "a" * 32
         for keys, count, identity in (([], 1, session), ([key, key], 1, session), (["manifest"], 1, session),

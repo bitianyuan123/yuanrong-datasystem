@@ -17,6 +17,7 @@
 /**
  * Description: Defines the worker worker service processing main class.
  */
+#include "datasystem/worker/object_cache/obj_cache_shm_unit.h"
 #include "datasystem/worker/object_cache/packed_intervals.h"
 #include "datasystem/worker/object_cache/packed_read_lease.h"
 #include "datasystem/common/rdma/packed_read_export.h"
@@ -67,6 +68,9 @@
 #include "datasystem/worker/object_cache/worker_oc_service_impl.h"
 
 DS_DECLARE_bool(hisparse_owner_hint_trace);
+DS_DECLARE_bool(hisparse_direct_read_partition);
+DS_DEFINE_uint64(hisparse_direct_read_preregister_bytes, 0, "Extra byte budget for unclaimed read-only registrations.");
+DS_DEFINE_uint32(hisparse_direct_read_preregister_rails, 0, "Pre-register the first N physical rails (0: all).");
 DS_DEFINE_bool(hisparse_direct_read_exports, false, "Allow scoped, read-only URMA exports to DS clients.");
 DS_DECLARE_uint64(hisparse_worker_read_lease_bytes);
 DS_DECLARE_uint32(hisparse_worker_read_lease_entries);
@@ -165,7 +169,9 @@ struct PhysicalPin {
     std::string directSession;
     std::string publicId;
     uint32_t rails = 0;
-    std::unique_ptr<ReadExportSnapshot> image;
+    bool partition = false;
+    bool prepared = false;
+    std::unique_ptr<ReadExportRegion> image;
 
     bool Revoke()
     {
@@ -182,16 +188,54 @@ struct ReadOwner {
     OwnerTransactions worker;
     OwnerTransactions direct;
     ReadLedger<PhysicalPin> pins;
-    std::array<std::shared_ptr<ReadExportEndpoint>, ReadExportSnapshot::MAX_RAILS> endpoints;
+    std::array<std::shared_ptr<ReadExportEndpoint>, ReadExportRegion::MAX_RAILS> endpoints;
 };
 
 #ifdef USE_URMA
+static void PrepareReadPartition(ShmUnit &unit, uint64_t bytes, uint64_t meta)
+{
+    if (!unit.IsReadPartition(bytes, meta) || !IsUrmaEnabled() || !IsRegisterWholeArenaEnabled()) {
+        return;
+    }
+    auto &manager = UrmaManager::Instance();
+    const auto rails = FLAGS_hisparse_direct_read_preregister_rails ? FLAGS_hisparse_direct_read_preregister_rails
+                                                                 : manager.PackedRailCount();
+    const auto cost = ReadExportRegion::Cost(bytes, rails);
+    if (!cost || rails > manager.PackedRailCount() || cost > FLAGS_hisparse_worker_read_lease_bytes) {
+        return;
+    }
+    static const auto budget = std::make_shared<ReadReservationBudget>();
+    auto credit = budget->Reserve(cost, FLAGS_hisparse_direct_read_preregister_bytes,
+                                  FLAGS_hisparse_worker_read_lease_entries);
+    if (!credit) {
+        return;
+    }
+    auto start = FLAGS_hisparse_owner_hint_trace ? std::make_unique<Timer>() : nullptr;
+    auto reservation = std::make_shared<ReadReservation>([] {
+        LOG(ERROR) << "Unconfirmed READ preregistration revoke, retaining allocation and credit";
+    });
+    const auto *data = static_cast<const uint8_t *>(unit.GetPointer()) + meta;
+    const bool ready = reservation->Prepare(data, bytes, rails, unit.ReadPartitionOwner(), std::move(credit),
+        [&manager](uint32_t i) { return manager.PackedRail(i).CreateReadExportEndpoint(); });
+    if (ready) {
+        unit.SetReadReservation(std::move(reservation));
+    }
+    if (start) {
+        LOG(INFO) << "HiSparse direct_preregister ready=" << ready << " rails=" << rails << " logical=" << bytes
+                  << " charged=" << cost << " total_us=" << start->ElapsedMicroSecond();
+    }
+}
+
 struct ExportStats {
     std::unique_ptr<Timer> timer;
     double lockUs = 0;
     double copyUs = 0;
     double registerUs = 0;
     double revokeUs = 0;
+    uint64_t logical = 0;
+    uint64_t prepared = 0;
+    uint64_t registered = 0;
+    uint64_t revoked = 0;
     uint64_t copied = 0;
     uint64_t charged = 0;
 
@@ -201,21 +245,43 @@ struct ExportStats {
     }
 };
 
-static Status ExportSnapshot(PhysicalPin &pin, uint64_t bytes, ReadOwner &owner, ExportStats &stats)
+static Status ExportSource(PhysicalPin &pin, uint64_t bytes, ReadOwner &owner, ExportStats &stats)
 {
-    auto &manager = UrmaManager::Instance();
-    const auto start = stats.Now();
-    pin.image = std::make_unique<ReadExportSnapshot>();
-    auto *data = static_cast<const uint8_t *>(pin.source.unit->GetPointer()) + pin.source.meta;
-    CHECK_FAIL_RETURN_STATUS(pin.image->Copy(data, bytes, pin.rails), K_OUT_OF_MEMORY, "READ snapshot allocation failed");
-    const auto copied = stats.Now();
-    stats.copyUs += copied - start;
-    stats.copied += bytes;
-    stats.charged += pin.charge;
-    pin.source.guard.reset();
-    pin.source.unit.reset();
+    const auto &unit = pin.source.unit;
+    const auto *data = static_cast<const uint8_t *>(unit->GetPointer()) + pin.source.meta;
     pin.publicId = GetStringUuid();
     CHECK_FAIL_RETURN_STATUS(!pin.publicId.empty(), K_RUNTIME_ERROR, "Cannot generate grant identity");
+    stats.logical += bytes;
+    stats.charged += pin.charge;
+    pin.partition = FLAGS_hisparse_direct_read_partition;
+    if (pin.partition) {
+        CHECK_FAIL_RETURN_STATUS(unit->MatchesReadPartition(pin.key, bytes, pin.source.meta), K_NOT_SUPPORTED,
+                                 "Direct READ requires a matching isolated allocation");
+        auto backing = unit->ReadPartitionOwner();
+        auto reservation = unit->GetReadReservation();
+        if (reservation) {
+            pin.image = reservation->Take(data, bytes, pin.rails, backing, pin.source.guard);
+            if (pin.image) {
+                pin.source.guard.reset();
+                pin.source.unit.reset();
+                pin.prepared = true;
+                ++stats.prepared;
+                return Status::OK();
+            }
+        }
+        pin.image = std::make_unique<ReadExportRegion>();
+        CHECK_FAIL_RETURN_STATUS(pin.image->Borrow(data, bytes, pin.rails, std::move(backing), pin.source.guard),
+                                 K_INVALID, "Invalid direct READ partition");
+    } else {
+        const auto start = stats.Now();
+        pin.image = std::make_unique<ReadExportRegion>();
+        CHECK_FAIL_RETURN_STATUS(pin.image->Copy(data, bytes, pin.rails), K_OUT_OF_MEMORY, "READ snapshot failed");
+        stats.copyUs += stats.Now() - start;
+        stats.copied += bytes;
+    }
+    pin.source.guard.reset();
+    pin.source.unit.reset();
+    auto &manager = UrmaManager::Instance();
     const auto registering = stats.Now();
     for (uint32_t i = 0; i < pin.rails; ++i) {
         auto &endpoint = owner.endpoints[i];
@@ -223,21 +289,24 @@ static Status ExportSnapshot(PhysicalPin &pin, uint64_t bytes, ReadOwner &owner,
             endpoint = manager.PackedRail(i).CreateReadExportEndpoint();
         }
         CHECK_FAIL_RETURN_STATUS(endpoint, K_NOT_SUPPORTED, "Dedicated URMA READ endpoint unavailable");
-        CHECK_FAIL_RETURN_STATUS(pin.image->Register(endpoint), K_URMA_ERROR, "READ snapshot registration rejected");
+        CHECK_FAIL_RETURN_STATUS(pin.image->Register(endpoint), K_URMA_ERROR, "READ registration rejected");
+        ++stats.registered;
     }
     stats.registerUs += stats.Now() - registering;
     return Status::OK();
 }
 
-static Status DescribeSnapshot(const PhysicalPin &pin, DirectReadGrantPb &grant)
+static Status DescribeSource(const PhysicalPin &pin, DirectReadGrantPb &grant)
 {
-    CHECK_FAIL_RETURN_STATUS(pin.image, K_INVALID, "Missing direct READ snapshot");
+    CHECK_FAIL_RETURN_STATUS(pin.image, K_INVALID, "Missing direct READ region");
+    grant.set_read_partition(pin.partition);
+    grant.set_preregistered(pin.prepared);
     grant.set_token(pin.publicId);
     grant.set_key(pin.key);
     grant.set_version(pin.source.version);
     for (uint32_t j = 0; j < pin.rails; ++j) {
         const auto *wire = pin.image->Wire(j);
-        CHECK_FAIL_RETURN_STATUS(wire, K_TRY_AGAIN, "Direct READ snapshot requires revocation");
+        CHECK_FAIL_RETURN_STATUS(wire, K_TRY_AGAIN, "Direct READ region requires revocation");
         auto *rail = grant.add_rails();
         rail->set_index(j);
         rail->set_jetty_id(wire->jettyId);
@@ -358,14 +427,14 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
             RETURN_IF_NOT_OK(Pin(object, group, item.version(), WorkerOcServiceCrudCommonApi::ShmEnable(),
                                  pin->source, false));
             const auto &allocation = pin->source.unit->GetBackingAllocation();
-            pin->charge = direct ? ReadExportSnapshot::Cost(item.data_size(), pin->rails) : allocation.size;
+            pin->charge = direct ? ReadExportRegion::Cost(item.data_size(), pin->rails) : allocation.size;
             changes.emplace_back(id, pin);
             CHECK_FAIL_RETURN_STATUS(pins.Insert(id, pin, FLAGS_hisparse_worker_read_lease_bytes,
                                                   FLAGS_hisparse_worker_read_lease_entries,
                                                   direct ? nullptr : &allocation),
                                      K_OUT_OF_MEMORY, "Physical read lease budget exhausted");
             if (direct) {
-                RETURN_IF_NOT_OK(ExportSnapshot(*pin, item.data_size(), *readOwner_, stats));
+                RETURN_IF_NOT_OK(ExportSource(*pin, item.data_size(), *readOwner_, stats));
             }
         }
         if (direct) {
@@ -374,7 +443,7 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
             grant->set_epoch(instance);
             grant->set_object_index(i);
             grant->set_size(item.data_size());
-            RETURN_IF_NOT_OK(DescribeSnapshot(*pin, *grant));
+            RETURN_IF_NOT_OK(DescribeSource(*pin, *grant));
             rsp.add_packed_lease_tokens(token);
             continue;
         }
@@ -394,6 +463,7 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
         for (const auto &change : changes) {
             if (change.second->Revoke()) {
                 pins.Erase(change.first, change.second);
+                ++stats.revoked;
             } else {
                 complete = false;
             }
@@ -409,6 +479,9 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
     if (stats.timer) {
         LOG(INFO) << "HiSparse direct_export mode=" << req.packed_lease_mode() << " keys=" << count
                   << " changed=" << changes.size() << " rails=" << req.direct_read_rails()
+                  << " source=" << (FLAGS_hisparse_direct_read_partition ? "partition" : "snapshot")
+                  << " logical=" << stats.logical << " prepared=" << stats.prepared
+                  << " registered=" << stats.registered << " revoked=" << stats.revoked
                   << " copied=" << stats.copied << " charged=" << stats.charged
                   << " lock_us=" << stats.lockUs << " copy_us=" << stats.copyUs << " register_us=" << stats.registerUs
                   << " revoke_us=" << stats.revokeUs << " total_us=" << stats.Now();
@@ -432,6 +505,9 @@ WorkerWorkerOCServiceImpl::WorkerWorkerOCServiceImpl(
 
 WorkerWorkerOCServiceImpl::~WorkerWorkerOCServiceImpl()
 {
+    if (readOwner_ && FLAGS_hisparse_direct_read_preregister_bytes) {
+        SetReadPartitionInitializer(nullptr);
+    }
     communicatorThreadPool_.reset();
     LOG(INFO) << "WorkerWorkerOCServiceImpl exit";
 }
@@ -440,6 +516,12 @@ Status WorkerWorkerOCServiceImpl::Init()
 {
     if (FLAGS_hisparse_worker_read_lease_bytes) {
         readOwner_ = std::make_shared<packed::ReadOwner>();
+#ifdef USE_URMA
+        if (FLAGS_hisparse_direct_read_exports && FLAGS_hisparse_direct_read_partition
+            && FLAGS_hisparse_direct_read_preregister_bytes) {
+            SetReadPartitionInitializer(packed::PrepareReadPartition);
+        }
+#endif
     }
     CHECK_FAIL_RETURN_STATUS(ocClientWorkerSvc_ != nullptr, StatusCode::K_NOT_READY,
                              "ClientWorkerService must be initialized before WorkerWorkerService construction");

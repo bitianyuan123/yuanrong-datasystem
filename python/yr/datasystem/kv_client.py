@@ -231,6 +231,10 @@ def _direct_grant(raw, key, size, rails, page_size):
     if not isinstance(raw, dict) or raw.get("key") != key or type(raw.get("size")) is not int or raw["size"] != size:
         raise RuntimeError("Direct READ object identity or size mismatch")
     owner, epoch, token = raw.get("owner"), raw.get("epoch"), raw.get("token")
+    partition = raw.get("read_partition", False)
+    prepared = raw.get("preregistered", False)
+    if type(partition) is not bool or type(prepared) is not bool or (prepared and not partition):
+        raise RuntimeError("Invalid direct READ memory source")
     version, ports = raw.get("version"), raw.get("rails")
     if (type(owner) is not str or not 0 < len(owner) <= 256
             or type(epoch) is not str or not _DIRECT_UUID.fullmatch(epoch)
@@ -244,7 +248,7 @@ def _direct_grant(raw, key, size, rails, page_size):
     if len({port["segment"][24:40] for port in result}) != 1:
         raise RuntimeError("Inconsistent direct READ extent across rails")
     return {"key": key, "owner": owner, "epoch": epoch, "token": token, "version": version, "size": size,
-            "rails": result}
+            "rails": result, "read_partition": partition, "preregistered": prepared}
 
 
 def _read_packed_intervals(client, groups, *, worker_read=False):

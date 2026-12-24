@@ -18,6 +18,7 @@
  * Description: Defines the worker service processing create buffer process.
  */
 #include "datasystem/worker/object_cache/service/worker_oc_service_create_impl.h"
+#include "datasystem/worker/object_cache/obj_cache_shm_unit.h"
 
 #include "datasystem/common/flags/flags.h"
 #include "datasystem/common/log/log.h"
@@ -160,6 +161,9 @@ Status WorkerOcServiceCreateImpl::AggregateAllocateHelper(const MultiCreateReqPb
         [&req, &metaSz](const std::function<void(uint64_t, uint64_t, uint32_t)> &collector, bool &needAggregate) {
             needAggregate = req.object_key_size() > 1;
             for (int i = 0; i < req.object_key_size(); i++) {
+                if (WantsReadPartition(req.object_key(i), req.data_size(i))) {
+                    continue;
+                }
                 collector(req.data_size(i), req.data_size(i) + metaSz, i);
             }
         };

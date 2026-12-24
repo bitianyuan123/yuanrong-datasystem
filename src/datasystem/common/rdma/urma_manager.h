@@ -482,6 +482,8 @@ private:
     bool packedSecondary_{ false };
     std::vector<PackedDevice> packedDevices_;
     std::vector<std::unique_ptr<UrmaManager>> packedRails_;
+    std::mutex readEndpointMutex_;
+    std::shared_ptr<ReadExportEndpoint> readEndpoint_;
 
     /**
      * @brief Initialize urma.
