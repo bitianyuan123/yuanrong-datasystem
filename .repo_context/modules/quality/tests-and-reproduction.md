@@ -563,9 +563,7 @@ DS_URMA_DEV_NAME=<device> \
   - `test_kv_cache_client.py`
   - `test_sc_client.py`
   - `test_device_oc_client.py`
-  - `test_ds_tensor_client.py`: NPU-only tensor paths require `BUILD_HETERO_NPU=on` with ACL/torch_npu or MindSpore
-    dependencies; GPU tensor coverage requires `BUILD_HETERO_GPU=on`, PyTorch, and a usable CUDA device, then runs real
-    CUDA tensors through DsTensorClient D2H/H2D paths.
+  - `test_hetero_client_multi_buffer.py` covers Python argument validation and native call forwarding.
   - `prefetch_tests/test_multi_key_prefetch.py`
 - `scripts/build_cmake.sh` runs Python tests by:
   - extracting the packaged tarball under `output`;
@@ -688,6 +686,12 @@ Worker collect accepts `--log-dir` to override the remote log directory in both 
 `tests/kvtest/deploy_worker.py collect` and `deploy_client.py collect` support filename globs, literal keyword lines, and uncompressed-only collection. Worker reuses its existing repeatable `-p/--prefix` selection; Client uses the same repeatable `-p/--prefix` semantics within deploy.json and supports exact `--instance-ids` selection; neither collect CLI exposes `--pods`. `tests/kvtest/log_collect.py` owns shared argument semantics, remote filtering, disk-spooled archive transfer, and safe extraction. No separate collector CLI is required. Keyword filtering requires Python 3 and defaults to remote `grep -F`; `--keyword-engine rg` selects `rg -F` when ripgrep is installed. Plain logs are read directly by the matcher, while gzip/bzip2/xz content is streamed from Python decompression to the matcher. No-filter calls retain the legacy full collection path. Opt-in `--pod-info` names Pod directories with Pod name, current Pod IP, and Host IP; Client adds its instance ID. With no new options, collection scope, directory layout, concurrency defaults, and Client summary behavior remain unchanged. A 512-node collection can start with `--max-workers 64` and reduce it when API Server, network, or local resource pressure appears. See `tests/kvtest/README.md` for options, layout, limitations, and examples.
 
 Regression entrypoints: `python3 -m unittest discover -s tests/kvtest/tests/python -p test_log_collect.py` plus `test_deploy_worker.py`, `test_deploy_client.py`, and `test_deploy_common.py`. These checks exercise temporary log archives and mocked transport orchestration; they do not substitute for a real large-cluster load test. Collection is an operator tool, outside the request hot path, with no service persistence or recovery format changes.
+
+### kvtest mounted filesystem visibility
+
+`tests/kvtest/deploy_client.py fs-check` uses the existing SSH/kubectl inventory and executes a 4 KiB fsync-and-reopen digest check on two existing Linux FUSE mounts. The controller is `tests/kvtest/fs_check.py`, and the remote POSIX probe is `tests/kvtest/tools/fs_mount_probe.py`. See `tests/kvtest/docs/agent-filesystem-benchmark.md` for example inventories, identity checks, timing boundaries and recovery scope. Run `python3 -m unittest discover -s tests/kvtest/tests/python -p test_fs_check.py` for simulated placement, transport and protocol tests. Real multi-host/kernel mount validation is separate.
+
+The opt-in `--same-node` check requires independent mount IDs on one Linux kernel. `deploy_client.py fs-bench` selects nodes from the same inventory, runs a JSON suite on existing mounts, and writes raw case records and stderr. `fs_report.py` renders those records as HTML. The benchmark scripts are included in the existing kvtest packaging recipe.
 
 ### kvtest synchronized single-interface benchmark
 

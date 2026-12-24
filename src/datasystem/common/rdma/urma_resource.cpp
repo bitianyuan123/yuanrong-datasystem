@@ -998,7 +998,10 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
     if (isBondingDevice) {
         RETURN_IF_NOT_OK(context_->DisableFailover());
         if (SupportPipelineRH2D()) {
-            RETURN_IF_NOT_OK(context_->BondpDisableMSN());
+            pipelineInitStatus_ = context_->BondpDisableMSN();
+            if (pipelineInitStatus_.IsError() && !HasClientTransportPolicy()) {
+                return pipelineInitStatus_;
+            }
         }
         auto balanceStatus = context_->ChangeBondingBalanceMode();
         if (balanceStatus.IsOk()) {
@@ -1018,7 +1021,10 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
     constexpr uint32_t threadCount = 4;
     deleteJettyThread_ = std::make_unique<ThreadPool>(0, threadCount, "RetireJfs");
     if (!packedSecondary_ && SupportPipelineRH2D()) {
-        RETURN_IF_NOT_OK(InitPipelineH2DEnv());
+        auto rc = InitPipelineH2DEnv();
+        if (rc.IsError() && !HasClientTransportPolicy()) {
+            return rc;
+        }
     }
 
     {
@@ -1039,8 +1045,10 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
 Status UrmaResource::InitPipelineH2DEnv()
 {
     CHECK_FAIL_RETURN_STATUS(!packedSecondary_, K_INVALID, "Pipeline H2D requires the primary URMA context");
+    RETURN_OK_IF_TRUE(pipelineInitialized_.load(std::memory_order_acquire));
     std::lock_guard<std::mutex> lock(pipelineInitMutex_);
-    if (pipelineInitialized_) {
+    if (pipelineInitialized_.load(std::memory_order_relaxed)
+        || (HasClientTransportPolicy() && pipelineInitStatus_.IsError())) {
         return pipelineInitStatus_;
     }
     RETURN_RUNTIME_ERROR_IF_NULL(context_);
@@ -1048,7 +1056,7 @@ Status UrmaResource::InitPipelineH2DEnv()
     RETURN_RUNTIME_ERROR_IF_NULL(jfce_);
     pipelineInitStatus_ = OsXprtPipln::InitOsPiplnRH2DEnv(context_->Raw(), jfc_->Raw(), jfce_->Raw(), JETTY_SIZE);
     if (pipelineInitStatus_.IsOk()) {
-        pipelineInitialized_ = true;
+        pipelineInitialized_.store(true, std::memory_order_release);
     }
     return pipelineInitStatus_;
 }
@@ -1104,6 +1112,11 @@ void UrmaResource::Clear()
     // Keep the resource boundary safe even when Clear is invoked directly rather than through
     // UrmaManager::Stop. This is normally an immediate idempotent check after manager shutdown.
     WaitForPostPermitsDrained();
+    {
+        std::lock_guard<std::mutex> lock(pipelineInitMutex_);
+        pipelineInitialized_.store(false, std::memory_order_release);
+        pipelineInitStatus_ = Status::OK();
+    }
     if (!packedSecondary_) {
         OsXprtPipln::UnInitOsPiplnRH2DEnv();
     }
