@@ -157,6 +157,14 @@ public:
     virtual Status Publish(const std::shared_ptr<ObjectBufferInfo> &bufferInfo, bool isShm, bool isSeal,
                            const std::unordered_set<std::string> &nestedKeys = {}, uint32_t ttlSecond = 0,
                            int existence = 0) = 0;
+    virtual Status PublishWithGrant(const std::shared_ptr<ObjectBufferInfo> &bufferInfo, bool isShm, bool isSeal,
+                                    const std::unordered_set<std::string> &nestedKeys, uint32_t ttlSecond, int existence,
+                                    const NativeReadRequestPb *request, NativeReadReplyPb *reply)
+    {
+        (void)request;
+        (void)reply;
+        return Publish(bufferInfo, isShm, isSeal, nestedKeys, ttlSecond, existence);
+    }
 
     /**
      * @brief Publish multiple objects in the store-server.

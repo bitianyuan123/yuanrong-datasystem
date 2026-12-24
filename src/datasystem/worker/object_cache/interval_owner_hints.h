@@ -77,6 +77,23 @@ inline bool IsIndexedMemoryObject(std::string_view key, uint64_t size)
     return size && IndexedMemorySize(key) == size;
 }
 
+inline bool MatchesData3Digest(std::string_view key, uint64_t size, const unsigned char *bytes, size_t length)
+{
+    constexpr size_t digestBytes = 32;
+    constexpr std::string_view hex = "0123456789abcdef";
+    key.remove_prefix(key.rfind('$') + 1);
+    if (!bytes || length != digestBytes || !IsIndexedMemoryObject(key, size) || key.find(".m.data3.") == key.npos) {
+        return false;
+    }
+    auto suffix = key.substr(key.size() - 2 * digestBytes);
+    for (size_t i = 0; i < digestBytes; ++i) {
+        if (suffix[2 * i] != hex[bytes[i] >> 4] || suffix[2 * i + 1] != hex[bytes[i] & 0xf]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 template <typename Info>
 class IntervalOwnerHints {
 public:

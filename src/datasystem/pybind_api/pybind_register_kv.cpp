@@ -42,20 +42,20 @@ namespace {
 constexpr size_t MAX_IMMUTABLE_BATCH_SIZE = 256;
 
 Status SetImmutableEntry(ObjectClientImpl &client, const std::string &key, const py::buffer_info &info, WriteMode mode,
-                         const HostPort &owner, const std::unordered_set<std::string> &dependencies)
+                         const HostPort &owner, const std::unordered_set<std::string> &dependencies,
+                         object_cache::CommitGrantTarget *grant = nullptr)
 {
     TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
     StringView bytes(reinterpret_cast<const char *>(info.ptr), info.size);
     auto access = AccessRecorder::Object(AccessRecorderKey::DS_KV_CLIENT_SET);
-    auto rc = client.SetImmutableOnWorker(key, bytes, mode, owner, dependencies);
+    auto rc = client.SetImmutableOnWorker(key, bytes, mode, owner, dependencies, grant);
     access.ObjectKeyRef(key).WriteModeProvider([mode] { return static_cast<int>(mode); })
         .Existence(static_cast<int>(ExistenceOpt::NX)).Result(rc).DataSize(info.size).Record();
     return rc;
 }
 
-std::vector<Status> SetImmutableBatch(ObjectClientImpl &client, const std::vector<std::string> &keys,
-                                      const std::vector<py::buffer> &values, WriteMode mode, const std::string &host,
-                                      int port)
+std::vector<py::buffer_info> ImmutableBuffers(const std::vector<std::string> &keys,
+                                               const std::vector<py::buffer> &values)
 {
     if (keys.empty() || keys.size() > MAX_IMMUTABLE_BATCH_SIZE || keys.size() != values.size()) {
         throw py::value_error("Invalid fixed-owner immutable batch size");
@@ -69,6 +69,31 @@ std::vector<Status> SetImmutableBatch(ObjectClientImpl &client, const std::vecto
         }
         buffers.emplace_back(std::move(info));
     }
+    return buffers;
+}
+
+std::vector<std::pair<Status, bool>> SetImmutableBatchAndBind(
+    ObjectClientImpl &client, const std::vector<std::string> &keys, const std::vector<py::buffer> &values,
+    const std::string &host, int port, const std::string &group)
+{
+    auto buffers = ImmutableBuffers(keys, values);
+    std::vector<std::pair<Status, bool>> results;
+    results.reserve(keys.size());
+    const HostPort owner(host, port);
+    py::gil_scoped_release release;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        object_cache::CommitGrantTarget grant{ group };
+        auto rc = SetImmutableEntry(client, keys[i], buffers[i], WriteMode::NONE_L2_CACHE, owner, {}, &grant);
+        results.emplace_back(std::move(rc), grant.installed);
+    }
+    return results;
+}
+
+std::vector<Status> SetImmutableBatch(ObjectClientImpl &client, const std::vector<std::string> &keys,
+                                      const std::vector<py::buffer> &values, WriteMode mode, const std::string &host,
+                                      int port)
+{
+    auto buffers = ImmutableBuffers(keys, values);
     std::vector<Status> results;
     results.reserve(keys.size());
     const HostPort owner(host, port);
@@ -430,6 +455,7 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
                  return SetImmutableEntry(client, key, info, mode, HostPort(host, port), dependencies);
              })
         .def("SetImmutableBatch", &SetImmutableBatch)
+        .def("SetImmutableBatchAndBind", &SetImmutableBatchAndBind)
         .def("ChangeReferences",
              [](ObjectClientImpl &client, const std::vector<std::string> &keys, bool increase) {
                  py::gil_scoped_release release;
@@ -593,6 +619,10 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
              })
         .def("ReadIntervals", &ReadIntervals<false>, py::call_guard<py::gil_scoped_release>())
         .def("ReadNativeIntervals", &NativeIntervals, py::call_guard<py::gil_scoped_release>())
+        .def("PrepareNativeReads", &ObjectClientImpl::PrepareNativeReads, py::call_guard<py::gil_scoped_release>())
+        .def("ReleaseNativeGrants", &ObjectClientImpl::ReleaseNativeGrants, py::arg("group"),
+             py::arg("keys") = std::vector<std::string>{}, py::call_guard<py::gil_scoped_release>())
+        .def("ReleaseNativeKeys", &ObjectClientImpl::ReleaseNativeKeys, py::call_guard<py::gil_scoped_release>())
         .def("ReleaseNativeReads", &ObjectClientImpl::ReleaseNativeReads, py::call_guard<py::gil_scoped_release>())
         .def("NativeReadStats", &ObjectClientImpl::NativeReadStatsSnapshot, py::call_guard<py::gil_scoped_release>())
         .def("ReadPackedIntervals", &ReadIntervals<true>, py::call_guard<py::gil_scoped_release>())

@@ -2608,9 +2608,13 @@ Status ObjectClientImpl::ProcessShmPut(const std::string &objectKey, const uint8
     if (traceEnabled) {
         Trace::Instance().AddLatencyTick(LatencyTickKey::CLIENT_PUBLISH_RPC_START);
     }
-    RETURN_IF_NOT_OK_PRINT_ERROR_MSG(workerApi->Publish(objInfo, !urmaDataInfo || objInfo->ubDataSentByMemoryCopy,
-                                                         false, nestedObjectKeys, ttlSecond, existence),
-                                     FormatString("Put object %s", objectKey));
+    const bool sent = !urmaDataInfo || objInfo->ubDataSentByMemoryCopy;
+    auto publish = [&](const NativeReadRequestPb *request, NativeReadReplyPb *reply) {
+        return workerApi->PublishWithGrant(objInfo, sent, false, nestedObjectKeys, ttlSecond, existence, request, reply);
+    };
+    auto rc = param.commitGrant ? PublishAndBind(objectKey, size, workerApi, *param.commitGrant, publish)
+                                : workerApi->Publish(objInfo, sent, false, nestedObjectKeys, ttlSecond, existence);
+    RETURN_IF_NOT_OK_PRINT_ERROR_MSG(rc, FormatString("Put object %s", objectKey));
     if (traceEnabled) {
         Trace::Instance().AddLatencyTick(LatencyTickKey::CLIENT_PUBLISH_RPC_END);
     }
@@ -2721,7 +2725,12 @@ Status ObjectClientImpl::PutToWorker(const std::string &objectKey, const uint8_t
             Trace::Instance().AddLatencyTick(LatencyTickKey::CLIENT_PUBLISH_RPC_START);
         }
         auto objInfo = MakeObjectBufferInfo(objectKey, const_cast<uint8_t *>(data), size, 0, param, false, 0);
-        rc = workerApi->Publish(objInfo, isShm, false, nestedObjectKeys, ttlSecond, existence);
+        auto publish = [&](const NativeReadRequestPb *request, NativeReadReplyPb *reply) {
+            return workerApi->PublishWithGrant(objInfo, isShm, false, nestedObjectKeys, ttlSecond,
+                                               existence, request, reply);
+        };
+        rc = param.commitGrant ? PublishAndBind(objectKey, size, workerApi, *param.commitGrant, publish)
+                               : workerApi->Publish(objInfo, isShm, false, nestedObjectKeys, ttlSecond, existence);
         if (traceEnabled) {
             Trace::Instance().AddLatencyTick(LatencyTickKey::CLIENT_PUBLISH_RPC_END);
         }
@@ -3112,6 +3121,7 @@ Status ObjectClientImpl::NativeReadRpc(NativeReadRequestPb::Operation op, const 
     NativeReadRequestPb control;
     control.set_operation(op);
     control.set_session(nativeReader_.id);
+    control.set_sequence(nativeReader_.NextSequence());
     std::shared_ptr<IClientWorkerApi> worker;
     std::unique_ptr<Raii> raii;
     RETURN_IF_NOT_OK(GetAvailableWorkerApi(worker, raii));
@@ -3127,11 +3137,284 @@ Status ObjectClientImpl::NativeReadRpc(NativeReadRequestPb::Operation op, const 
     params.nativeRead = &control;
     std::vector<RpcMessage> payloads;
     ++nativeReader_.counters["rpc_calls"];
+    switch (op) {
+        case NativeReadRequestPb::READ:
+            ++nativeReader_.counters["read_rpc_calls"];
+            break;
+        case NativeReadRequestPb::BIND:
+            ++nativeReader_.counters["bind_rpc_calls"];
+            break;
+        case NativeReadRequestPb::PREPARE:
+            ++nativeReader_.counters["prepare_rpc_calls"];
+            break;
+        case NativeReadRequestPb::RELEASE:
+        case NativeReadRequestPb::CLOSE:
+            ++nativeReader_.counters["close_rpc_calls"];
+            break;
+        case NativeReadRequestPb::TRIM:
+            ++nativeReader_.counters["trim_rpc_calls"];
+            break;
+        case NativeReadRequestPb::DROP:
+            ++nativeReader_.counters["drop_rpc_calls"];
+            break;
+        default:
+            RETURN_STATUS(K_INVALID, "Unsupported native READ control");
+    }
     RETURN_IF_NOT_OK(worker->Get(params, version, response, payloads));
     RETURN_IF_NOT_OK(Status(static_cast<StatusCode>(response.last_rc().error_code()), response.last_rc().error_msg()));
     CHECK_FAIL_RETURN_STATUS(response.has_native_read() && response.native_read().session() == nativeReader_.id
+                                 && response.native_read().sequence() == control.sequence()
                                  && payloads.empty() && !response.payload_info_size(), K_NOT_SUPPORTED,
                              "Missing native READ acknowledgement");
+    return Status::OK();
+}
+
+Status ObjectClientImpl::DropNativeKeys(const std::vector<std::string> &keys)
+{
+    auto &state = nativeReader_;
+    constexpr size_t maxKeys = 10000;
+    const auto op = state.mode == "worker" ? NativeReadRequestPb::TRIM : NativeReadRequestPb::DROP;
+    for (size_t start = 0; start < keys.size(); start += maxKeys) {
+        auto end = std::min(start + maxKeys, keys.size());
+        std::vector<std::string> batch(keys.begin() + start, keys.begin() + end);
+        state.Invalidate(batch);
+        std::vector<ReadParam> probes;
+        for (const auto &key : batch) {
+            probes.push_back({ key, 0, 1 });
+        }
+        GetRspPb response;
+        uint32_t version = 0;
+        ++state.counters["drop_calls"];
+        RETURN_IF_NOT_OK(NativeReadRpc(op, batch, probes, response, version));
+        state.ConfirmDrop(batch);
+    }
+    return Status::OK();
+}
+
+Status ObjectClientImpl::ReleaseNativeGrants(const std::string &group, const std::vector<std::string> &keys)
+{
+    auto &state = nativeReader_;
+    std::lock_guard<std::mutex> guard(state.mutex);
+    if (state.id.empty() || !state.grants.Count()) {
+        return Status::OK();
+    }
+    CHECK_FAIL_RETURN_STATUS(!state.quarantine && !state.closed, K_NOT_READY, "Native reads not drained");
+    ApiDeadlineGuard deadline(requestTimeoutMs_);
+    RETURN_IF_NOT_OK(DropNativeKeys(state.grants.LastHolders(group, keys)));
+    if (keys.empty()) {
+        state.grants.Forget(group);
+    } else {
+        for (const auto &key : keys) {
+            state.grants.Remove(group, key);
+        }
+    }
+    state.UpdateGauge();
+    return Status::OK();
+}
+
+Status ObjectClientImpl::ReleaseNativeKeys(const std::vector<std::string> &keys)
+{
+    auto &state = nativeReader_;
+    std::lock_guard<std::mutex> guard(state.mutex);
+    if (state.id.empty() || keys.empty()) {
+        return Status::OK();
+    }
+    CHECK_FAIL_RETURN_STATUS(!state.quarantine && !state.closed, K_NOT_READY, "Native reads not drained");
+    std::vector<std::string> drop;
+    for (const auto &key : keys) {
+        if (!state.grants.Held(key) && (state.Has(key) || state.pendingDrops.count(key))) {
+            drop.push_back(key);
+        }
+    }
+    if (drop.empty()) {
+        return Status::OK();
+    }
+    ApiDeadlineGuard deadline(requestTimeoutMs_);
+    return DropNativeKeys(drop);
+}
+
+Status ObjectClientImpl::CheckNativeCapacity(const std::vector<std::string> &keys)
+{
+    static const auto limit = GetUint64FromEnv("DS_NATIVE_READ_WINDOW_KEYS", 32768);
+    auto &state = nativeReader_;
+    CHECK_FAIL_RETURN_STATUS(limit >= keys.size(), K_INVALID, "A native batch exceeds the binding window");
+    if (!state.Rotate(keys.size(), limit)) {
+        return Status::OK();
+    }
+    uint64_t needed = state.residentKeys;
+    for (const auto &key : keys) {
+        needed += !state.Has(key);
+    }
+    if (needed <= limit) {
+        return Status::OK();
+    }
+    if (!state.grants.Count()) {
+        RETURN_IF_NOT_OK(CloseNativeSession());
+        ++state.counters["rotations"];
+        return Status::OK();
+    }
+    // Preserve explicit sets and the incoming batch. Amortize future lazy evictions.
+    const std::unordered_set<std::string> keep(keys.begin(), keys.end());
+    std::vector<std::string> drop;
+    const size_t target = std::max<uint64_t>(needed - limit, limit / 8);
+    auto candidate = [&](const std::string &key) {
+        if (!state.grants.Held(key) && !keep.count(key)) {
+            drop.push_back(key);
+        }
+        return drop.size() >= target;
+    };
+    if (state.mode == "worker") {
+        for (const auto &key : state.proxyKeys) {
+            if (candidate(key)) {
+                break;
+            }
+        }
+    } else {
+        for (const auto &entry : state.bindings) {
+            if (candidate(entry.first)) {
+                break;
+            }
+        }
+    }
+    CHECK_FAIL_RETURN_STATUS(drop.size() >= needed - limit, K_OUT_OF_MEMORY,
+                             "Explicit native grants own the binding window");
+    return DropNativeKeys(drop);
+}
+
+Status ObjectClientImpl::ReserveNativeGrants(const std::string &mode, const std::string &group,
+                                            const std::vector<std::string> &keys, NativeReadRequestPb &request)
+{
+    auto &state = nativeReader_;
+    CHECK_FAIL_RETURN_STATUS((mode == "client" || mode == "worker") && !state.closed && !state.quarantine
+                                 && (state.mode.empty() || state.mode == mode) && !group.empty()
+                                 && group.size() <= 128 && !keys.empty() && Validator::IsBatchSizeUnderLimit(keys.size()),
+                             K_INVALID, "Invalid native grant reservation");
+    RETURN_IF_NOT_OK(CheckValidObjectKeyVector(keys));
+    static const auto limit = GetUint64FromEnv("DS_NATIVE_READ_WINDOW_KEYS", 32768);
+    if (keys.size() > limit || state.Rotate(keys.size(), limit)) {
+        size_t count = state.residentKeys;
+        for (const auto &key : keys) {
+            count += !state.Has(key);
+        }
+        CHECK_FAIL_RETURN_STATUS(count <= limit, K_OUT_OF_MEMORY, "Native grant window exhausted");
+    }
+    if (state.id.empty()) {
+        state.id = GetBytesUuid();
+        state.mode = mode;
+        state.firstKey = keys.front();
+    }
+    state.grants.Add(group, keys);
+    state.UpdateGauge();
+    request.set_operation(NativeReadRequestPb::BIND);
+    request.set_session(state.id);
+    request.set_sequence(state.NextSequence());
+    return Status::OK();
+}
+
+Status ObjectClientImpl::InstallNativeGrants(const std::vector<std::string> &keys, const NativeReadReplyPb &reply,
+                                            bool warm)
+{
+    auto &state = nativeReader_;
+    CHECK_FAIL_RETURN_STATUS(reply.session() == state.id && reply.sequence() == state.sequence
+                                 && static_cast<size_t>(reply.grants_size()) == keys.size(),
+                             K_INVALID, "Missing or stale native READ grant");
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto &grant = reply.grants(i);
+        RETURN_IF_NOT_OK(native_read::CheckGrant(grant));
+        auto it = state.bindings.find(keys[i]);
+        if (it != state.bindings.end()) {
+            CHECK_FAIL_RETURN_STATUS(it->second.version() == grant.version()
+                                         && it->second.instance_id() == grant.instance_id(),
+                                     K_INVALID, "Native grant version changed");
+        }
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        state.bindings.emplace(keys[i], reply.grants(i));
+        state.pendingDrops.erase(keys[i]);
+    }
+    if (warm) {
+        state.UpdateGauge();
+        return WarmNativeGrants(keys);
+    }
+    return Status::OK();
+}
+
+Status ObjectClientImpl::WarmNativeGrants(const std::vector<std::string> &keys)
+{
+    auto &state = nativeReader_;
+    std::vector<NativeReadSpan> spans;
+    spans.reserve(keys.size());
+    for (const auto &key : keys) {
+        const auto &grant = state.bindings.at(key);
+        spans.push_back({ grant.urma_info(), 0, grant.size(), grant.instance_id() });
+    }
+    auto status = CheckNativeReadImports(spans);
+    if (status.GetCode() == K_URMA_NEED_CONNECT) {
+        std::shared_ptr<IClientWorkerApi> worker;
+        std::unique_ptr<Raii> raii;
+        RETURN_IF_NOT_OK(GetAvailableWorkerApi(worker, raii));
+        const auto &addr = spans.front().remote.request_address();
+        ++state.counters["refreshes"];
+        RETURN_IF_NOT_OK(worker->RefreshNativeReadConnection(HostPort(addr.host(), addr.port()).ToString(),
+                                                             spans.front().instanceId));
+        return CheckNativeReadImports(spans);
+    }
+    return status;
+}
+
+Status ObjectClientImpl::PrepareNativeReads(const std::string &mode, const std::string &group,
+                                           const std::vector<std::string> &keys)
+{
+    RETURN_IF_NOT_OK(IsClientReady());
+    auto &state = nativeReader_;
+    std::lock_guard<std::mutex> guard(state.mutex);
+    ApiDeadlineGuard deadline(requestTimeoutMs_);
+    const auto start = native_read::Clock::now();
+    CHECK_FAIL_RETURN_STATUS(!state.quarantine && !state.closed && (state.mode.empty() || state.mode == mode),
+                             K_NOT_READY, "Inactive native READ registration");
+    RETURN_IF_NOT_OK(CheckNativeCapacity(keys));
+    std::shared_ptr<IClientWorkerApi> worker;
+    std::unique_ptr<Raii> raii;
+    RETURN_IF_NOT_OK(GetAvailableWorkerApi(worker, raii));
+    CHECK_FAIL_RETURN_STATUS(!worker->isUseStandbyWorker_, K_NOT_SUPPORTED, "Native READ cannot switch worker");
+    const auto &contextTenant = g_ContextTenantId;
+    CHECK_FAIL_RETURN_STATUS(nativeReader_.MatchRegistration(worker->clientId_,
+                                                            contextTenant.empty() ? tenantId_ : contextTenant),
+                             K_NOT_READY, "Native read registration changed");
+    NativeReadRequestPb request;
+    RETURN_IF_NOT_OK(ReserveNativeGrants(mode, group, keys, request));
+    std::vector<std::string> cold;
+    std::vector<ReadParam> probes;
+    for (const auto &key : keys) {
+        if (!state.Has(key)) {
+            cold.push_back(key);
+            probes.push_back({ key, 0, 1 });
+        }
+    }
+    if (!cold.empty()) {
+        const auto op = mode == "worker" ? NativeReadRequestPb::PREPARE : NativeReadRequestPb::BIND;
+        GetRspPb response;
+        uint32_t version = 0;
+        RETURN_IF_NOT_OK(NativeReadRpc(op, cold, probes, response, version));
+        if (mode == "client") {
+            RETURN_IF_NOT_OK(InstallNativeGrants(cold, response.native_read(), false));
+        } else {
+            const auto &ack = response.native_read();
+            CHECK_FAIL_RETURN_STATUS(ack.hits() + ack.binds() == cold.size(), K_INVALID, "Missing native probe keys");
+            state.proxyKeys.insert(cold.begin(), cold.end());
+            for (const auto &key : cold) {
+                state.pendingDrops.erase(key);
+            }
+        }
+    }
+    state.UpdateGauge();
+    if (mode == "client") {
+        RETURN_IF_NOT_OK(WarmNativeGrants(keys));
+    }
+    ++state.counters["prebind_calls"];
+    state.counters["prebind_ns"] += native_read::Elapsed(start);
+    state.counters["prepared_keys"] += cold.size();
+    state.counters["prebind_hits"] += keys.size() - cold.size();
     return Status::OK();
 }
 
@@ -3148,6 +3431,7 @@ Status ObjectClientImpl::CloseNativeSession()
         return Status::OK();
     }
     CHECK_FAIL_RETURN_STATUS(!state.quarantine, K_RUNTIME_ERROR, "Unresolved native DMA, refusing to unpin");
+    CHECK_FAIL_RETURN_STATUS(!state.grants.Count(), K_NOT_READY, "Release active native grant sets before close");
     state.closed = true;
     ApiDeadlineGuard deadline(requestTimeoutMs_);
     GetRspPb response;
@@ -3196,13 +3480,13 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
         auto start = native_read::Clock::now();
         GetRspPb rsp;
         uint32_t version = 0;
-        RETURN_IF_NOT_OK(NativeReadRpc(NativeReadRequestPb::BIND, cold, probes, rsp, version));
-        const auto &reply = rsp.native_read();
-        CHECK_FAIL_RETURN_STATUS(static_cast<size_t>(reply.grants_size()) == cold.size(), K_INVALID,
-                                 "Missing native READ grant");
-        for (size_t i = 0; i < cold.size(); ++i) {
-            RETURN_IF_NOT_OK(native_read::CheckGrant(reply.grants(i)));
-            state.bindings.emplace(cold[i], reply.grants(i));
+        auto rc = NativeReadRpc(NativeReadRequestPb::BIND, cold, probes, rsp, version);
+        if (rc.IsOk()) {
+            rc = InstallNativeGrants(cold, rsp.native_read(), false);
+        }
+        if (rc.IsError()) {
+            state.Invalidate(cold);
+            return rc;
         }
         summary.set_bind_ns(native_read::Elapsed(start));
     }
@@ -3256,33 +3540,34 @@ Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std:
     }
     CHECK_FAIL_RETURN_STATUS((mode == "client" || mode == "worker") && !state.closed && !state.quarantine
                                  && (state.mode.empty() || mode == state.mode), K_INVALID, "Invalid native read mode");
-    static const auto maxBindings = GetUint64FromEnv("DS_NATIVE_READ_WINDOW_KEYS", 32768);
-    CHECK_FAIL_RETURN_STATUS(maxBindings >= keys.size(), K_INVALID, "A native batch exceeds the binding window");
-    const auto exceeds = [&] {
-        if (!state.Rotate(keys.size(), maxBindings)) {
-            return false;
-        }
-        uint64_t fresh = 0;
-        for (const auto &key : keys) {
-            fresh += mode == "worker" ? !state.proxyKeys.count(key) : !state.bindings.count(key);
-        }
-        return fresh && fresh > maxBindings - std::min(maxBindings, state.residentKeys);
-    };
-    if (exceeds()) {
-        RETURN_IF_NOT_OK(CloseNativeSession());
-        ++state.counters["rotations"];
-    }
+    ApiDeadlineGuard deadline(requestTimeoutMs_);
+    RETURN_IF_NOT_OK(CheckNativeCapacity(keys));
     if (state.id.empty()) {
         state.id = GetBytesUuid();
         state.mode = mode;
         state.firstKey = keys.front();
     }
-    ApiDeadlineGuard deadline(requestTimeoutMs_);
     NativeReadReplyPb summary;
     if (mode == "worker") {
         GetRspPb result;
         uint32_t version = 0;
-        RETURN_IF_NOT_OK(NativeReadRpc(NativeReadRequestPb::READ, keys, ranges, result, version));
+        auto rc = NativeReadRpc(NativeReadRequestPb::READ, keys, ranges, result, version);
+        if (rc.IsError()) {
+            for (const auto &key : keys) {
+                if (!state.Has(key)) {
+                    state.pendingDrops.insert(key);
+                }
+            }
+            state.UpdateGauge();
+            return rc;
+        }
+        if (result.native_read().binds() || !state.pendingDrops.empty()) {
+            state.proxyKeys.insert(keys.begin(), keys.end());
+            for (const auto &key : keys) {
+                state.pendingDrops.erase(key);
+            }
+            state.UpdateGauge();
+        }
         CHECK_FAIL_RETURN_STATUS(result.objects_size() == 1 && native_read::ValidShmWindow(result.objects(0), total),
                                  K_INVALID, "Invalid native SHM result");
         const auto &view = result.objects(0);
@@ -3296,9 +3581,6 @@ Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std:
         window.owner = buffer;
         window.mapping = mapping;
         summary.Swap(result.mutable_native_read());
-        if (summary.binds()) {
-            state.proxyKeys.insert(keys.begin(), keys.end());
-        }
     } else {
         RETURN_IF_NOT_OK(PullNativeRanges(keys, ranges, total, window, summary));
     }
@@ -3308,8 +3590,9 @@ Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std:
                                  && summary.bytes() == total && summary.wrs() && summary.completed() == summary.wrs(),
                              K_RUNTIME_ERROR, "Native result size or completion mismatch");
     state.Record(summary);
-    state.residentKeys = mode == "worker" ? state.proxyKeys.size() : state.bindings.size();
-    state.counters["resident_keys"] = state.residentKeys;
+    if (summary.binds()) {
+        state.UpdateGauge();
+    }
     return Status::OK();
 }
 
@@ -4294,9 +4577,56 @@ Status ObjectClientImpl::MSet(const std::vector<std::shared_ptr<Buffer>> &buffer
     return HandleShmRefCountAfterMultiPublish(buffers, rsp);
 }
 
+Status ObjectClientImpl::PublishAndBind(const std::string &key, uint64_t size,
+                                        const std::shared_ptr<IClientWorkerApi> &worker,
+                                        CommitGrantTarget &target, const PublishCall &publish)
+{
+    std::lock_guard<std::mutex> guard(nativeReader_.mutex);
+    const auto &scope = g_ContextTenantId;
+    CHECK_FAIL_RETURN_STATUS(worker && !worker->isUseStandbyWorker_ &&
+                                 nativeReader_.MatchRegistration(worker->clientId_, scope.empty() ? tenantId_ : scope),
+                             K_NOT_READY, "Native commit client registration changed");
+    const std::vector<std::string> keys{ key };
+    NativeReadRequestPb request;
+    NativeReadReplyPb reply;
+    auto &counts = nativeReader_.counters;
+    ++counts["commit_bind_attempts"];
+    auto &groups = nativeReader_.grants;
+    const bool alreadyHeld = groups.Held(key);
+    const bool inGroup = alreadyHeld && groups.Contains(target.group, key);
+    const auto reserve = ReserveNativeGrants("client", target.group, keys, request);
+    if (reserve.IsError()) {
+        ++counts["commit_bind_declined"];
+        return reserve.GetCode() == K_OUT_OF_MEMORY ? publish(nullptr, nullptr) : reserve;
+    }
+    const auto start = native_read::Clock::now();
+    auto rc = publish(&request, &reply);
+    counts["commit_bind_publish_ns"] += native_read::Elapsed(start);
+    if (rc.IsError() || reply.session() != request.session() || reply.sequence() != request.sequence()
+        || reply.grants_size() != 1 || reply.grants(0).size() != size
+        || InstallNativeGrants(keys, reply, true).IsError()) {
+        ++counts["commit_bind_unconfirmed"];
+        // A lost reply can still own a pin. Keep the group retryable until DROP is acknowledged.
+        if (!inGroup) {
+            if (alreadyHeld || DropNativeKeys(keys).IsOk()) {
+                groups.Remove(target.group, key);
+                nativeReader_.UpdateGauge();
+            } else {
+                ++counts["commit_bind_cleanup_pending"];
+            }
+        }
+        return rc;
+    }
+    target.installed = true;
+    ++counts["commit_bind_installed"];
+    counts["commit_bind_verified_bytes"] += size;
+    return Status::OK();
+}
+
 Status ObjectClientImpl::SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
                                               const HostPort &owner,
-                                              const std::unordered_set<std::string> &dependencies)
+                                              const std::unordered_set<std::string> &dependencies,
+                                              CommitGrantTarget *grant)
 {
     CHECK_FAIL_RETURN_STATUS(!owner.Empty() && !value.empty(), K_INVALID, "Immutable writes require owner and bytes");
     CHECK_FAIL_RETURN_STATUS(mode == WriteMode::NONE_L2_CACHE || mode == WriteMode::WRITE_THROUGH_L2_CACHE,
@@ -4308,8 +4638,14 @@ Status ObjectClientImpl::SetImmutableOnWorker(const std::string &key, const Stri
         CHECK_FAIL_RETURN_STATUS(!dependency.empty(), K_INVALID, "Empty immutable object dependency");
         RETURN_IF_NOT_OK(CheckValidObjectKey(dependency));
     }
+    if (grant) {
+        grant->installed = false;
+        CHECK_FAIL_RETURN_STATUS(mode == WriteMode::NONE_L2_CACHE && dependencies.empty() && !grant->group.empty(),
+                                 K_INVALID, "Commit grant requires an immutable memory payload");
+    }
     AccessTransportTracker::Reset();
     FullParam param;
+    param.commitGrant = grant;
     param.writeMode = mode;
     param.consistencyType = ConsistencyType::CAUSAL;
     return PutToWorker(key, reinterpret_cast<const uint8_t *>(value.data()), value.size(), param, dependencies, 0,

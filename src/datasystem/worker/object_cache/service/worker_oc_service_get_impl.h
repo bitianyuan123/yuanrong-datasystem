@@ -209,12 +209,20 @@ public:
      */
     Status NotifyRemoteGet(const NotifyRemoteGetReqPb &req, QueryMetaMap queryMetas, NotifyRemoteGetRspPb &rsp);
 
+    const std::shared_ptr<native_read::Exports> &NativeReadExports() const
+    {
+        return nativeExports_;
+    }
+
 private:
-    native_read::Exports nativeExports_;
+    std::shared_ptr<native_read::Exports> nativeExports_ = std::make_shared<native_read::Exports>();
     native_read::ProxyTable nativeProxies_;
     Status NativePeerRequest(const std::string &address, const std::string &session,
-                             BatchGetObjectRemoteReqPb &batch, NativeReadReplyPb &reply);
+                             BatchGetObjectRemoteReqPb &batch, NativeReadReplyPb &reply, uint64_t sequence,
+                             bool trim = false);
     Status BindNativeSources(const std::vector<std::string> &cold, native_read::Session &state);
+    Status PrepareNativeWindow(const std::vector<std::string> &keys, native_read::Session &state,
+                               NativeReadReplyPb &reply);
     Status ReadNativeWindow(const GetReqPb &req, const std::vector<std::string> &keys,
                             const std::vector<packed::Group> &groups, native_read::Session &state, GetRspPb &rsp);
     Status HandleNativeRead(const GetReqPb &req, const std::string &tenant, const std::vector<std::string> &keys,

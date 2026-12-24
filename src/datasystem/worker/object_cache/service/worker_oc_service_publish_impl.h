@@ -36,6 +36,10 @@
 namespace datasystem {
 namespace object_cache {
 
+namespace native_read {
+class Exports;
+}
+
 class WorkerOcServicePublishImpl : public WorkerOcServiceCrudCommonApi {
 public:
     /**
@@ -59,7 +63,13 @@ public:
      */
     Status Publish(const PublishReqPb &req, PublishRspPb &resp, std::vector<RpcMessage> &payloads);
 
+    void SetNativeReadExports(const std::shared_ptr<native_read::Exports> &exports)
+    {
+        nativeExports_ = exports;
+    }
+
 private:
+    std::shared_ptr<native_read::Exports> nativeExports_;
     struct PublishParams {
         const ObjectLifeState lifeState;
         const std::vector<std::string> &nestedObjectKeys;

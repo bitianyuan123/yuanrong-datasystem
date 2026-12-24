@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <unordered_set>
 #include "datasystem/common/rdma/fast_transport_manager_wrapper.h"
 
 #include <chrono>
@@ -171,6 +172,36 @@ Status UrmaWritePayload(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localS
                                                               srcChipId, dstChipId, blocking, eventKeys, waiter));
 #endif
     return Status::OK();
+}
+
+Status CheckNativeReadImports(const std::vector<NativeReadSpan> &spans)
+{
+#ifdef USE_URMA
+    CHECK_FAIL_RETURN_STATUS(!spans.empty() && IsUrmaEnabled(), K_NOT_SUPPORTED, "Native READ needs a UB endpoint");
+    const auto &remote = spans.front().remote.request_address();
+    urma_read::Endpoint peer{ HostPort(remote.host(), remote.port()).ToString(), spans.front().instanceId, 0, 0 };
+    std::vector<urma_read::Piece> segments;
+    std::unordered_set<uint64_t> seen;
+    for (const auto &span : spans) {
+        const auto &addr = span.remote.request_address();
+        CHECK_FAIL_RETURN_STATUS(addr.host() == remote.host() && addr.port() == remote.port()
+                                     && peer.instanceId == span.instanceId && span.remote.seg_va(),
+                                 K_INVALID, "Mixed READ instances in grant batch");
+        if (seen.insert(span.remote.seg_va()).second) {
+            segments.push_back({ span.remote.seg_va(), 0, 0, 0 });
+        }
+    }
+    auto &manager = UrmaManager::Instance();
+    const auto count = manager.PackedRailCount();
+    CHECK_FAIL_RETURN_STATUS(count && count <= MAX_PACKED_RAILS, K_NOT_SUPPORTED, "Invalid READ rail count");
+    for (size_t rail = 0; rail < count; ++rail) {
+        RETURN_IF_NOT_OK(manager.PackedRail(rail).CheckNativeReadSegments(peer, segments, 0));
+    }
+    return Status::OK();
+#else
+    (void)spans;
+    RETURN_STATUS(K_NOT_SUPPORTED, "Native READ requires URMA");
+#endif
 }
 
 Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBase, uint64_t localSize,

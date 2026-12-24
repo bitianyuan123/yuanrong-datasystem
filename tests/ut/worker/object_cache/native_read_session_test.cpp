@@ -27,6 +27,24 @@ struct Part {
     uint64_t length;
 };
 
+TEST(NativeGrantSets, CommitRollbackRemovesOnlyNewReservations)
+{
+    GrantSets grants;
+    grants.Add("handoff", { "shared" });
+    grants.Add("commit", { "shared", "kept", "failed" });
+    EXPECT_TRUE(grants.Contains("commit", "shared"));
+    grants.Remove("commit", "shared");
+    EXPECT_FALSE(grants.Contains("commit", "shared"));
+    EXPECT_TRUE(grants.Held("shared"));
+    grants.Remove("commit", "failed");
+    grants.Remove("commit", "failed");
+    EXPECT_EQ(grants.Keys(), 2U);
+    EXPECT_EQ(grants.LastHolders("commit"), std::vector<std::string>{ "kept" });
+    grants.Remove("commit", "kept");
+    EXPECT_EQ(grants.Count(), 1U);
+    EXPECT_TRUE(grants.Contains("handoff", "shared"));
+}
+
 class NativeReadSessionTest : public testing::Test {
 protected:
     void SetUp() override
@@ -113,6 +131,8 @@ TEST_F(NativeReadSessionTest, BoundedBindingWindow)
 {
     NativeReadReplyPb stats;
     stats.set_binds(5);
+    session.mode = "worker";
+    session.proxyKeys = { "a", "b", "c", "d", "e" };
     session.Record(stats);
     EXPECT_FALSE(session.Rotate(3, 8));
     EXPECT_TRUE(session.Rotate(4, 8));
@@ -176,6 +196,134 @@ TEST_F(NativeReadSessionTest, DrainedErrorNeverPublishesShortResult)
     fail = true;
     EXPECT_TRUE(Run().IsError());
     EXPECT_EQ(output.bytes(), 0);
+}
+
+TEST_F(NativeReadSessionTest, GrantGroupsShareAndIncrementallyRetire)
+{
+    auto &owners = session.grants;
+    owners.Add("d1", { "x", "x", "a" });
+    owners.Add("d2", { "x", "b" });
+    owners.Add("d1", { "a" });
+    EXPECT_EQ(owners.Count(), 2u);
+    EXPECT_EQ(owners.Keys(), 3u);
+    EXPECT_EQ(owners.LastHolders("d1"), std::vector<std::string>{ "a" });
+    EXPECT_EQ(owners.LastHolders("d2"), std::vector<std::string>{ "b" });
+    // A missing DROP reply leaves the membership intact for retry.
+    EXPECT_EQ(owners.LastHolders("d1"), std::vector<std::string>{ "a" });
+    owners.Forget("d1");
+    owners.Forget("d1");
+    EXPECT_FALSE(owners.Held("a"));
+    EXPECT_TRUE(owners.Held("x"));
+    EXPECT_EQ(owners.LastHolders("d2").size(), 2u);
+    owners.Forget("d2");
+    EXPECT_EQ(owners.Count(), 0u);
+    EXPECT_EQ(owners.Keys(), 0u);
+}
+
+TEST_F(NativeReadSessionTest, GrantControlFencesDelayedCompletionAndClose)
+{
+    GrantFence fence;
+    EXPECT_FALSE(fence.Advance(0, Op::BIND));
+    ASSERT_TRUE(fence.Advance(1, Op::BIND));
+    ASSERT_TRUE(fence.Advance(2, Op::DROP));
+    EXPECT_FALSE(fence.Advance(1, Op::BIND));
+    EXPECT_FALSE(fence.Advance(2, Op::BIND));
+    EXPECT_TRUE(fence.Advance(2, Op::DROP));
+    EXPECT_TRUE(fence.Advance(3, Op::BIND));
+    EXPECT_TRUE(fence.Advance(4, Op::RELEASE));
+    EXPECT_FALSE(fence.Advance(5, Op::BIND));
+    EXPECT_TRUE(fence.Advance(6, Op::RELEASE));
+    EXPECT_TRUE(session.inbound.Advance(1, Op::PREPARE));
+    EXPECT_TRUE(session.inbound.Advance(3, Op::TRIM));
+    EXPECT_FALSE(session.inbound.Advance(2, Op::READ));
+    EXPECT_TRUE(session.inbound.Advance(4, Op::CLOSE));
+    EXPECT_FALSE(session.inbound.Advance(5, Op::READ));
+}
+
+TEST_F(NativeReadSessionTest, GrantControlPreservesRegistrationAndCounters)
+{
+    session.mode = "client";
+    session.grants.Add("held", { "x" });
+    ASSERT_TRUE(session.Has("x"));
+    session.UpdateGauge();
+    EXPECT_EQ(session.counters.at("held_keys"), 1u);
+    EXPECT_EQ(session.counters.at("grant_sets"), 1u);
+    EXPECT_EQ(session.counters.at("resident_keys"), 1u);
+    auto seq = session.NextSequence();
+    session.Reset();
+    EXPECT_GT(session.NextSequence(), seq);
+    EXPECT_EQ(session.counters.at("held_keys"), 0u);
+    EXPECT_EQ(session.counters.at("grant_sets"), 0u);
+    EXPECT_EQ(session.counters.at("resident_keys"), 0u);
+    session.mode = "worker";
+    session.proxyKeys.insert("z");
+    session.UpdateGauge();
+    EXPECT_TRUE(session.Has("z"));
+    EXPECT_EQ(session.residentKeys, 1u);
+}
+
+TEST_F(NativeReadSessionTest, UnacknowledgedDropIsNotReadableAndRetryIsIdempotent)
+{
+    for (auto mode : { "worker", "client" }) {
+        session.Reset();
+        session.mode = mode;
+        if (session.mode == "worker") {
+            session.proxyKeys.insert("k");
+        } else {
+            session.bindings["k"].set_size(64);
+        }
+        session.grants.Add("owner", { "k" });
+        session.UpdateGauge();
+        ASSERT_EQ(session.counters.at("resident_keys"), 1u);
+        session.Invalidate({ "k" });
+        EXPECT_FALSE(session.Has("k"));
+        EXPECT_EQ(session.counters.at("resident_keys"), 0u);
+        EXPECT_EQ(session.counters.at("pending_drops"), 1u);
+        ASSERT_EQ(session.grants.LastHolders("owner").size(), 1u);
+        session.Invalidate({ "k" });
+        session.ConfirmDrop({ "k" });
+        session.grants.Forget("owner");
+        session.UpdateGauge();
+        EXPECT_EQ(session.counters.at("held_keys"), 0u);
+        EXPECT_EQ(session.counters.at("pending_drops"), 0u);
+        EXPECT_EQ(session.counters.at("resident_keys"), 0u);
+    }
+}
+
+TEST_F(NativeReadSessionTest, BatchGrantRetiresOnlySelectedLastReferences)
+{
+    auto &grants = session.grants;
+    grants.Add("batch", { "a", "b", "c" });
+    grants.Add("shared", { "b" });
+    const auto drop = grants.LastHolders("batch", { "a", "b", "missing" });
+    ASSERT_EQ(drop.size(), 1u);
+    EXPECT_EQ(drop.front(), "a");
+    grants.Remove("batch", "a");
+    grants.Remove("batch", "b");
+    EXPECT_EQ(grants.LastHolders("batch"), std::vector<std::string>{ "c" });
+    EXPECT_TRUE(grants.Held("b"));
+    EXPECT_FALSE(grants.Held("a"));
+}
+
+TEST_F(NativeReadSessionTest, GrantControlRoundTrip)
+{
+    for (auto operation : { Op::BIND, Op::PREPARE, Op::TRIM, Op::DROP, Op::RELEASE, Op::CLOSE }) {
+        NativeReadRequestPb control;
+        control.set_operation(operation);
+        control.set_session("nonce");
+        control.set_sequence(session.NextSequence());
+        NativeReadRequestPb inbound;
+        ASSERT_TRUE(inbound.ParseFromString(control.SerializeAsString()));
+        EXPECT_EQ(inbound.operation(), operation);
+        EXPECT_EQ(inbound.sequence(), control.sequence());
+        NativeReadReplyPb reply;
+        reply.set_sequence(control.sequence());
+        NativeReadReplyPb ack;
+        ASSERT_TRUE(ack.ParseFromString(reply.SerializeAsString()));
+        EXPECT_EQ(ack.sequence(), inbound.sequence());
+        EXPECT_EQ(ack.bytes(), 0u);
+        EXPECT_EQ(ack.wrs(), 0u);
+    }
 }
 
 TEST_F(NativeReadSessionTest, NativeControlRoundTrip)

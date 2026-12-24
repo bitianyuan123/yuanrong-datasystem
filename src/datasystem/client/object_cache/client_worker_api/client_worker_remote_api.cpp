@@ -622,11 +622,22 @@ Status ClientWorkerRemoteApi::Publish(const std::shared_ptr<ObjectBufferInfo> &b
                                       const std::unordered_set<std::string> &nestedKeys, uint32_t ttlSecond,
                                       int existence)
 {
+    return PublishWithGrant(bufferInfo, isShm, isSeal, nestedKeys, ttlSecond, existence, nullptr, nullptr);
+}
+
+Status ClientWorkerRemoteApi::PublishWithGrant(const std::shared_ptr<ObjectBufferInfo> &bufferInfo, bool isShm,
+                                               bool isSeal, const std::unordered_set<std::string> &nestedKeys,
+                                               uint32_t ttlSecond, int existence,
+                                               const NativeReadRequestPb *request, NativeReadReplyPb *reply)
+{
     METRIC_TIMER(metrics::KvMetricId::CLIENT_RPC_PUBLISH_LATENCY);
     auto config = GetClientLatencyTraceConfig();
     const bool traceEnabled = ShouldCollectLatencyTrace(config);
     PublishReqPb req;
     RETURN_IF_NOT_OK(PreparePublishReq(bufferInfo, isSeal, nestedKeys, ttlSecond, existence, req));
+    if (request) {
+        *req.mutable_commit_grant() = *request;
+    }
     std::vector<MemView> payloads;
     UrmaFallbackTcpLimiter::Ticket fallbackTicket;
     if (!isShm && !bufferInfo->ubDataSentByMemoryCopy) {
@@ -668,6 +679,9 @@ Status ClientWorkerRemoteApi::Publish(const std::shared_ptr<ObjectBufferInfo> &b
         MergeDecodedPhasesToTrace(phases, rsp.latency_tick_dropped_count());
     }
     RETURN_IF_NOT_OK_PRINT_ERROR_MSG(status, "Send Publish request error");
+    if (reply && rsp.has_commit_grant()) {
+        reply->Swap(rsp.mutable_commit_grant());
+    }
 
     if (!isShm && !bufferInfo->ubDataSentByMemoryCopy) {
         METRIC_ADD(metrics::KvMetricId::CLIENT_PUT_TCP_WRITE_TOTAL_BYTES, bufferInfo->dataSize);

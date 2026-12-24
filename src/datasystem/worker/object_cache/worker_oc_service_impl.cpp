@@ -288,6 +288,7 @@ void WorkerOCServiceImpl::InitServiceImpl()
     getProc_ =
         std::make_shared<WorkerOcServiceGetImpl>(param, clusterManager_, etcdStore_, memCpyThreadPool_, threadPool_,
                                                  akSkManager_, localAddress_, migrateRateController_);
+    publishProc_->SetNativeReadExports(getProc_->NativeReadExports());
 
     deleteProc_ =
         std::make_shared<WorkerOcServiceDeleteImpl>(param, clusterManager_, akSkManager_, localAddress_, getProc_);
