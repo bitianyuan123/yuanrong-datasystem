@@ -15,6 +15,7 @@
  * Description: Defines the worker service processing main class.
  */
 #include "datasystem/worker/object_cache/worker_oc_service_impl.h"
+#include "datasystem/worker/object_cache/packed_read_cleanup.h"
 
 #include <algorithm>
 #include <atomic>
@@ -123,6 +124,7 @@ DS_DEFINE_uint32_dynamic(client_reconnect_wait_s, 10, "Client reconnect wait sec
 DS_DEFINE_validator(client_reconnect_wait_s, &Validator::ValidateUint32);
 DS_DEFINE_bool(enable_reconciliation, false, "Whether to enable reconciliation, default is false");
 DS_DECLARE_string(l2_cache_type);
+DS_DECLARE_uint64(hisparse_worker_read_lease_bytes);
 DS_DECLARE_uint32(data_migrate_rate_limit_mb);
 DS_DECLARE_uint32(max_client_num);
 DS_DECLARE_string(worker_address);
@@ -2107,11 +2109,64 @@ Status WorkerOCServiceImpl::QueryAndGet(
     return queryAndGetProc_->QueryAndGet(serverApi);
 }
 
+namespace {
+void ScheduleReadRetirement(ThreadPool *gc, const std::shared_ptr<WorkerOcServiceGetImpl> &service,
+                            const std::shared_ptr<std::atomic_bool> &stopping, const ClientKey &id,
+                            const std::weak_ptr<ClientInfo> &original)
+{
+    if (!gc || !service || stopping->load()) {
+        LOG(WARNING) << "Worker READ cleanup unavailable for client " << id;
+        return;
+    }
+    gc->Execute([service, stopping, id, original] {
+        using packed::CleanupResult;
+        auto current = [&] { return ClientManager::Instance().GetClientInfo(id); };
+        auto stop = [&] { return stopping->load(); };
+        auto delay = [](std::chrono::milliseconds duration) { std::this_thread::sleep_for(duration); };
+        unsigned attempts = 0;
+        Status rc;
+        auto retire = [&] {
+            ++attempts;
+            ScopedRequestContext context;
+            constexpr int64_t timeoutMs = 500;
+            ApiDeadlineGuard deadline(timeoutMs);
+            GetRequestContext()->reqTimeoutDuration.Init(timeoutMs);
+            rc = service->RetireDisconnectedClient(id.ToString());
+            if (rc.IsOk()) {
+                return CleanupResult::DRAINED;
+            }
+            switch (rc.GetCode()) {
+                case K_TRY_AGAIN:
+                case K_RPC_CANCELLED:
+                case K_RPC_DEADLINE_EXCEEDED:
+                case K_RPC_UNAVAILABLE:
+                case K_URMA_NEED_CONNECT:
+                case K_URMA_TRY_AGAIN:
+                    return CleanupResult::RETRY;
+                default:
+                    return CleanupResult::RETAINED;
+            }
+        };
+        const auto result = packed::DrainDisconnected(original, current, retire, stop, delay);
+        if (result != CleanupResult::DRAINED) {
+            const char *reason = result == CleanupResult::REPLACED ? "identity reused"
+                                 : result == CleanupResult::STOPPING ? "worker stopping"
+                                 : result == CleanupResult::EXHAUSTED ? "retry limit" : "retirement refused";
+            LOG(WARNING) << "Worker READ grants may remain pinned, client=" << id << " reason=" << reason
+                         << " attempts=" << attempts << " code=" << static_cast<int>(rc.GetCode());
+        }
+    });
+}
+}  // namespace
+
 Status WorkerOCServiceImpl::RefreshMeta(const ClientKey &clientId)
 {
     LOG(INFO) << "[RefreshMeta] clear memory reference count for client:" << clientId;
     std::shared_ptr<ClientInfo> clientInfo;
     clientInfo = ClientManager::Instance().GetClientInfo(clientId);
+    if (FLAGS_hisparse_worker_read_lease_bytes) {
+        ScheduleReadRetirement(gcThreadPool_.get(), getProc_, exitFlag_, clientId, clientInfo);
+    }
     if (clientInfo == nullptr) {
         LOG(INFO) << FormatString("client id: %s not exist", clientId);
         return Status::OK();

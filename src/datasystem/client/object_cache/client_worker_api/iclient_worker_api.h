@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "datasystem/client/object_cache/client_worker_api/packed_read_mode.h"
 #include "datasystem/client/worker_api/client_worker_common_api.h"
 #include "datasystem/client/worker_api/listen_worker.h"
 #include "datasystem/client/mmap_manager/mmap_manager.h"
@@ -120,6 +121,7 @@ struct GetParam {
     int32_t requestTimeoutMs = 0;  // Optional per-call RPC budget; 0 uses the configured business timeout.
     int32_t hixlPhysicalDevice = -1;
     bool packedIntervals = false;
+    PackedReadMode packedReadMode = PackedReadMode::ORDINARY;
 };
 
 struct PiplnRh2dParam {

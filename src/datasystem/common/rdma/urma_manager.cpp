@@ -3187,6 +3187,16 @@ Status UrmaManager::UrmaRead(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &l
                              const uint64_t &localSegSize, const uint64_t &localObjectAddress, const uint64_t &dataSize,
                              const uint64_t &metaDataSize, std::vector<uint64_t> &keys)
 {
+    return ReadFromWorkerEpoch(urmaInfo, localSegAddress, localSegSize, localObjectAddress, dataSize, metaDataSize,
+                               keys, {});
+}
+
+Status UrmaManager::ReadFromWorkerEpoch(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localSegAddress,
+                                        const uint64_t &localSegSize, const uint64_t &localObjectAddress,
+                                        const uint64_t &dataSize, const uint64_t &metaDataSize,
+                                        std::vector<uint64_t> &keys, const std::string &expectedInstance,
+                                        bool *attempted)
+{
     keys.clear();
     if (dataSize == 0) {
         return Status::OK();
@@ -3209,6 +3219,10 @@ Status UrmaManager::UrmaRead(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &l
     constAccessor.release();
     l.unlock();
     CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(connection != nullptr, K_RUNTIME_ERROR, "Urma connection is null");
+    CHECK_FAIL_RETURN_STATUS(expectedInstance.empty() || (urmaInfo.client_id().empty()
+                                 && connection->GetUrmaJfrInfo().clientId.empty()
+                                 && connection->GetUrmaJfrInfo().uniqueInstanceId == expectedInstance),
+                             K_URMA_NEED_CONNECT, "Worker READ connection epoch changed");
     UrmaRemoteSegmentMap::const_accessor remoteSegAccessor;
     RETURN_IF_NOT_OK(connection->GetRemoteSeg(segVa, remoteSegAccessor));
 
@@ -3266,6 +3280,9 @@ Status UrmaManager::UrmaRead(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &l
         }
         event->SetDstChipId(static_cast<uint8_t>(urmaInfo.chip_id()));
         laneLease->AddWr();
+        if (attempted) {
+            *attempted = true;
+        }
         urma_status_t ret = PostJettyRw(
             jetty, URMA_OPC_READ, targetJetty, remoteSegAccessor->second->Raw(), localSegAccessor->second->Raw(),
             segVa + urmaInfo.seg_data_offset() + readOffset, localObjectAddress + metaDataSize + readOffset, readSize,

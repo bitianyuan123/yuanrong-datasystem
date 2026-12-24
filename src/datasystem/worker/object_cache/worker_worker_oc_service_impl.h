@@ -34,6 +34,9 @@
 
 namespace datasystem {
 namespace object_cache {
+namespace packed {
+struct ReadOwner;
+}
 class WorkerOCServiceImpl;
 class LocalHixlSources;
 struct GetObjEntryParams;
@@ -62,6 +65,11 @@ public:
      * @return Status of the call.
      */
     Status Init() override;
+
+    void EnableAuthenticatedWorkerRead()
+    {
+        authenticatedWorkerRead_ = true;
+    }
 
     /**
      * @brief Get object data from remote worker and load data from disk if necessary.
@@ -138,6 +146,10 @@ public:
     Status NotifyRemoteGet(const NotifyRemoteGetReqPb &req, NotifyRemoteGetRspPb &rsp) override;
 
 private:
+    bool authenticatedWorkerRead_ = false;
+    std::shared_ptr<packed::ReadOwner> readOwner_;
+    Status ManagePackedLeases(const BatchGetObjectRemoteReqPb &req, BatchGetObjectRemoteRspPb &rsp);
+
     Status ReadPackedSources(const BatchGetObjectRemoteReqPb &req, BatchGetObjectRemoteRspPb &rsp,
                              std::vector<RpcMessage> &payload, bool &pending);
 

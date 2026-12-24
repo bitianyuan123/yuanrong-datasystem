@@ -53,12 +53,15 @@ using QueryMetaMap = std::unordered_map<std::string, master::QueryMetaInfoPb>;
 
 class IntervalOwnerTable;
 namespace packed {
+struct ReadConsumer;
 struct Group;
 }
 
 class WorkerOcServiceGetImpl : public WorkerOcServiceCrudCommonApi,
                                public std::enable_shared_from_this<WorkerOcServiceGetImpl> {
 public:
+    Status RetireDisconnectedClient(const std::string &client);
+
     WorkerOcServiceGetImpl(WorkerOcServiceCrudParam &initParam, std::shared_ptr<ThreadPool> memCpyThreadPool,
                            std::shared_ptr<ThreadPool> threadPool,
                            std::shared_ptr<const worker::RequestAuthenticator> requestAuthenticator,
@@ -266,6 +269,13 @@ private:
                      std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> api);
     Status LoadPacked(const GetReqPb &req, const std::vector<std::string> &keys,
                       const std::vector<packed::Group> &groups, std::vector<RpcMessage> &output, bool allowHints);
+    Status LeaseRpc(const std::string &address, BatchGetObjectRemoteReqPb &batch,
+                    BatchGetObjectRemoteRspPb &rsp, bool &refused);
+    Status RetirePacked(const GetReqPb &req, const std::vector<std::string> &keys);
+    Status FetchLeased(const std::string &client, const std::string &address,
+                       const BatchGetObjectRemoteReqPb &batch,
+                       const std::vector<std::shared_ptr<const master::QueryMetaInfoPb>> &metadata,
+                       std::vector<RpcMessage> &out, bool &rejected);
     Status FetchPacked(const std::string &address, BatchGetObjectRemoteReqPb &batch, std::vector<RpcMessage> &out,
                        bool &rejected);
 
@@ -1234,6 +1244,7 @@ private:
     std::unique_ptr<AsyncUpdateLocationManager> asyncUpdateLocationManager_{ nullptr };
 
     TbbTransportStubTable tarnsportApiTable_;
+    std::shared_ptr<packed::ReadConsumer> readConsumer_;
     std::shared_ptr<IntervalOwnerTable> ownerHints_;
 };
 

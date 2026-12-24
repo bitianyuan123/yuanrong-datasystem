@@ -332,6 +332,13 @@ public:
     Status ReadPackedIntervals(const std::vector<ReadRangeParam> &intervals,
                                std::vector<Optional<Buffer>> &buffers);
 
+    Status ReadWorkerIntervals(const std::vector<ReadRangeParam> &intervals,
+                               std::vector<Optional<Buffer>> &buffers);
+
+    Status PrepareWorkerIntervals(const std::vector<std::string> &keys);
+
+    Status ReleaseWorkerIntervals(const std::vector<std::string> &keys);
+
     /**
      * @brief Invoke worker client to get an object.
      * @param[in] objectKeys The vector of the object key.
@@ -724,6 +731,9 @@ public:
     Status SetWorkerHealthCallback(std::function<void(const Status &)> callback, uint32_t intervalMs);
 
 private:
+    Status ReadPackedBatch(const std::vector<ReadRangeParam> &intervals, std::vector<Optional<Buffer>> &buffers,
+                           PackedReadMode mode, const std::vector<std::string> &controlKeys = {});
+
     Status BuildSetRouteContext(const HostPort &worker, SetRouteContext &routeContext);
     std::vector<HostPort> MergeWriteTargetExclusions(const std::vector<HostPort> &excludedWorkers) const;
 

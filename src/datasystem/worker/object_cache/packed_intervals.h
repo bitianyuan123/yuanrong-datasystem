@@ -126,7 +126,7 @@ struct Source {
 };
 
 inline Status Pin(const std::shared_ptr<SafeObjType> &entry, const Group &group, uint64_t version, bool latch,
-                  Source &source)
+                  Source &source, bool retry = true)
 {
     CHECK_FAIL_RETURN_STATUS(entry, K_WORKER_PULL_OBJECT_NOT_FOUND, "Packed source not resident");
     RETURN_IF_NOT_OK(entry->TryRLock());
@@ -146,7 +146,7 @@ inline Status Pin(const std::shared_ptr<SafeObjType> &entry, const Group &group,
                              K_INVALID, "Packed source outside allocation");
     source.guard = std::make_shared<ShmGuard>(source.unit, object->GetDataSize(), source.meta);
     if (latch) {
-        RETURN_IF_NOT_OK(source.guard->TryRLatch());
+        RETURN_IF_NOT_OK(source.guard->TryRLatch(retry));
     }
     return Status::OK();
 }

@@ -273,6 +273,7 @@ ds_cc_library(
         "worker_self_port_health.h",
     ],
     deps = [
+        ":packed_read_cleanup",
         "//src/datasystem/worker/object_cache/service:worker_oc_service_append_impl",
         "//src/datasystem/cluster:remote_ub_port_health_verifier",
         "//src/datasystem/cluster:cluster_topology_scope",
@@ -817,6 +818,7 @@ ds_cc_library(
     hdrs = [
         "packed_gather.h",
         "packed_intervals.h",
+        "packed_read_lease.h",
         "packed_multirail.h",
     ],
     deps = [
@@ -826,4 +828,10 @@ ds_cc_library(
         ":object_kv",
         "//src/datasystem/common/object_cache:shm_guard",
     ],
+)
+
+
+ds_cc_library(
+    name = "packed_read_cleanup",
+    hdrs = ["packed_read_cleanup.h"],
 )

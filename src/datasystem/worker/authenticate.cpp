@@ -104,6 +104,7 @@ struct RpcAuthMethod {
     const google::protobuf::FieldDescriptor *clientId = nullptr;
     const google::protobuf::FieldDescriptor *tenantId = nullptr;
     const google::protobuf::FieldDescriptor *routed = nullptr;
+    const google::protobuf::FieldDescriptor *workerReadMode = nullptr;
     bool sessionTenantOnly = false;
     bool requestTenantOnly = false;
 };
@@ -138,6 +139,11 @@ Status AuthenticateRpc(const RpcAuthMethod &method, AkSkManager &manager, brpc::
     if (method.policy == RpcAuthPolicy::DIRECT || method.policy == RpcAuthPolicy::SYSTEM) {
         const bool authEnabled = method.policy == RpcAuthPolicy::DIRECT ? manager.ServerAuthEnabled()
                                                                        : manager.SystemAuthEnabled();
+        if (method.workerReadMode && request.GetReflection()->GetUInt32(request, method.workerReadMode)) {
+            CHECK_FAIL_RETURN_STATUS(manager.SystemAuthEnabled() && proof && !manager.IsTenantAk(proof->accessKey),
+                                     K_NOT_AUTHORIZED, "Worker READ requires a system key");
+            return VerifyRpcRequest(manager, proof);
+        }
         return authEnabled ? VerifyRpcRequest(manager, proof) : Status::OK();
     }
     const auto *reflection = request.GetReflection();
@@ -205,6 +211,9 @@ Status CreateRpcAuthenticator(const google::protobuf::ServiceDescriptor &service
             entry.clientId = type->FindFieldByName("client_id");
             entry.tenantId = type->FindFieldByName("tenant_id");
             entry.routed = type->FindFieldByName("is_routed");
+            if (name == "BatchGetObjectRemote") {
+                entry.workerReadMode = type->FindFieldByName("packed_lease_mode");
+            }
             entry.sessionTenantOnly = name == "Heartbeat" || name == "DisconnectClient" || name == "ReconcileShmRef";
             entry.requestTenantOnly = service.name() == "WorkerService"
                                       && (name == "RegisterClient" || name == "GetSocketPath");

@@ -185,7 +185,7 @@ class _PackedIntervalBuffers(_IntervalBuffers):
 _PACKED_MEMORY_KEY = re.compile(r"hs1\.[0-9a-f]{64}\.m\.data[23]\.[0-9a-f]{64}\.([1-9][0-9]{0,19})\.[0-9a-f]{64}")
 
 
-def _read_packed_intervals(client, groups):
+def _read_packed_intervals(client, groups, *, worker_read=False):
     batch = []
     total = 0
     for key, ranges in groups.items():
@@ -203,13 +203,14 @@ def _read_packed_intervals(client, groups):
             batch.append((key, offset, size))
     if len(batch) > 10000 or total > 64 * 1024 * 1024:
         raise ValueError("Packed Get exceeds 10000 intervals or 64 MiB")
-    status, buffers = client.ReadPackedIntervals(batch)
+    status, buffers = client.ReadWorkerIntervals(batch) if worker_read else client.ReadPackedIntervals(batch)
     if status.is_error():
         raise RuntimeError(status.to_string())
     if len(buffers) != len(groups):
         raise RuntimeError("Unexpected packed interval result count")
     result = _PackedIntervalBuffers([None] * len(batch))
     result.native_calls = 1
+    result.worker_read = worker_read
     for ranges, buffer in zip(groups.values(), buffers):
         cursor = 0
         for _, size, index in ranges:
@@ -718,6 +719,38 @@ class KVClient:
         self._packed_intervals = enabled
         self._packed_singletons = singletons
 
+    def supports_worker_read(self) -> bool:
+        """Check the local binding. Both workers must separately enable and acknowledge READ."""
+        return self.supports_read_intervals() and all(
+            callable(getattr(self._client, name, None)) for name in ("ReadWorkerIntervals", "ReleaseWorkerIntervals"))
+
+    def read_worker_intervals(self, intervals) -> List[ReadOnlyBuffer]:
+        """Force native worker READ, including singleton keys. Retire attempted keys even on errors."""
+        if not self.supports_worker_read():
+            raise RuntimeError("Worker READ requires a matching native SDK and local worker route")
+        return self._intervals(intervals, worker_read=True)
+
+    def prepare_worker_intervals(self, keys):
+        """Acquire physical pins without moving payloads. Retire all attempted keys after use."""
+        if not callable(getattr(self._client, "PrepareWorkerIntervals", None)):
+            raise RuntimeError("Worker READ preauthorization unavailable")
+        self._control_worker_intervals(keys, self._client.PrepareWorkerIntervals)
+
+    def release_worker_intervals(self, keys):
+        """Retire the calling client's worker pins. Returned local buffers remain independently valid."""
+        self._control_worker_intervals(keys, getattr(self._client, "ReleaseWorkerIntervals", None))
+
+    def _control_worker_intervals(self, keys, operation):
+        if not self.supports_worker_read():
+            raise RuntimeError("Worker READ unavailable")
+        keys = list(dict.fromkeys(keys))
+        if any(not isinstance(k, str) or not _PACKED_MEMORY_KEY.fullmatch(k) for k in keys):
+            raise ValueError("Expected data2 or data3 memory keys")
+        for first in range(0, len(keys), 10000):
+            status = operation(keys[first:first + 10000])
+            if status.is_error():
+                raise RuntimeError(status.to_string())
+
     def read_intervals(self, intervals) -> List[ReadOnlyBuffer]:
         """Read exact (key, offset, size) byte ranges in order from immutable objects.
 
@@ -728,9 +761,12 @@ class KVClient:
         The result exposes native_calls, excluding internal retries and RPC splits.
         A missing object or truncated interval fails the whole operation.
         """
+        return self._intervals(intervals, worker_read=False)
+
+    def _intervals(self, intervals, *, worker_read):
         if not self.supports_read_intervals():
             raise RuntimeError("Interval reads require a compatible native client and local worker route")
-        packed = self.packed_intervals
+        packed = worker_read or self.packed_intervals
         rounds = []
         occurrences = {}
         groups = {}
@@ -749,8 +785,8 @@ class KVClient:
             rounds[number].append((index, (key, offset, size)))
 
         if packed:
-            if groups and (self.packed_singletons or any(len(group) > 1 for group in groups.values())):
-                return _read_packed_intervals(self._client, groups)
+            if groups and (worker_read or self.packed_singletons or any(len(group) > 1 for group in groups.values())):
+                return _read_packed_intervals(self._client, groups, worker_read=worker_read)
             rounds = [[(index, (key, offset, size)) for key, ((offset, size, index),) in groups.items()]]
             result = _PackedIntervalBuffers([None] * len(groups))
         else:

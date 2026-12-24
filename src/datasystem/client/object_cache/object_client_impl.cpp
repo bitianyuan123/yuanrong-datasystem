@@ -3340,14 +3340,14 @@ Status ObjectClientImpl::Get(const std::vector<std::string> &objectKeys, int64_t
 
 namespace {
 Status BuildPackedRead(const std::vector<ReadRangeParam> &intervals, std::vector<std::string> &keys,
-                       std::vector<uint64_t> &sizes)
+                       std::vector<uint64_t> &sizes, uint64_t &total)
 {
     constexpr size_t maxPerKey = 256;
     constexpr uint64_t maxBytes = 64 * 1024 * 1024;
     CHECK_FAIL_RETURN_STATUS(!intervals.empty() && Validator::IsBatchSizeUnderLimit(intervals.size()), K_INVALID,
                              "Invalid packed interval count");
     std::unordered_set<std::string> seen;
-    uint64_t total = 0;
+    total = 0;
     uint64_t end = 0;
     size_t count = 0;
     for (const auto &part : intervals) {
@@ -3370,12 +3370,18 @@ Status BuildPackedRead(const std::vector<ReadRangeParam> &intervals, std::vector
 }
 
 Status CheckPackedReply(const GetRspPb &rsp, const std::vector<RpcMessage> &payloads,
-                        const std::vector<std::string> &keys, const std::vector<uint64_t> &sizes)
+                        const std::vector<std::string> &keys, const std::vector<uint64_t> &sizes,
+                        PackedReadMode mode, uint64_t requestedBytes)
 {
-    constexpr uint32_t packedVersion = 1;
     RETURN_IF_NOT_OK(Status(static_cast<StatusCode>(rsp.last_rc().error_code()), rsp.last_rc().error_msg()));
-    CHECK_FAIL_RETURN_STATUS(rsp.read_interval_version() == packedVersion, K_NOT_SUPPORTED,
-                             "Worker did not acknowledge packed interval protocol v1");
+    CHECK_FAIL_RETURN_STATUS(PackedReadAckMatches(mode, requestedBytes, rsp.read_interval_version(),
+                                                  rsp.packed_read_mode(), rsp.packed_read_bytes()),
+                             K_NOT_SUPPORTED, "Worker did not acknowledge the requested packed interval operation");
+    if (PackedReadControl(mode)) {
+        CHECK_FAIL_RETURN_STATUS(rsp.objects_size() == 0 && rsp.payload_info_size() == 0 && payloads.empty(),
+                                 K_RUNTIME_ERROR, "Unexpected payload during Worker READ control");
+        return Status::OK();
+    }
     CHECK_FAIL_RETURN_STATUS(rsp.objects_size() == 0 && static_cast<size_t>(rsp.payload_info_size()) == keys.size(),
                              K_RUNTIME_ERROR, "Incomplete packed interval response");
     std::vector<bool> used(payloads.size());
@@ -3403,14 +3409,47 @@ Status CheckPackedReply(const GetRspPb &rsp, const std::vector<RpcMessage> &payl
 Status ObjectClientImpl::ReadPackedIntervals(const std::vector<ReadRangeParam> &intervals,
                                              std::vector<Optional<Buffer>> &buffers)
 {
+    return ReadPackedBatch(intervals, buffers, PackedReadMode::ORDINARY);
+}
+
+Status ObjectClientImpl::ReadWorkerIntervals(const std::vector<ReadRangeParam> &intervals,
+                                             std::vector<Optional<Buffer>> &buffers)
+{
+    return ReadPackedBatch(intervals, buffers, PackedReadMode::WORKER_READ);
+}
+
+Status ObjectClientImpl::PrepareWorkerIntervals(const std::vector<std::string> &keys)
+{
+    std::vector<Optional<Buffer>> ignored;
+    return ReadPackedBatch({}, ignored, PackedReadMode::PREPARE, keys);
+}
+
+Status ObjectClientImpl::ReleaseWorkerIntervals(const std::vector<std::string> &keys)
+{
+    std::vector<Optional<Buffer>> ignored;
+    return ReadPackedBatch({}, ignored, PackedReadMode::RELEASE, keys);
+}
+
+Status ObjectClientImpl::ReadPackedBatch(const std::vector<ReadRangeParam> &intervals,
+                                         std::vector<Optional<Buffer>> &buffers, PackedReadMode mode,
+                                         const std::vector<std::string> &controlKeys)
+{
     PerfPoint perfPoint(PerfKey::CLIENT_GET_OBJECT);
     buffers.clear();
     RETURN_IF_NOT_OK(IsClientReady());
     AccessTransportTracker::Reset();
     CHECK_FAIL_RETURN_STATUS(enableLocalCache_, K_NOT_SUPPORTED, "Packed intervals require a local worker route");
-    std::vector<std::string> keys;
+    const bool control = PackedReadControl(mode);
+    std::vector<std::string> readKeys;
     std::vector<uint64_t> sizes;
-    RETURN_IF_NOT_OK(BuildPackedRead(intervals, keys, sizes));
+    uint64_t requestedBytes = 0;
+    if (control) {
+        CHECK_FAIL_RETURN_STATUS(!controlKeys.empty() && Validator::IsBatchSizeUnderLimit(controlKeys.size()), K_INVALID,
+                                 "Invalid Worker READ control key count");
+    } else {
+        RETURN_IF_NOT_OK(BuildPackedRead(intervals, readKeys, sizes, requestedBytes));
+    }
+    const auto &keys = control ? controlKeys : readKeys;
     RETURN_IF_NOT_OK(CheckValidObjectKeyVector(keys));
     RETURN_IF_NOT_OK(CheckLocalUbNodeAdmission());
     ApiDeadlineGuard deadlineGuard(requestTimeoutMs_);
@@ -3419,11 +3458,16 @@ Status ObjectClientImpl::ReadPackedIntervals(const std::vector<ReadRangeParam> &
     RETURN_IF_NOT_OK(GetAvailableWorkerApi(workerApi, raii));
     GetParam params{ .objectKeys = keys, .subTimeoutMs = 0, .readParams = intervals, .queryL2Cache = false };
     params.packedIntervals = true;
+    params.packedReadMode = mode;
     GetRspPb rsp;
     std::vector<RpcMessage> payloads;
     uint32_t version = 0;
     RETURN_IF_NOT_OK(workerApi->Get(params, version, rsp, payloads));
-    RETURN_IF_NOT_OK(CheckPackedReply(rsp, payloads, keys, sizes));
+    RETURN_IF_NOT_OK(CheckPackedReply(rsp, payloads, keys, sizes, mode, requestedBytes));
+    if (control) {
+        perfPoint.Record();
+        return Status::OK();
+    }
     std::vector<Optional<Buffer>> result;
     result.reserve(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {

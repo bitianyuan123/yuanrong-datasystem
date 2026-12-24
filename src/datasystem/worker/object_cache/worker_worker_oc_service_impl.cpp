@@ -15,6 +15,7 @@
  * Description: Defines the worker worker service processing main class.
  */
 #include "datasystem/worker/object_cache/packed_intervals.h"
+#include "datasystem/worker/object_cache/packed_read_lease.h"
 #include "datasystem/worker/object_cache/packed_multirail.h"
 #include <atomic>
 #include "datasystem/common/flags/flags.h"
@@ -76,6 +77,8 @@
 #include "datasystem/worker/object_cache/worker_worker_oc_gather_layout.h"
 #include "datasystem/worker/object_cache/worker_worker_peer_state_codec.h"
 
+DS_DECLARE_uint64(hisparse_worker_read_lease_bytes);
+DS_DECLARE_uint32(hisparse_worker_read_lease_entries);
 DS_DEFINE_uint32(hisparse_packed_stripe_bytes, 8192, "Minimum packed bytes to stripe on independent UDMA devices.");
 DS_DEFINE_uint32(hisparse_packed_sge, 13, "Maximum local SGE per packed URMA WRITE (1..13).");
 DS_DEFINE_uint32(hisparse_packed_chain, 20, "Maximum WRITE requests per packed URMA post (1..32, up to 256 SGE).");
@@ -257,6 +260,141 @@ void LogBatchGetObjectRemoteFinish(const LatencyTraceConfig &config, const Batch
 }
 }  // namespace
 
+namespace packed {
+struct PhysicalPin {
+    std::string key;
+    std::string readerEpoch;
+    uint64_t serial = 0;
+    Source source;
+    uint64_t charge = 0;
+};
+
+struct ReadOwner {
+    std::mutex transaction;
+    ReadLedger<PhysicalPin> pins;
+    std::map<std::string, std::pair<std::string, RetiredSerials>> retired;
+};
+}  // namespace packed
+
+Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteReqPb &req,
+                                                     BatchGetObjectRemoteRspPb &rsp)
+{
+#ifndef USE_URMA
+    (void)req;
+    (void)rsp;
+    RETURN_STATUS(K_NOT_SUPPORTED, "Worker READ requires URMA");
+#else
+    using namespace packed;
+    const bool acquire = req.packed_lease_mode() == ACQUIRE_READ;
+    const auto &peer = req.packed_lease_peer();
+    const int count = req.requests_size();
+    CHECK_FAIL_RETURN_STATUS(authenticatedWorkerRead_ && IsUrmaEnabled() && IsRegisterWholeArenaEnabled()
+                                 && readOwner_ && FLAGS_hisparse_worker_read_lease_bytes,
+                             K_NOT_SUPPORTED, "Worker READ requires authenticated Workers and registered arenas");
+    CHECK_FAIL_RETURN_STATUS((acquire || req.packed_lease_mode() == RELEASE_READ)
+                                 && count > 0 && count <= MAX_RANGES && count == req.read_interval_counts_size()
+                                 && count == req.packed_lease_tokens_size() && count == req.packed_lease_serials_size()
+                                 && !req.interval_offsets_size()
+                                 && !req.interval_sizes_size() && !req.packed_rail_count() && req.comm_id().empty()
+                                 && !req.urma_instance_id().empty() && !peer.empty() && peer != localAddress_.ToString(),
+                             K_INVALID, "Invalid Worker read lease operation");
+    cluster::MemberEndpoint endpoint;
+    RETURN_IF_NOT_OK(membership_.ResolveByAddress(peer, endpoint));
+    CHECK_FAIL_RETURN_STATUS(!endpoint.identity.id.empty(), K_INVALID, "Reader is not a cluster member");
+
+    std::string instance;
+    RETURN_IF_NOT_OK(GetLocalTransportInstanceId(instance));
+    CHECK_FAIL_RETURN_STATUS(!instance.empty() && (req.packed_owner_epoch().empty()
+                                 || req.packed_owner_epoch() == instance), K_INVALID, "Owner epoch changed");
+
+    std::lock_guard<std::mutex> transaction(readOwner_->transaction);
+    RETURN_IF_NOT_OK(UrmaManager::Instance().CheckUrmaConnectionStable(peer, req.urma_instance_id()));
+    auto &sessions = readOwner_->retired;
+    CHECK_FAIL_RETURN_STATUS(sessions.count(peer) || sessions.size() < FLAGS_hisparse_worker_read_lease_entries,
+                             K_OUT_OF_MEMORY, "Worker READ peer budget exhausted");
+    auto &session = sessions[peer];
+    if (session.first != req.urma_instance_id()) {
+        session = { req.urma_instance_id(), RetiredSerials{} };
+    }
+    auto &pins = readOwner_->pins;
+    using Item = std::pair<ReadLedger<PhysicalPin>::Key, std::shared_ptr<PhysicalPin>>;
+    std::vector<Item> changes;
+    changes.reserve(count);
+    bool accepted = false;
+    Raii cancel([&] {
+        if (acquire && !accepted) {
+            for (const auto &change : changes) {
+                pins.Erase(change.first, change.second);
+            }
+        }
+    });
+    std::unordered_set<std::string_view> names;
+    std::unordered_set<std::string_view> tokens;
+    for (int i = 0; i < count; ++i) {
+        const auto &item = req.requests(i);
+        const auto &token = req.packed_lease_tokens(i);
+        const auto serial = req.packed_lease_serials(i);
+        CHECK_FAIL_RETURN_STATUS(serial, K_INVALID, "Missing read lease serial");
+        CHECK_FAIL_RETURN_STATUS(!req.read_interval_counts(i) && item.version() && item.read_size() == 1
+                                     && item.read_offset() == item.data_size() && item.comm_id().empty()
+                                     && !item.has_ucp_info() && !item.has_urma_info()
+                                     && IsIndexedMemoryObject(item.object_key(), item.data_size())
+                                     && names.insert(item.object_key()).second && !token.empty() && token.size() <= 64
+                                     && tokens.insert(token).second,
+                                 K_INVALID, "Invalid Worker read lease descriptor");
+        ReadLedger<PhysicalPin>::Key id{ peer, token };
+        auto pin = pins.Find(id);
+        CHECK_FAIL_RETURN_STATUS(!pin || (pin->key == item.object_key() && pin->source.version == item.version()
+                                             && pin->serial == serial && pin->readerEpoch == req.urma_instance_id()),
+                                 K_INVALID, "Wrong read lease identity");
+        if (!acquire) {
+            if (pin) {
+                changes.emplace_back(id, pin);
+            }
+            continue;
+        }
+        if (!pin) {
+            CHECK_FAIL_RETURN_STATUS(!session.second.Contains(serial), K_TRY_AGAIN, "Retired Worker read serial");
+            pin = std::make_shared<PhysicalPin>();
+            pin->serial = serial;
+            pin->key = item.object_key();
+            pin->readerEpoch = req.urma_instance_id();
+            const Group group{ 0, 0, 0, item.data_size() };
+            auto object = ocClientWorkerSvc_->objectTable_->FindIfPresent(pin->key);
+            RETURN_IF_NOT_OK(Pin(object, group, item.version(), WorkerOcServiceCrudCommonApi::ShmEnable(),
+                                 pin->source, false));
+            const auto &allocation = pin->source.unit->GetBackingAllocation();
+            pin->charge = allocation.size;
+            changes.emplace_back(id, pin);
+            CHECK_FAIL_RETURN_STATUS(pins.Insert(id, pin, FLAGS_hisparse_worker_read_lease_bytes,
+                                                  FLAGS_hisparse_worker_read_lease_entries, &allocation),
+                                     K_OUT_OF_MEMORY, "Physical read lease budget exhausted");
+        }
+        auto &unit = pin->source.unit;
+        GetObjectRemoteReqPb location;
+        RETURN_IF_NOT_OK(FillRequestUrmaInfo(localAddress_, unit->GetPointer(), unit->GetOffset(), pin->source.meta,
+                                            location, unit->GetNumaId()));
+        *rsp.add_packed_lease_sources() = location.urma_info();
+        rsp.add_packed_lease_tokens(token);
+    }
+    if (!acquire) {
+        for (auto serial : req.packed_lease_serials()) {
+            session.second.Mark(serial);
+        }
+        for (const auto &change : changes) {
+            pins.Erase(change.first, change.second);
+        }
+    }
+    rsp.set_read_interval_version(packed::VERSION);
+    rsp.set_packed_lease_mode(req.packed_lease_mode());
+    rsp.set_packed_owner_epoch(instance);
+    accepted = true;
+    VLOG(1) << "HiSparse Worker READ operation=" << req.packed_lease_mode() << " keys=" << count
+            << " changed=" << changes.size();
+    return Status::OK();
+#endif
+}
+
 WorkerWorkerOCServiceImpl::WorkerWorkerOCServiceImpl(
     std::shared_ptr<datasystem::object_cache::WorkerOCServiceImpl> clientSvc,
     const cluster::MembershipEndpointView &membership, CoordinationAvailabilityProvider coordinationAvailable,
@@ -277,6 +415,9 @@ WorkerWorkerOCServiceImpl::~WorkerWorkerOCServiceImpl()
 
 Status WorkerWorkerOCServiceImpl::Init()
 {
+    if (FLAGS_hisparse_worker_read_lease_bytes) {
+        readOwner_ = std::make_shared<packed::ReadOwner>();
+    }
     CHECK_FAIL_RETURN_STATUS(ocClientWorkerSvc_ != nullptr, StatusCode::K_NOT_READY,
                              "ClientWorkerService must be initialized before WorkerWorkerService construction");
     RETURN_IF_EXCEPTION_OCCURS(communicatorThreadPool_ = std::make_shared<ThreadPool>(0, 4, "CommInit"));
@@ -1504,6 +1645,9 @@ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteRe
                                                     BatchGetObjectRemoteRspPb &rsp, std::vector<RpcMessage> &payload,
                                                     bool &pending)
 {
+    if (req.packed_lease_mode()) {
+        return ManagePackedLeases(req, rsp);
+    }
     std::vector<packed::Group> groups;
     RETURN_IF_NOT_OK(packed::Validate(req.requests_size(), req.read_interval_counts(), req.interval_offsets(),
                                       req.interval_sizes(), [&](int i) -> const std::string & {
@@ -1642,7 +1786,7 @@ Status WorkerWorkerOCServiceImpl::BatchGetObjectRemoteImpl(BatchGetObjectRemoteR
                                                            std::vector<HitSource> &stagedHits,
                                                            BatchRh2dContext &batchTransportContext)
 {
-    if (req.read_interval_counts_size()) {
+    if (req.read_interval_counts_size() || req.packed_lease_mode()) {
         CHECK_FAIL_RETURN_STATUS(!req.has_hixl_reader() && !batchTransportContext.IsUrmaTcpFallback(),
                                  K_INVALID, "Packed reads require an explicit supported transport");
         bool pending = false;

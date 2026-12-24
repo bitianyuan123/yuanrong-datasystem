@@ -182,6 +182,54 @@ class TestReadIntervalBatches(unittest.TestCase):
         buffer.GetSize.return_value = len(data)
         return buffer
 
+    def test_worker_read_force_singletons_and_order(self):
+        a, b = self.indexed_key(), self.indexed_key("b").replace(".data2.", ".data3.")
+        native = self.client._client
+        native.ReadWorkerIntervals.return_value = self.status, [self.native_buffer(b"ac"), self.native_buffer(b"z")]
+        result = self.client.read_worker_intervals([(a, 2, 1), (b, 1, 1), (a, 0, 1)])
+        self.assertEqual([bytes(v.immutable_data()) for v in result], [b"c", b"z", b"a"])
+        self.assertIs(result.worker_read, True)
+        native.ReadWorkerIntervals.assert_called_once_with([(a, 0, 1), (a, 2, 1), (b, 1, 1)])
+        self.assertFalse(self.client.packed_intervals)
+        native.ReleaseWorkerIntervals.return_value = self.status
+        self.client.release_worker_intervals([a, b, a])
+        native.ReleaseWorkerIntervals.assert_called_once_with([a, b])
+
+    def test_worker_prepare_without_payload(self):
+        native = self.client._client
+        native.PrepareWorkerIntervals.return_value = self.status
+        key = self.indexed_key()
+        self.client.prepare_worker_intervals([key, key])
+        native.PrepareWorkerIntervals.assert_called_once_with([key])
+        native.ReadWorkerIntervals.assert_not_called()
+        native.ReleaseWorkerIntervals.assert_not_called()
+        native.PrepareWorkerIntervals = None
+        with self.assertRaises(RuntimeError):
+            self.client.prepare_worker_intervals([key])
+
+    def test_worker_read_no_fallback(self):
+        native = self.client._client
+        self.status.is_error.return_value = True
+        native.ReadWorkerIntervals.return_value = self.status, []
+        native.ReleaseWorkerIntervals.return_value = self.status
+        with self.assertRaises(RuntimeError):
+            self.client.read_worker_intervals([(self.indexed_key(), 0, 1)])
+        with self.assertRaises(RuntimeError):
+            self.client.release_worker_intervals([self.indexed_key()])
+        native.ReadPackedIntervals.assert_not_called()
+        native.ReadIntervals.assert_not_called()
+
+    def test_worker_read_local_checks(self):
+        with self.assertRaises(ValueError):
+            self.client.release_worker_intervals(["manifest"])
+        with self.assertRaises(ValueError):
+            self.client.read_worker_intervals([(self.indexed_key(), 15, 2)])
+        self.client._client.ReadWorkerIntervals.assert_not_called()
+        self.client._client.ReleaseWorkerIntervals = None
+        self.assertFalse(self.client.supports_worker_read())
+        with self.assertRaises(RuntimeError):
+            self.client.read_worker_intervals([(self.indexed_key(), 0, 1)])
+
     def test_packed_multiple_keys_mixed_shapes_and_owner_lifetime(self):
         self.assertFalse(self.client.packed_intervals)
         self.client.set_packed_intervals(True)

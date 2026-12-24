@@ -658,6 +658,9 @@ Status WorkerOCServer::InitWorkerWorkerOCService()
             RETURN_IF_NOT_OK(RegisterRpcAuthService(
                 *rpcServer_, *brpcWorkerWorkerOcAdapter_, *WorkerWorkerOCServiceAuth::descriptor(),
                 akSkManager_, rpcAuthServices_));
+            if (akSkManager_->SystemAuthEnabled()) {
+                objCacheWorkerWkSvc_->EnableAuthenticatedWorkerRead();
+            }
         } else {
             RETURN_IF_NOT_OK(rpcServer_->AddBrpcService(brpcWorkerWorkerOcAdapter_.get()));
         }

@@ -475,6 +475,12 @@ public:
                     const uint64_t &localObjectAddress, const uint64_t &dataSize, const uint64_t &metaDataSize,
                     std::vector<uint64_t> &keys);
 
+    Status ReadFromWorkerEpoch(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localSegAddress,
+                               const uint64_t &localSegSize, const uint64_t &localObjectAddress,
+                               const uint64_t &dataSize, const uint64_t &metaDataSize,
+                               std::vector<uint64_t> &keys, const std::string &expectedInstance,
+                               bool *attempted = nullptr);
+
     /**
      * @brief Trigger UrmaManager logic to import segment and write payload, without memcopy.
      * @param[in] RemoteSegInfo  The remote destination address info of data.

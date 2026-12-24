@@ -90,6 +90,8 @@ ds_cc_library(
     srcs = [
         "worker_oc_service_batch_get_impl.cpp",
         "worker_oc_service_get_impl.cpp",
+        "worker_oc_service_read_lease.cpp",
+        "worker_oc_service_read_lease.h",
         "worker_query_and_get_impl.cpp",
     ],
     hdrs = [
@@ -99,6 +101,7 @@ ds_cc_library(
     deps = [
         "//src/datasystem/worker/object_cache:interval_owner_hints",
         "//src/datasystem/worker/object_cache:packed_intervals",
+        "//src/datasystem/worker/client_manager",
         ":worker_oc_service_append_impl",
         ":worker_oc_service_get_impl_header",
         ":service_execution_policy",
