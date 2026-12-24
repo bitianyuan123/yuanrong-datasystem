@@ -3388,7 +3388,6 @@ Status BuildPackedRead(const std::vector<ReadRangeParam> &intervals, std::vector
         total += part.size;
         sizes.back() += part.size;
     }
-    CHECK_FAIL_RETURN_STATUS(keys.size() < intervals.size(), K_INVALID, "Packed read needs a multi-interval object");
     return Status::OK();
 }
 
@@ -3423,6 +3422,211 @@ Status CheckPackedReply(const GetRspPb &rsp, const std::vector<RpcMessage> &payl
 }
 }  // namespace
 
+Status ObjectClientImpl::NativeReadRpc(NativeReadRequestPb::Operation op, const std::vector<std::string> &keys,
+                                       const std::vector<ReadRangeParam> &ranges, GetRspPb &response, uint32_t &version)
+{
+    NativeReadRequestPb control;
+    control.set_operation(op);
+    control.set_session(nativeReader_.id);
+    std::shared_ptr<IClientWorkerApi> worker;
+    std::unique_ptr<Raii> raii;
+    RETURN_IF_NOT_OK(GetAvailableWorkerApi(worker, raii));
+    const auto &contextTenant = GetRequestContext()->tenantId;
+    CHECK_FAIL_RETURN_STATUS(nativeReader_.MatchRegistration(worker->clientId_,
+                                                            contextTenant.empty() ? tenantId_ : contextTenant),
+                             K_NOT_READY, "Native read registration changed");
+    if (op == NativeReadRequestPb::READ) {
+        CHECK_FAIL_RETURN_STATUS(worker->IsShmEnable(), K_NOT_SUPPORTED, "Proxy READ needs local SHM");
+    }
+    GetParam params{ .objectKeys = keys, .subTimeoutMs = 0, .readParams = ranges, .queryL2Cache = false };
+    params.nativeRead = &control;
+    std::vector<RpcMessage> payloads;
+    ++nativeReader_.counters["rpc_calls"];
+    RETURN_IF_NOT_OK(worker->Get(params, version, response, payloads));
+    RETURN_IF_NOT_OK(Status(static_cast<StatusCode>(response.last_rc().error_code()), response.last_rc().error_msg()));
+    CHECK_FAIL_RETURN_STATUS(response.has_native_read() && response.native_read().session() == nativeReader_.id
+                                 && payloads.empty() && !response.payload_info_size(), K_NOT_SUPPORTED,
+                             "Missing native READ acknowledgement");
+    return Status::OK();
+}
+
+Status ObjectClientImpl::ReleaseNativeReads()
+{
+    std::lock_guard<std::mutex> guard(nativeReader_.mutex);
+    return CloseNativeSession();
+}
+
+Status ObjectClientImpl::CloseNativeSession()
+{
+    auto &state = nativeReader_;
+    if (state.id.empty()) {
+        return Status::OK();
+    }
+    CHECK_FAIL_RETURN_STATUS(!state.quarantine, K_RUNTIME_ERROR, "Unresolved native DMA, refusing to unpin");
+    state.closed = true;
+    ApiDeadlineGuard deadline(requestTimeoutMs_);
+    GetRspPb response;
+    uint32_t version = 0;
+    auto op = state.mode == "worker" ? NativeReadRequestPb::CLOSE : NativeReadRequestPb::RELEASE;
+    RETURN_IF_NOT_OK(NativeReadRpc(op, { state.firstKey }, { { state.firstKey, 0, 1 } }, response, version));
+    state.Reset();
+    state.closed = false;
+    ++state.counters["releases"];
+    return Status::OK();
+}
+
+Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
+                                         const std::vector<ReadRangeParam> &ranges, uint64_t total,
+                                         native_read::Window &window, NativeReadReplyPb &summary)
+{
+#ifndef USE_URMA
+    (void)keys;
+    (void)ranges;
+    (void)total;
+    (void)window;
+    (void)summary;
+    RETURN_STATUS(K_NOT_SUPPORTED, "Native client READ requires URMA");
+#else
+    auto &state = nativeReader_;
+    auto &manager = UrmaManager::Instance();
+    CHECK_FAIL_RETURN_STATUS(IsUrmaEnabled(), K_NOT_SUPPORTED, "No client UB endpoint");
+    std::shared_ptr<IClientWorkerApi> worker;
+    std::unique_ptr<Raii> raii;
+    RETURN_IF_NOT_OK(GetAvailableWorkerApi(worker, raii));
+    const auto &contextTenant = GetRequestContext()->tenantId;
+    CHECK_FAIL_RETURN_STATUS(state.MatchRegistration(worker->clientId_, contextTenant.empty() ? tenantId_ : contextTenant),
+                             K_NOT_READY, "Native READ cannot reuse another client registration");
+    std::vector<std::string> cold;
+    std::vector<ReadRangeParam> probes;
+    for (const auto &key : keys) {
+        if (!state.bindings.count(key)) {
+            cold.emplace_back(key);
+            probes.push_back({ key, 0, 1 });
+        }
+    }
+    summary.set_hits(keys.size() - cold.size());
+    summary.set_binds(cold.size());
+    if (!cold.empty()) {
+        auto start = native_read::Clock::now();
+        GetRspPb rsp;
+        uint32_t version = 0;
+        RETURN_IF_NOT_OK(NativeReadRpc(NativeReadRequestPb::BIND, cold, probes, rsp, version));
+        const auto &reply = rsp.native_read();
+        CHECK_FAIL_RETURN_STATUS(static_cast<size_t>(reply.grants_size()) == cold.size(), K_INVALID,
+                                 "Missing native READ grant");
+        for (size_t i = 0; i < cold.size(); ++i) {
+            RETURN_IF_NOT_OK(native_read::CheckGrant(reply.grants(i)));
+            state.bindings.emplace(cold[i], reply.grants(i));
+        }
+        summary.set_bind_ns(native_read::Elapsed(start));
+    }
+    std::shared_ptr<UrmaManager::BufferHandle> slot;
+    RETURN_IF_NOT_OK(manager.GetMemoryBufferHandle(slot, total));
+    auto segment = manager.GetLocalSegmentInfo();
+    window.data = static_cast<const uint8_t *>(slot->GetPointer());
+    window.base = segment.first;
+    window.length = segment.second;
+    window.owner = slot;
+    window.mapping = shared_from_this();
+    auto submit = [&](const auto &spans, NativeReadStats &stats) {
+        auto read = [&] {
+            return UrmaReadRanges(spans, window.base, window.length, reinterpret_cast<uintptr_t>(window.data),
+                                  total, stats, [] { return ApiDeadline::Instance().ApiRemainingUs() / 1000; });
+        };
+        auto rc = read();
+        if (rc.GetCode() != K_URMA_NEED_CONNECT || stats.wrs || !stats.drained) {
+            return rc;
+        }
+        const auto &addr = spans.front().remote.request_address();
+        ++state.counters["refreshes"];
+        RETURN_IF_NOT_OK(worker->RefreshNativeReadConnection(HostPort(addr.host(), addr.port()).ToString(),
+                                                             spans.front().instanceId));
+        stats = {};
+        return read();
+    };
+    return native_read::Execute(state, ranges, [](const auto &r) -> const std::string & { return r.key; },
+                                [](const auto &r) { return r.offset; }, [](const auto &r) { return r.size; },
+                                total, window.owner, summary, submit);
+#endif
+}
+
+Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std::vector<ReadRangeParam> &ranges,
+                                             native_read::Window &window)
+{
+    RETURN_IF_NOT_OK(IsClientReady());
+    RETURN_IF_NOT_OK(CheckLocalUbNodeAdmission());
+    std::vector<std::string> keys;
+    window = {};
+    RETURN_IF_NOT_OK(BuildPackedRead(ranges, keys, window.sizes));
+    RETURN_IF_NOT_OK(CheckValidObjectKeyVector(keys));
+    uint64_t total = 0;
+    for (auto size : window.sizes) {
+        total += size;
+    }
+    auto &state = nativeReader_;
+    std::lock_guard<std::mutex> guard(state.mutex);
+    if (mode == "client") {
+        state.residentKeys = state.bindings.size();
+    }
+    CHECK_FAIL_RETURN_STATUS((mode == "client" || mode == "worker") && !state.closed && !state.quarantine
+                                 && (state.mode.empty() || mode == state.mode), K_INVALID, "Invalid native read mode");
+    static const auto maxBindings = GetUint64FromEnv("DS_NATIVE_READ_WINDOW_KEYS", 32768);
+    CHECK_FAIL_RETURN_STATUS(maxBindings >= keys.size(), K_INVALID, "A native batch exceeds the binding window");
+    const auto exceeds = [&] {
+        if (!state.Rotate(keys.size(), maxBindings)) {
+            return false;
+        }
+        uint64_t fresh = 0;
+        for (const auto &key : keys) {
+            fresh += mode == "worker" ? !state.proxyKeys.count(key) : !state.bindings.count(key);
+        }
+        return fresh && fresh > maxBindings - std::min(maxBindings, state.residentKeys);
+    };
+    if (exceeds()) {
+        RETURN_IF_NOT_OK(CloseNativeSession());
+        ++state.counters["rotations"];
+    }
+    if (state.id.empty()) {
+        state.id = GetBytesUuid();
+        state.mode = mode;
+        state.firstKey = keys.front();
+    }
+    ApiDeadlineGuard deadline(requestTimeoutMs_);
+    NativeReadReplyPb summary;
+    if (mode == "worker") {
+        GetRspPb result;
+        uint32_t version = 0;
+        RETURN_IF_NOT_OK(NativeReadRpc(NativeReadRequestPb::READ, keys, ranges, result, version));
+        CHECK_FAIL_RETURN_STATUS(result.objects_size() == 1 && native_read::ValidShmWindow(result.objects(0), total),
+                                 K_INVALID, "Invalid native SHM result");
+        const auto &view = result.objects(0);
+        std::shared_ptr<Buffer> buffer;
+        RETURN_IF_NOT_OK(SetShmObjectBuffer(keys.front(), view, version, buffer));
+        window.data = static_cast<const uint8_t *>(buffer->ImmutableData());
+        auto mapping = GetReadMapping(*buffer, window.data, total);
+        CHECK_FAIL_RETURN_STATUS(mapping && mapping->Pointer(), K_RUNTIME_ERROR, "Missing native SHM mapping");
+        window.base = reinterpret_cast<uintptr_t>(mapping->Pointer());
+        window.length = view.mmap_size();
+        window.owner = buffer;
+        window.mapping = mapping;
+        summary.Swap(result.mutable_native_read());
+        if (summary.binds()) {
+            state.proxyKeys.insert(keys.begin(), keys.end());
+        }
+    } else {
+        RETURN_IF_NOT_OK(PullNativeRanges(keys, ranges, total, window, summary));
+    }
+    auto data = reinterpret_cast<uintptr_t>(window.data);
+    CHECK_FAIL_RETURN_STATUS(window.base && data >= window.base && data - window.base < window.length
+                                 && total <= window.length - (data - window.base)
+                                 && summary.bytes() == total && summary.wrs() && summary.completed() == summary.wrs(),
+                             K_RUNTIME_ERROR, "Native result size or completion mismatch");
+    state.Record(summary);
+    state.residentKeys = mode == "worker" ? state.proxyKeys.size() : state.bindings.size();
+    state.counters["resident_keys"] = state.residentKeys;
+    return Status::OK();
+}
+
 Status ObjectClientImpl::ReadPackedIntervals(const std::vector<ReadRangeParam> &intervals,
                                              std::vector<Optional<Buffer>> &buffers)
 {
@@ -3434,6 +3638,7 @@ Status ObjectClientImpl::ReadPackedIntervals(const std::vector<ReadRangeParam> &
     std::vector<std::string> keys;
     std::vector<uint64_t> sizes;
     RETURN_IF_NOT_OK(BuildPackedRead(intervals, keys, sizes));
+    CHECK_FAIL_RETURN_STATUS(keys.size() < intervals.size(), K_INVALID, "Packed read needs a multi-interval object");
     RETURN_IF_NOT_OK(CheckValidObjectKeyVector(keys));
     RETURN_IF_NOT_OK(CheckLocalUbNodeAdmission());
     ApiDeadlineGuard deadlineGuard(requestTimeoutMs_);

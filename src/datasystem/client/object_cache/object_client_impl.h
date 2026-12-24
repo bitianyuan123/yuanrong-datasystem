@@ -86,6 +86,8 @@
 #include "datasystem/utils/string_view.h"
 #include "datasystem/utils/service_discovery.h"
 
+#include "datasystem/common/object_cache/native_read.h"
+
 namespace datasystem {
 namespace object_cache {
 
@@ -327,6 +329,15 @@ public:
                bool queryL2Cache = true, bool isRH2DSupported = false, int32_t requestTimeoutMs = 0);
 
     Status Read(const std::vector<ReadRangeParam> &readParams, std::vector<Optional<Buffer>> &buffers);
+
+    Status ReadNativeIntervals(const std::string &mode, const std::vector<ReadRangeParam> &intervals,
+                               native_read::Window &window);
+    Status ReleaseNativeReads();
+    std::unordered_map<std::string, uint64_t> NativeReadStatsSnapshot()
+    {
+        std::lock_guard<std::mutex> guard(nativeReader_.mutex);
+        return nativeReader_.counters;
+    }
 
     Status ReadPackedIntervals(const std::vector<ReadRangeParam> &intervals,
                                std::vector<Optional<Buffer>> &buffers);
@@ -721,6 +732,12 @@ public:
     Status SetWorkerHealthCallback(std::function<void(const Status &)> callback, uint32_t intervalMs);
 
 private:
+    native_read::Session nativeReader_;
+    Status CloseNativeSession();
+    Status NativeReadRpc(NativeReadRequestPb::Operation op, const std::vector<std::string> &keys,
+                         const std::vector<ReadRangeParam> &ranges, GetRspPb &response, uint32_t &version);
+    Status PullNativeRanges(const std::vector<std::string> &keys, const std::vector<ReadRangeParam> &ranges,
+                            uint64_t total, native_read::Window &window, NativeReadReplyPb &summary);
     Status BuildSetRouteContext(const HostPort &worker, SetRouteContext &routeContext);
     std::vector<HostPort> MergeWriteTargetExclusions(const std::vector<HostPort> &excludedWorkers) const;
 

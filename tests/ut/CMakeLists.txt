@@ -144,6 +144,7 @@ list(FILTER DS_TEST_UT_SRCS EXCLUDE REGEX ".*/client/urma_connection_inflight_te
 
 if (NOT BUILD_WITH_RDMA)
     list(FILTER DS_TEST_UT_SRCS EXCLUDE REGEX ".*/rdma/.*\\.cpp$")
+    list(APPEND DS_TEST_UT_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/common/rdma/native_read_plan_test.cpp")
     # The port-health monitor uses a fake provider and does not require RDMA hardware.
     list(APPEND DS_TEST_UT_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/common/rdma/ub_port_health_test.cpp")
 endif()

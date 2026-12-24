@@ -33,6 +33,7 @@ ds_cc_library(
     hdrs = glob(
         ["*.h"],
         exclude = [
+            "native_read.h",
             "peer_ub_admission.h",
             "ub_failure_classifier.h",
             "ub_health_summary_codec.h",
@@ -162,4 +163,14 @@ ds_cc_library(
         "//src/datasystem/common/util:memory",
     ],
     visibility = ["//visibility:public"],
+)
+
+ds_cc_library(
+    name = "native_read",
+    hdrs = ["native_read.h"],
+    deps = [
+        "//src/datasystem/common/rdma:fast_transport_manager_wrapper",
+        "//src/datasystem/common/util:uuid_generator",
+        "//src/datasystem/protos:object_posix_cc_proto",
+    ],
 )

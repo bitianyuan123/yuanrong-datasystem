@@ -148,6 +148,47 @@ class TestReadIntervalBatches(unittest.TestCase):
         buffer.GetSize.return_value = len(data)
         return buffer
 
+    def test_native_transport_pool_size_passed_as_bytes(self):
+        with patch.object(ds, "KVClient", create=True) as constructor:
+            KVClient(host="localhost", port=10001)
+            self.assertEqual(constructor.call_args.args[-3], 256 << 20)
+            KVClient(host="localhost", port=10001, fast_transport_mem_size=128 << 20)
+            self.assertEqual(constructor.call_args.args[-3], 128 << 20)
+
+    def test_native_read_route_keeps_compact_group_and_never_issues_get(self):
+        key, key2 = self.indexed_key(), self.indexed_key("b").replace(".data2.", ".data3.")
+        batch = [(key, 1, 2), (key2, 0, 1), (key, 8, 2)]
+        native = self.client._client.ReadNativeIntervals
+        page = Mock(spec=getattr(ds, "NativeReadPage", ds.StateValueBuffer))
+        page.ImmutableData.return_value = memoryview(b"bcij")
+        page.GetSize.return_value = 4
+        native.return_value = self.status, [page, self.native_buffer(b"A")]
+        self.assertTrue(self.client.supports_native_reads())
+        result = self.client.native_read_intervals("worker", iter(batch))
+        native.assert_called_once_with("worker", [batch[0], batch[2], batch[1]])
+        self.assertEqual([bytes(item.immutable_data()) for item in result], [b"bc", b"A", b"ij"])
+        with self.assertRaises(ValueError):
+            self.client.native_read_intervals("client", batch)
+        result = self.client.native_read_intervals("client", [batch[0], batch[2], batch[1]], trusted=True)
+        self.assertEqual(bytes(result.compact_view(0, 2)), b"bcij")
+        native.return_value = self.status, []
+        with self.assertRaises(RuntimeError):
+            self.client.native_read_intervals("worker", [batch[0]])
+        for bad in ([(key, 0, 1)] * 2, [(key, True, 1)], [(key, 15, 2)], [("foreign", 0, 2)]):
+            with self.assertRaises(ValueError):
+                self.client.native_read_intervals("worker", bad)
+        self.assertEqual(native.call_count, 3)
+        self.client._client.ReadIntervals.assert_not_called()
+        self.client._client.ReadPackedIntervals.assert_not_called()
+        self.client._client.GetReadOnlyBuffers.assert_not_called()
+        self.client._client.NativeReadStats.return_value = {"wr": 7}
+        self.assertEqual(self.client.native_read_stats(), {"wr": 7})
+        self.client._client.ReleaseNativeReads.return_value = self.status
+        self.client.release_native_reads()
+        self.status.is_error.return_value = True
+        with self.assertRaises(RuntimeError):
+            self.client.release_native_reads()
+
     def test_packed_multiple_keys_mixed_shapes_and_owner_lifetime(self):
         self.assertFalse(self.client.packed_intervals)
         self.client.set_packed_intervals(True)

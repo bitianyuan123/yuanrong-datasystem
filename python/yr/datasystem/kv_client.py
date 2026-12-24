@@ -156,6 +156,10 @@ class _IntervalSlice(ReadOnlyBuffer):
         self.start = start
         self.end = start + size
 
+    def _check_buffer(self):
+        if not isinstance(self._state_val_buffer, getattr(ds, "NativeReadPage", ())):
+            super()._check_buffer()
+
     def immutable_data(self, with_latch=False, timeout_sec=60):
         view = super().immutable_data(with_latch, timeout_sec)
         return view.cast("B")[self.start:self.end].toreadonly()
@@ -179,13 +183,13 @@ class _PackedIntervalBuffers(_IntervalBuffers):
             end = part.end
         if end != owner.GetSize():
             raise ValueError("Compact view requires the complete interval group")
-        return ReadOnlyBuffer(owner).immutable_data().cast("B").toreadonly()
+        return ReadOnlyBuffer.immutable_data(first).cast("B").toreadonly()
 
 
 _PACKED_MEMORY_KEY = re.compile(r"hs1\.[0-9a-f]{64}\.m\.data[23]\.[0-9a-f]{64}\.([1-9][0-9]{0,19})\.[0-9a-f]{64}")
 
 
-def _read_packed_intervals(client, groups):
+def _read_packed_intervals(client, groups, native_mode=None):
     batch = []
     total = 0
     for key, ranges in groups.items():
@@ -203,7 +207,10 @@ def _read_packed_intervals(client, groups):
             batch.append((key, offset, size))
     if len(batch) > 10000 or total > 64 * 1024 * 1024:
         raise ValueError("Packed Get exceeds 10000 intervals or 64 MiB")
-    status, buffers = client.ReadPackedIntervals(batch)
+    if native_mode is None:
+        status, buffers = client.ReadPackedIntervals(batch)
+    else:
+        status, buffers = client.ReadNativeIntervals(native_mode, batch)
     if status.is_error():
         raise RuntimeError(status.to_string())
     if len(buffers) != len(groups):
@@ -659,6 +666,39 @@ class KVClient:
         vals = [val.encode() if isinstance(val, str) else val for val in vals]
 
         status = self._client.MSetTx(keys, vals, write_mode.value, ttl_second, existence_opt.value)
+        if status.is_error():
+            raise RuntimeError(status.to_string())
+
+    def supports_native_reads(self) -> bool:
+        """Local ABI only. The target workers must also authorize the requested route."""
+        return all(callable(getattr(self._client, name, None)) for name in
+                   ("ReadNativeIntervals", "NativeReadStats", "ReleaseNativeReads"))
+
+    def native_read_intervals(self, mode: str, intervals, *, trusted=False) -> List[ReadOnlyBuffer]:
+        """Require a native worker or trusted client READ. Never retry using ordinary Get."""
+        if mode not in ("worker", "client") or type(trusted) is not bool:
+            raise ValueError("Expected native read mode worker or client and a boolean trust setting")
+        if mode == "client" and not trusted:
+            raise ValueError("Client READ requires explicit trust")
+        if not self.supports_native_reads():
+            raise RuntimeError("Native READ is unavailable in these bindings")
+        groups = {}
+        for index, (key, offset, size) in enumerate(intervals):
+            if (not isinstance(key, str) or type(offset) is not int or type(size) is not int
+                    or offset < 0 or size <= 0 or index >= 10000):
+                raise ValueError("Invalid native read interval or batch size")
+            groups.setdefault(key, []).append((offset, size, index))
+        if not groups:
+            return _PackedIntervalBuffers()
+        return _read_packed_intervals(self._client, groups, mode)
+
+    def native_read_stats(self):
+        """Snapshot the cumulative device and transport counters for this endpoint."""
+        return dict(self._client.NativeReadStats())
+
+    def release_native_reads(self):
+        """Drain and release the native read session. A later batch may reopen it."""
+        status = self._client.ReleaseNativeReads()
         if status.is_error():
             raise RuntimeError(status.to_string())
 

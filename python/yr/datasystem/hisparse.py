@@ -218,15 +218,14 @@ def _packed_fragments(ranges):
     yield start, len(ranges), size
 
 
-def _packed_batches(plans):
+def _packed_batches(plans, singletons=False):
     seen = set()
     start = count = size = 0
     for pos, plan in enumerate(plans):
         key, n = plan.ref.key, len(plan.ranges)
-        if n > _PACKED_PER_KEY or n > _NATIVE_GET_LIMIT or (n > 1 and plan.size > _PACKED_BYTES):
+        if n > _PACKED_PER_KEY or n > _NATIVE_GET_LIMIT or ((singletons or n > 1) and plan.size > _PACKED_BYTES):
             raise ValueError("one sparse plan exceeds packed Get limits")
-        # Singleton-only batches keep the regular ReadIntervals transport and its byte limits.
-        multi = count > len(seen) or n > 1
+        multi = singletons or count > len(seen) or n > 1
         if key in seen or count + n > _NATIVE_GET_LIMIT or (multi and size + plan.size > _PACKED_BYTES):
             yield plans[start:pos]
             start, count, size = pos, 0, 0
@@ -238,7 +237,7 @@ def _packed_batches(plans):
         yield plans[start:] if start else plans
 
 
-def _packed_rounds(plans, batches):
+def _packed_rounds(plans, batches, singletons=False):
     # A native batch accepts a key only once. Interleave repeated keys without widening any lease.
     if len(batches) <= 2:
         return batches, None
@@ -255,7 +254,7 @@ def _packed_rounds(plans, batches):
     if len(rounds) == 1:
         return batches, None
     order = [i for group in rounds for i in group]
-    interleaved = list(_packed_batches([plans[i] for i in order]))
+    interleaved = list(_packed_batches([plans[i] for i in order], singletons))
     if len(interleaved) >= len(batches):
         return batches, None
     return interleaved, order
@@ -639,9 +638,36 @@ class _ReadPool:
         self._profile = profile
         self._pending = {}
         self._lock = threading.Lock()
+        self._draining = False
+        self._mapping_cache = None
+
+    def mapping_cache(self, factory):
+        with self._lock:
+            if self._draining:
+                raise BufferError("read session is draining")
+            if self._mapping_cache is None:
+                self._mapping_cache = factory()
+            return self._mapping_cache
+
+    def drain(self, release):
+        with self._lock:
+            if self._pending or self._draining:
+                raise BufferError("read session is busy")
+            self._draining = True
+        try:
+            if self._mapping_cache is not None:
+                self._mapping_cache.close()
+                self._mapping_cache = None
+            if release is not None:
+                release()
+        finally:
+            with self._lock:
+                self._draining = False
 
     def reserve(self, refs):
         with self._lock:
+            if self._draining:
+                raise BufferError("read session is draining")
             fresh = {ref: _Fetch() for ref in dict.fromkeys(refs) if ref not in self._pending}
             entries = [(ref, self._pending.get(ref) or fresh[ref]) for ref in refs]
             if fresh:
@@ -722,6 +748,8 @@ class _ReadPool:
 
     def subscribe(self, ref, load, executor, on_release):
         with self._lock:
+            if self._draining:
+                raise BufferError("read session is draining")
             group = self._pending.get(ref)
             first = group is None
             if first:
@@ -1226,10 +1254,11 @@ class PrefixCandidate:
 class HiSparseStore:
     """One fixed write owner and one local reader, using the same authenticated tenant."""
 
-    def __init__(self, client, window_bytes, *, owner_client=None, namespace="hisparse", durable=False, profile=False,
-                 candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None, host_cache_provider=None,
-                 expected_owner_id=None, sparse_chunk_bytes=None, sparse_index_max_bps=None, live_manifest_bytes=None,
-                 packed_intervals=None, integrity_mode=None, integrity_sample_bps=None):
+    @staticmethod
+    def validate_read_config(*, native_read_mode="off", native_read_trusted=False, durable=False, packed_intervals=None,
+                             integrity_mode=None, integrity_sample_bps=None, sparse_chunk_bytes=None,
+                             sparse_index_max_bps=None):
+        """Validate read settings before opening SDK clients and return the normalized integrity policy."""
         if integrity_mode is None:
             integrity_mode = os.getenv("HISPARSE_INTEGRITY_MODE", "strict")
         mode = {"0": "strict", "1": "standard", "2": "sample"}.get(integrity_mode, integrity_mode)
@@ -1239,8 +1268,6 @@ class HiSparseStore:
             integrity_sample_bps = int(os.getenv("HISPARSE_INTEGRITY_SAMPLE_BPS", "100"))
         if type(integrity_sample_bps) is not int or not 1 <= integrity_sample_bps <= 10000:
             raise ValueError("integrity_sample_bps must be in [1, 10000]")
-        self.integrity_mode = mode
-        self.integrity_sample_bps = integrity_sample_bps
         if sparse_chunk_bytes is None:
             sparse_chunk_bytes = int(os.getenv("HISPARSE_SPARSE_CHUNK_BYTES", "0"))
         if type(sparse_chunk_bytes) is not int or not 0 <= sparse_chunk_bytes <= _MAX_CHUNK_BYTES:
@@ -1251,19 +1278,58 @@ class HiSparseStore:
             raise ValueError("sparse_index_max_bps must be an integer in [0, 10000]")
         if mode != "strict" and (durable or sparse_chunk_bytes or sparse_index_max_bps):
             raise ValueError("standard/sample require volatile memory without a chunk index or index budget")
-        self.sparse_chunk_bytes = sparse_chunk_bytes
-        self.sparse_index_max_bps = sparse_index_max_bps
-        self._reader = _interval_reader(client, packed_intervals, durable)
+        if native_read_mode not in ("off", "worker", "client") or type(native_read_trusted) is not bool:
+            raise ValueError("Expected native_read_mode off, worker or client and boolean native_read_trusted")
+        if native_read_mode != "off":
+            if durable or (packed_intervals is not None and packed_intervals is not True):
+                raise ValueError("Native READ requires volatile packed intervals")
+            if native_read_mode == "client" and not native_read_trusted:
+                raise ValueError("Client READ requires native_read_trusted=True")
+            if mode == "strict" and not sparse_chunk_bytes:
+                raise ValueError("Native READ cannot use .m.data. keys. Configure strict with sparse_chunk_bytes "
+                                 "for data2, or explicitly select integrity_mode=standard or sample for data3")
+            for option in ("HISPARSE_PACKED_INTERVALS", "HISPARSE_PACKED_SINGLETONS"):
+                if os.getenv(option, "1") != "1":
+                    raise ValueError(f"Native READ requires {option}=1 or unset")
+        return mode, integrity_sample_bps, sparse_chunk_bytes, sparse_index_max_bps
+
+    def __init__(self, client, window_bytes, *, owner_client=None, namespace="hisparse", durable=False, profile=False,
+                 candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None, host_cache_provider=None,
+                 expected_owner_id=None, sparse_chunk_bytes=None, sparse_index_max_bps=None, live_manifest_bytes=None,
+                 packed_intervals=None, integrity_mode=None, integrity_sample_bps=None,
+                 native_read_mode="off", native_read_trusted=False):
+        mode, self.integrity_sample_bps, self.sparse_chunk_bytes, self.sparse_index_max_bps = self.validate_read_config(
+            native_read_mode=native_read_mode, native_read_trusted=native_read_trusted, durable=durable,
+            packed_intervals=packed_intervals, integrity_mode=integrity_mode, integrity_sample_bps=integrity_sample_bps,
+            sparse_chunk_bytes=sparse_chunk_bytes, sparse_index_max_bps=sparse_index_max_bps)
+        self.integrity_mode = mode
+        self._writer = client if owner_client is None else owner_client
+        self._native_read_mode = native_read_mode
+        self._native_read_trusted = native_read_trusted and native_read_mode == "client"
+        self._native_reader = None
+        if native_read_mode == "off":
+            self._reader = _interval_reader(client, packed_intervals, durable)
+        else:
+            if rh2d_mode != "staged" or host_cache_provider is not None or device_read_provider is not None:
+                raise ValueError("Native READ requires staged reads without external providers")
+            self._reader = client
+            self._native_reader = client if native_read_mode == "worker" else self._writer
+            supports = getattr(self._native_reader, "supports_native_reads", None)
+            if not callable(supports) or supports() is not True:
+                raise RuntimeError("Native READ requires matching DataSystem SDK and bindings")
         reorder = os.getenv("HISPARSE_PACKED_REORDER", "1")
         if reorder not in ("0", "1"):
             raise ValueError("HISPARSE_PACKED_REORDER must be 0 or 1")
         self._packed_reorder = reorder == "1"
-        self._ds_packed = self.packed_intervals and callable(getattr(type(self._reader), "set_packed_intervals", None))
-        if self._ds_packed and mode != "strict":
+        self._packed_singletons = False
+        if self._native_reader is not None:
+            self._packed_singletons = self._ds_packed = True
+        else:
+            self._ds_packed = self.packed_intervals and callable(getattr(type(self._reader), "set_packed_intervals", None))
+        if self._native_reader is None and self._ds_packed and mode != "strict":
             supports = getattr(self._reader, "supports_exact_packed_intervals", None)
             if not callable(supports) or supports() is not True:
                 raise NotImplementedError("data3 requires an exact-capable packed reader")
-        self._writer = client if owner_client is None else owner_client
         if expected_owner_id is not None and (not isinstance(expected_owner_id, str) or not expected_owner_id.strip()):
             raise ValueError("expected_owner_id must be a nonempty directory worker ID")
         self._expected_owner_id = expected_owner_id
@@ -1316,8 +1382,28 @@ class HiSparseStore:
     def profile_snapshot(self):
         return self._profile.snapshot() if self._profile is not None else {}
 
+    @property
+    def native_read_mode(self):
+        return self._native_read_mode
+
+    def native_read_stats(self):
+        return self._native_reader.native_read_stats() if self._native_reader is not None else {}
+
+    def read_mapping_cache(self, factory):
+        """Share one device-mapping cache across all readers in the same window."""
+        return self._reads.mapping_cache(factory)
+
+    def release_native_reads(self):
+        """Release the root session after all prefetches and consuming streams have drained."""
+        if isinstance(self, _PrivateStore):
+            raise RuntimeError("Only the root store can drain the shared native read session")
+        if self._native_reader is not None or self._reads._mapping_cache is not None:
+            self._reads.drain(self._native_reader.release_native_reads if self._native_reader is not None else None)
+
     def register_host_cache(self, slab):
         """Register an exclusively owned host allocation. Close the returned handle after all consumers drain."""
+        if self._native_reader is not None:
+            raise ValueError("A native READ session cannot use an alternate host-cache transport")
         provider = self._host_cache_provider if self._host_cache_provider is not None else self._reader
         if not callable(getattr(provider, "register_host_cache", None)):
             raise NotImplementedError("registered host cache fills are unavailable for this session")
@@ -1354,11 +1440,7 @@ class HiSparseStore:
     def _data_key(self, op_id, digest, size):
         return f"{self._key('data', op_id)}.{size}.{digest}"
 
-    def _payload_ref(self, op_id, data):
-        size, digest = data.nbytes, _digest(data)
-        if self.integrity_mode != "strict":
-            key = f"{self._key('data3', op_id)}.{size}.{digest}"
-            return ObjectRef(key, size, digest, False, op_id)
+    def _chunk_size(self, size):
         chunk = self.sparse_chunk_bytes
         limit = _MAX_CHUNKS
         if chunk and self.sparse_index_max_bps:
@@ -1366,8 +1448,21 @@ class HiSparseStore:
             quartets = size * self.sparse_index_max_bps // (10000 * 4)
             limit = min(limit, quartets * 3 // _DIGEST_BYTES)
         if not chunk or size <= chunk or limit < 2:
+            if self._native_reader is not None:
+                raise ValueError("Native READ requires at least two checksum chunks per data2 object. "
+                                 "Reduce sparse_chunk_bytes or increase the index budget")
+            return 0
+        return chunk << ((size - 1) // (chunk * limit)).bit_length()
+
+    def _payload_ref(self, op_id, data):
+        size = data.nbytes
+        chunk = self._chunk_size(size) if self.integrity_mode == "strict" else 0
+        digest = _digest(data)
+        if self.integrity_mode != "strict":
+            key = f"{self._key('data3', op_id)}.{size}.{digest}"
+            return ObjectRef(key, size, digest, False, op_id)
+        if not chunk:
             return ObjectRef(self._data_key(op_id, digest, size), size, digest, self.durable, op_id)
-        chunk <<= ((size - 1) // (chunk * limit)).bit_length()
         table = b"".join(hashlib.sha256(data[i:i + chunk]).digest() for i in range(0, size, chunk))
         binding = _chunk_identity(size, digest, chunk, table)
         key = f"{self._key('data2', op_id)}.{size}.{binding}"
@@ -1383,6 +1478,8 @@ class HiSparseStore:
         elif not self.durable and ".m.data3." in ref.key:
             key = f"{self._key('data3', ref.op_id)}.{ref.size}.{ref.digest}"
         else:
+            if self._native_reader is not None:
+                raise ValueError("Native READ cannot import .m.data. keys. Republish this prefix as data2 or data3")
             key = self._data_key(ref.op_id, ref.digest, ref.size)
         if ref.durable != self.durable or key != ref.key:
             raise ValueError("object reference outside store scope or confirmation policy")
@@ -1470,6 +1567,8 @@ class HiSparseStore:
 
     def begin_write(self, op_id, size):
         _identifier(op_id)
+        if self._native_reader is not None and self.integrity_mode == "strict" and type(size) is int:
+            self._chunk_size(size)
         self._window.reserve(size)
         try:
             return WriteLease(self, op_id, size)
@@ -1958,18 +2057,49 @@ class HiSparseStore:
             raise
         return buffer, view
 
-    def _get_read_buffers(self, keys):
-        if not self._profile:
-            return self._reader.get_read_only_buffers(keys)
-        start = perf_counter_ns()
+    def _native_batch(self, intervals):
+        mode = self.native_read_mode
         try:
-            return self._reader.get_read_only_buffers(keys)
+            buffers = self._native_reader.native_read_intervals(mode, intervals, trusted=self._native_read_trusted)
+        except BaseException:
+            if self._profile:
+                self._profile.add(**{f"read_native_{mode}_failures": 1})
+            raise
+        if self._profile:
+            self._profile.add(**{f"read_native_{mode}_calls": 1, f"read_native_{mode}_ranges": len(intervals),
+                                 f"read_native_{mode}_bytes": sum(size for _, _, size in intervals)})
+        return buffers
+
+    def _get_read_buffers(self, refs):
+        start = perf_counter_ns() if self._profile else 0
+        calls = 0
+        try:
+            if self._native_reader is None:
+                calls = 1
+                return self._reader.get_read_only_buffers([ref.key for ref in refs]), calls
+            buffers = []
+            batch, size = [], 0
+            for ref in refs:
+                if ref.size > _PACKED_BYTES:
+                    raise ValueError("one whole object exceeds native READ capacity")
+                if size + ref.size > _PACKED_BYTES:
+                    calls += 1
+                    buffers.extend(self._native_batch(batch))
+                    batch, size = [], 0
+                batch.append((ref.key, 0, ref.size))
+                size += ref.size
+            if batch:
+                calls += 1
+                buffers.extend(self._native_batch(batch))
+            return buffers, calls
         finally:
-            self._profile.add(read_native_calls=1, read_native_keys=len(keys), read_native_ns=perf_counter_ns() - start)
+            if self._profile:
+                self._profile.add(read_native_calls=calls, read_native_keys=len(refs),
+                                  read_native_ns=perf_counter_ns() - start)
 
     def _load_read(self, ref):
         profile = self._profile
-        buffer, = self._get_read_buffers([ref.key])
+        (buffer,), _ = self._get_read_buffers((ref,))
         fetched = perf_counter_ns() if profile else 0
         result = self._verified_buffer(ref, buffer)
         if profile:
@@ -1980,7 +2110,7 @@ class HiSparseStore:
     def _load_read_batch(self, refs, *, stats=None):
         profile = self._profile
         start = perf_counter_ns() if stats is not None else 0
-        buffers = self._get_read_buffers([ref.key for ref in refs])
+        buffers, calls = self._get_read_buffers(refs)
         fetched = perf_counter_ns() if profile or stats is not None else 0
         if len(buffers) != len(refs):
             raise RuntimeError("incomplete batch read response")
@@ -1993,7 +2123,7 @@ class HiSparseStore:
         if stats is not None:
             stats["native_ns"] += fetched - start
             stats["checksum_ns"] += perf_counter_ns() - fetched
-            stats["native_calls"] += 1
+            stats["native_calls"] += calls
             stats["native_keys"] += len(refs)
             total = sum(ref.size for ref in refs)
             stats["materialized_bytes"] += total
@@ -2001,7 +2131,7 @@ class HiSparseStore:
         if profile:
             sizes = [ref.size for ref, result in zip(refs, results) if not isinstance(result, BaseException)]
             profile.add(materializations=len(sizes), materialized_bytes=sum(sizes), read_verified_bytes=sum(sizes),
-                        read_checksum_ns=perf_counter_ns() - fetched, read_batches=1, read_batch_reads=len(refs))
+                        read_checksum_ns=perf_counter_ns() - fetched, read_batches=calls, read_batch_reads=len(refs))
         return results
 
     def _reserve_reads(self, refs):
@@ -2022,13 +2152,15 @@ class HiSparseStore:
 
     def supports_read_intervals(self):
         """Advertise native range support independently of the object format."""
+        if self._native_reader is not None:
+            return True
         supports = getattr(self._reader, "supports_read_intervals", None)
         return (callable(supports) and supports() is True
                 and callable(getattr(self._reader, "read_intervals", None)))
 
     @property
     def packed_intervals(self):
-        return getattr(self._reader, "packed_intervals", False) is True
+        return self._native_reader is not None or getattr(self._reader, "packed_intervals", False) is True
 
     def is_sampled(self, ref):
         return (self.integrity_mode == "sample" and ".m.data3." in ref.key
@@ -2165,13 +2297,13 @@ class HiSparseStore:
             if pending:
                 results.extend(self._read_intervals(pending, stats, packed))
             return results
-        batches = list(_packed_batches(plans))
+        batches = list(_packed_batches(plans, self._packed_singletons))
         if len(batches) == 1:
             return self._read_interval_batch(plans, stats, packed)
         order = None
         if self._packed_reorder:
             original = len(batches)
-            batches, order = _packed_rounds(plans, batches)
+            batches, order = _packed_rounds(plans, batches, self._packed_singletons)
             if order is not None and self._profile:
                 self._profile.add(read_reordered_batches=1, read_reordered_calls_saved=original - len(batches))
         results = []
@@ -2208,7 +2340,8 @@ class HiSparseStore:
     def _read_interval_batch(self, plans, stats, packed):
         requests = [(p.ref.key, start, length) for p in plans for start, length in p.ranges]
         start = perf_counter_ns()
-        buffers = self._reader.read_intervals(requests)
+        buffers = (self._native_batch(requests) if self._native_reader is not None
+                   else self._reader.read_intervals(requests))
         fetched = perf_counter_ns()
         if packed and not callable(getattr(buffers, "compact_view", None)):
             raise RuntimeError("missing packed interval view")
@@ -2261,6 +2394,7 @@ class HiSparseStore:
         """Only the original staged reader and its private stores share a batch domain."""
         return (type(self) in (HiSparseStore, _PrivateStore) and type(other) in (HiSparseStore, _PrivateStore)
                 and self.rh2d_mode == other.rh2d_mode == "staged"
+                and self._native_reader is other._native_reader and self.native_read_mode == other.native_read_mode
                 and self._reader is other._reader and self._reads is other._reads)
 
     def acquire_scoped_reads(self, items):
@@ -2488,6 +2622,7 @@ class _PrivateStore(HiSparseStore):
                          host_cache_provider=parent._host_cache_provider, expected_owner_id=parent._expected_owner_id,
                          sparse_chunk_bytes=parent.sparse_chunk_bytes,
                          sparse_index_max_bps=parent.sparse_index_max_bps, live_manifest_bytes=0,
+                         native_read_mode=parent.native_read_mode, native_read_trusted=parent._native_read_trusted,
                          packed_intervals=parent.packed_intervals, integrity_mode=parent.integrity_mode,
                          integrity_sample_bps=parent.integrity_sample_bps)
         self._window = parent._window

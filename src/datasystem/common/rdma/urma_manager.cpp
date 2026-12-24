@@ -3190,6 +3190,150 @@ Status UrmaManager::UrmaWritePayloadImpl(const UrmaRemoteAddrPb &urmaInfo, const
     return writeRc;
 }
 
+namespace {
+struct ReadWork {
+    std::array<urma_sge_t, urma_read::CHAIN> sources{};
+    std::array<urma_sge_t, urma_read::CHAIN> destinations{};
+    std::array<urma_jfs_wr_t, urma_read::CHAIN> wrs{};
+
+    Status Prepare(const urma_read::Piece *pieces, size_t count, const UrmaConnection &connection,
+                   urma_target_seg_t *local)
+    {
+        UrmaRemoteSegmentMap::const_accessor current;
+        urma_target_seg_t *remote = nullptr;
+        for (size_t i = 0; i < count; ++i) {
+            const auto &piece = pieces[i];
+            if (remote == nullptr || remote->seg.ubva.va != piece.segment) {
+                current.release();
+                auto rc = connection.GetRemoteSeg(piece.segment, current);
+                CHECK_FAIL_RETURN_STATUS(rc.IsOk(), K_URMA_NEED_CONNECT, "Native READ requires an imported segment");
+                remote = current->second->Raw();
+            }
+            CHECK_FAIL_RETURN_STATUS(remote && remote->seg.ubva.va == piece.segment && piece.source >= piece.segment
+                                         && piece.source - piece.segment < remote->seg.len
+                                         && piece.size <= remote->seg.len - (piece.source - piece.segment),
+                                     K_INVALID, "Native READ outside imported segment");
+            CHECK_FAIL_RETURN_STATUS(piece.destination >= local->seg.ubva.va
+                                         && piece.destination - local->seg.ubva.va < local->seg.len
+                                         && piece.size <= local->seg.len - (piece.destination - local->seg.ubva.va),
+                                     K_INVALID, "Native READ outside registered destination");
+            sources[i].addr = piece.source;
+            sources[i].len = piece.size;
+            sources[i].tseg = remote;
+            destinations[i].addr = piece.destination;
+            destinations[i].len = piece.size;
+            destinations[i].tseg = local;
+            auto &wr = wrs[i];
+            wr.opcode = URMA_OPC_READ;
+            wr.flag.bs.complete_enable = 1;
+            wr.rw.src = { .sge = &sources[i], .num_sge = 1 };
+            wr.rw.dst = { .sge = &destinations[i], .num_sge = 1 };
+            wr.next = i + 1 == count ? nullptr : &wrs[i + 1];
+        }
+        return Status::OK();
+    }
+};
+}  // namespace
+
+Status UrmaManager::CheckNativeReadSegments(const urma_read::Endpoint &peer,
+                                             const std::vector<urma_read::Piece> &pieces, size_t begin)
+{
+    std::shared_lock<std::shared_timed_mutex> lock(remoteMapMutex_);
+    TbbUrmaConnectionMap::const_accessor found;
+    CHECK_FAIL_RETURN_STATUS(urmaConnectionMap_.find(found, peer.address) && found->second
+                                 && found->second->GetUrmaJfrInfo().uniqueInstanceId == peer.instanceId,
+                             K_URMA_NEED_CONNECT, "Native READ requires a matching peer");
+    uint64_t previous = 0;
+    for (size_t i = begin; i < pieces.size(); ++i) {
+        const auto segment = pieces[i].segment;
+        if (segment != previous) {
+            UrmaRemoteSegmentMap::const_accessor source;
+            CHECK_FAIL_RETURN_STATUS(found->second->GetRemoteSeg(segment, source).IsOk(), K_URMA_NEED_CONNECT,
+                                     "Native READ requires an imported segment");
+            previous = segment;
+        }
+    }
+    return Status::OK();
+}
+
+Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_read::Piece *pieces, size_t count,
+                                    urma_read::Submitted &out, uint64_t &posts)
+{
+    CHECK_FAIL_RETURN_STATUS(pieces && count && count <= urma_read::CHAIN && !out.count, K_INVALID,
+                             "Invalid native READ chain");
+    std::shared_lock<std::shared_timed_mutex> lock(remoteMapMutex_);
+    TbbUrmaConnectionMap::const_accessor found;
+    CHECK_FAIL_RETURN_STATUS(urmaConnectionMap_.find(found, peer.address) && found->second, K_URMA_NEED_CONNECT,
+                             "Native READ requires a connected peer");
+    auto connection = found->second;
+    CHECK_FAIL_RETURN_STATUS(connection->GetUrmaJfrInfo().uniqueInstanceId == peer.instanceId,
+                             K_URMA_NEED_CONNECT, "Stale native READ instance");
+    found.release();
+    lock.unlock();
+    UrmaLocalSegmentMap::const_accessor segment;
+    RETURN_IF_NOT_OK(GetOrRegisterSegment(peer.localBase, peer.localSize, segment));
+    CHECK_FAIL_RETURN_STATUS(segment->second && segment->second->Raw()
+                                 && segment->second->Raw()->seg.ubva.va == peer.localBase,
+                             K_INVALID, "Missing native READ destination");
+    ReadWork work;
+    RETURN_IF_NOT_OK(work.Prepare(pieces, count, *connection, segment->second->Raw()));
+    std::shared_ptr<UrmaJetty> jetty;
+    urma_target_jetty_t *target = nullptr;
+    RETURN_IF_NOT_OK(AcquireSendLaneFromConnection(connection, jetty, target));
+    auto lease = std::make_shared<UrmaSendLaneLease>(jetty, requestId_.load(std::memory_order_relaxed), connection);
+    auto rc = urmaResource_->RegisterActiveSendLane(lease);
+    if (rc.IsError()) {
+        LOG_IF_ERROR(urmaResource_->RetireJetty(jetty), "Failed to retire native READ jetty");
+        connection->OnTransferFinished(false);
+        connection->ReleaseInflightSlot();
+        return rc;
+    }
+    Raii seal([&] { LOG_IF_ERROR(SealSendLaneLease(lease), "Failed to seal native READ send lane"); });
+    auto permit = jetty->TryAcquirePostPermit();
+    CHECK_FAIL_RETURN_STATUS(permit, K_URMA_TRY_AGAIN, "Native READ jetty closing");
+    auto *raw = permit.Raw();
+    CHECK_FAIL_RETURN_STATUS(target && raw,
+                             K_URMA_ERROR, "Missing native READ endpoint");
+    size_t created = 0;
+    Raii cancel([&] {
+        for (size_t i = out.count; i < created; ++i) {
+            LOG_IF_ERROR(urmaResource_->CancelActiveSendLane(lease), "Failed to cancel unposted native READ");
+            DeleteEvent(out.keys[i]);
+        }
+    });
+    for (; created < count; ++created) {
+        auto &wr = work.wrs[created];
+        wr.tjetty = target;
+        wr.user_ctx = GenerateReqId();
+        RETURN_IF_NOT_OK(CreateEvent(wr.user_ctx, connection, lease, peer.address, pieces[created].size,
+                                     UrmaEvent::OperationType::READ));
+        lease->AddWr();
+        out.keys[created] = wr.user_ctx;
+    }
+    urma_jfs_wr_t *bad = nullptr;
+    ++posts;
+    const auto code = ds_urma_post_jetty_send_wr(raw, work.wrs.data(), &bad);
+    out.count = urma_read::Accepted(work.wrs.data(), count, bad, code == URMA_SUCCESS);
+    CHECK_FAIL_RETURN_STATUS(code == URMA_SUCCESS && !bad, K_URMA_ERROR, "Native READ chain post failed");
+    return Status::OK();
+}
+
+Status UrmaManager::WaitNativeReads(const urma_read::Submitted &submitted, const std::function<int64_t()> &remainingMs,
+                                    uint64_t &completed)
+{
+    Status result;
+    UrmaSequentialWaitContext context;
+    for (size_t i = 0; i < submitted.count; ++i) {
+        auto rc = WaitToFinish(submitted.keys[i], remainingMs(), nullptr, &context);
+        if (rc.IsOk()) {
+            ++completed;
+        } else if (result.IsOk()) {
+            result = rc;
+        }
+    }
+    return result;
+}
+
 Status UrmaManager::UrmaRead(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localSegAddress,
                              const uint64_t &localSegSize, const uint64_t &localObjectAddress, const uint64_t &dataSize,
                              const uint64_t &metaDataSize, std::vector<uint64_t> &keys)

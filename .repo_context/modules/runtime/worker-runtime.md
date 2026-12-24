@@ -734,3 +734,13 @@ Coordinator WORKER adds a membership-prefix watch. `TopologyEngine::EnqueueCoord
 
 - Heartbeat recovery probes reuse the client RPC authentication mode and owned credential provider through
   `CreateRpcChannel`; the stable per-Worker connection group isolates stale pooled sockets without bypassing signing.
+
+## Native memory-only READ
+
+- `WorkerOcServiceGetImpl` handles proxy windows, per-client sessions and a shared export budget for
+  direct clients and peer Workers. `native_read_pool_mb=0` disables binding. Direct grants additionally
+  require `native_read_trusted_client`. Signed peer RPCs delegate to `ApplyPeerReadLease`.
+- `native_read_exports.h` holds the source allocation through explicit release. Uncertain DMA or missing
+  client teardown can retain memory. The trusted arena is not an object-scoped hardware permission.
+- Proxy results use the normal SHM metadata header and reference table. Test short reads as well as
+  refresh with zero WRs, per-rail completion failure and shutdown. See `NativeReadSessionTest`.

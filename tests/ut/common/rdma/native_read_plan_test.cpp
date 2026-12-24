@@ -1,0 +1,196 @@
+/**
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <gtest/gtest.h>
+#include "datasystem/common/rdma/native_read_plan.h"
+
+namespace datasystem::urma_read {
+namespace {
+struct Address {
+    std::string hostname = "worker";
+    std::string host() const { return hostname; }
+    int port() const { return 1234; }
+};
+
+struct Remote {
+    uint64_t base = 1000;
+    uint64_t data = 32;
+    Address peer;
+    uint64_t seg_va() const { return base; }
+    uint64_t seg_data_offset() const { return data; }
+    const Address &request_address() const { return peer; }
+    std::string client_id() const { return {}; }
+};
+
+struct Span {
+    Remote remote;
+    uint64_t offset;
+    uint64_t length;
+    std::string instanceId = "epoch";
+};
+
+struct Result {
+    bool ok = true;
+    bool IsOk() const { return ok; }
+    bool IsError() const { return !ok; }
+};
+
+TEST(NativeReadPlan, CompactAndFoldButNeverBridgeGaps)
+{
+    std::vector<Span> spans{ { {}, 100, 8 }, { {}, 108, 16 }, { {}, 125, 7 }, { {}, 128, 3 } };
+    Plan plan;
+    ASSERT_TRUE(Build(spans, 9000, 34, 16, 2, 1, plan));
+    EXPECT_TRUE(plan.rails[0].empty());
+    const auto &pieces = plan.rails[1];
+    ASSERT_EQ(pieces.size(), 4u);
+    EXPECT_EQ(pieces[0].source, 1132u);
+    EXPECT_EQ(pieces[0].size, 16u);
+    EXPECT_EQ(pieces[1].source, 1148u);
+    EXPECT_EQ(pieces[1].size, 8u);
+    EXPECT_EQ(pieces[2].source, 1157u);
+    EXPECT_EQ(pieces[2].destination, 9024u);
+    EXPECT_EQ(pieces[3].destination, 9031u);
+    EXPECT_EQ(pieces[3].source, 1160u);
+}
+
+TEST(NativeReadPlan, BoundsAndGenerationBeforePosting)
+{
+    std::vector<Span> spans{ { {}, 0, 4 }, { {}, 10, 8 } };
+    Plan plan;
+    EXPECT_FALSE(Build(spans, 8000, 11, 32, 1, 0, plan));
+    EXPECT_FALSE(Build(spans, 8000, 12, 0, 1, 0, plan));
+    EXPECT_FALSE(Build(spans, UINT64_MAX - 11, 12, 32, 1, 0, plan));
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, 0, 0, plan));
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, MAX_PACKED_RAILS + 1, 0, plan));
+    spans[1].instanceId = "older";
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, 1, 0, plan));
+    spans[1].instanceId = "epoch";
+    spans[1].remote.peer.hostname = "someone-else";
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, 1, 0, plan));
+    spans[1].remote.peer.hostname = "worker";
+    spans[0].offset = UINT64_MAX;
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, 1, 0, plan));
+    spans[0].offset = 0;
+    spans[0].remote.data = UINT64_MAX;
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, 1, 0, plan));
+    spans[0].remote.data = UINT64_MAX - spans[0].remote.base - 2;
+    EXPECT_FALSE(Build(spans, 8000, 12, 32, 1, 0, plan));
+}
+
+TEST(NativeReadPlan, TwoRailsOutOfOrderManyChains)
+{
+    Plan plan;
+    constexpr uint64_t total = 2 * STRIPE_THRESHOLD + 1;
+    std::vector<Span> spans{ { {}, 12, total } };
+    ASSERT_TRUE(Build(spans, 2048, total, 256, 2, 0, plan));
+    EXPECT_EQ(plan.rails[1][0].source, 1044u + (total + 1) / 2);
+    EXPECT_EQ(plan.rails[1][0].destination, 2048u + (total + 1) / 2);
+    std::vector<uint8_t> covered(total);
+    NativeReadStats stats;
+    auto post = [&](size_t, const Piece *list, size_t n, Submitted &out) {
+        ++stats.posts;
+        out.count = n;
+        for (size_t j = 0; j < n; ++j) {
+            out.keys[j] = list[j].destination;
+            EXPECT_EQ(list[j].source - 1044, list[j].destination - 2048);
+            for (size_t k = 0; k < list[j].size; ++k) {
+                ++covered.at(list[j].destination - 2048 + k);
+            }
+        }
+        return Result{};
+    };
+    auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+        EXPECT_GE(stats.posts, 2u);
+        for (size_t j = out.count; j > 0; --j) {
+            EXPECT_GE(out.keys[j - 1], 2048u);
+            ++completed;
+        }
+        return Result{};
+    };
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait).IsOk());
+    EXPECT_EQ(stats.bytes, total);
+    EXPECT_EQ(stats.wrs, 129u);
+    EXPECT_EQ(stats.completed, stats.wrs);
+    EXPECT_EQ(stats.posts, 5u);
+    EXPECT_EQ(stats.rails, 2u);
+    EXPECT_TRUE(stats.drained);
+    EXPECT_EQ(std::count(covered.begin(), covered.end(), 1), static_cast<int64_t>(total));
+}
+
+TEST(NativeReadPlan, RejectSuffixDrainAllSubmittedAndQuarantineTimeout)
+{
+    Plan plan;
+    for (size_t rail = 0; rail < 2; ++rail) {
+        ASSERT_TRUE(plan.Add(rail, 100, 100, 900 + rail * 100, 80, 1));
+    }
+    for (bool timeout : { false, true }) {
+        NativeReadStats stats;
+        auto post = [&](size_t rail, const Piece *, size_t n, Submitted &out) {
+            ++stats.posts;
+            out.count = rail == 1 ? 2u : n;
+            return Result{ rail == 0 };
+        };
+        size_t waits = 0;
+        auto wait = [&](size_t rail, const Submitted &out, uint64_t &completed) {
+            ++waits;
+            bool failed = timeout && rail == 0;
+            completed += out.count - size_t(failed);
+            return Result{ !failed };
+        };
+        EXPECT_TRUE(Execute<Result>(plan, stats, post, wait).IsError());
+        EXPECT_EQ(stats.posts, 2u);
+        EXPECT_EQ(waits, 2u);
+        EXPECT_EQ(stats.wrs, CHAIN + 2);
+        EXPECT_EQ(stats.drained, !timeout);
+        EXPECT_EQ(stats.railBytes[1], 2u);
+    }
+}
+
+TEST(NativeReadPlan, SplitSmallBatchAndVaryDoorbellSize)
+{
+    Plan plan;
+    std::vector<Span> spans{ { {}, 0, 100 } };
+    ASSERT_TRUE(Build(spans, 5000, 100, 4, 2, 1, plan, 1));
+    ASSERT_EQ(plan.rails[1].size(), 13u);
+    ASSERT_EQ(plan.rails[0].size(), 13u);
+    EXPECT_EQ(plan.rails[0].front().destination, 5050u);
+    for (size_t depth : { 1, 7, 32 }) {
+        NativeReadStats stats;
+        auto post = [&](size_t, const Piece *, size_t n, Submitted &out) {
+            ++stats.posts;
+            out.count = n;
+            return Result{};
+        };
+        auto wait = [](size_t, const Submitted &out, uint64_t &completed) {
+            completed += out.count;
+            return Result{};
+        };
+        EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, depth).IsOk());
+        EXPECT_EQ(stats.wrs, 26u);
+        EXPECT_EQ(stats.bytes, 100u);
+        EXPECT_EQ(stats.posts, 2 * ((13 + depth - 1) / depth));
+    }
+}
+
+TEST(NativeReadPlan, ProviderBadWrMustBelongToSubmittedList)
+{
+    int chain[4]{};
+    int other = 0;
+    EXPECT_EQ(Accepted(chain, 4, &chain[0], false), 0u);
+    EXPECT_EQ(Accepted(chain, 4, &chain[2], false), 2u);
+    EXPECT_EQ(Accepted(chain, 4, &chain[2], true), 4u);
+    EXPECT_EQ(Accepted(chain, 4, &other, false), 4u);
+    EXPECT_EQ(Accepted<int>(chain, 4, nullptr, false), 4u);
+}
+}  // namespace
+}  // namespace datasystem::urma_read

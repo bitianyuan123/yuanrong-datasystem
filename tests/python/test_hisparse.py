@@ -393,6 +393,164 @@ class PackedKV(IntervalKV):
         return result
 
 
+class NativeReadKV(PackedKV):
+    def __init__(self):
+        super().__init__()
+        self.packed_intervals = True
+        self.releases = 0
+        self.fail = False
+
+    def supports_native_reads(self):
+        return True
+
+    def native_read_intervals(self, mode, intervals, *, trusted):
+        if self.fail:
+            raise RuntimeError("READ unavailable")
+        if (mode == "client") != trusted:
+            raise AssertionError("incorrect trust boundary")
+        return super().read_intervals(intervals)
+
+    def release_native_reads(self):
+        self.releases += 1
+
+    def native_read_stats(self):
+        return {"batches": len(self.requests)}
+
+
+class NativeReadTest(unittest.TestCase):
+    def test_native_exact_groups_share_window_and_release_only_after_last_consumer(self):
+        for mode in ("worker", "client"):
+            reader, writer = NativeReadKV(), NativeReadKV()
+            reader.values = writer.values
+            native, other = (reader, writer) if mode == "worker" else (writer, reader)
+            store = HiSparseStore(reader, 64, owner_client=writer, native_read_mode=mode,
+                                  native_read_trusted=mode == "client", integrity_mode="standard", profile=True)
+            a, b = store.private_request(), store.private_request()
+            x, y = a.put("x", b"abcdefgh"), b.put("y", b"12345678")
+            reader.reads.clear()
+            writer.reads.clear()
+            intervals = ((1, 2), (6, 1))
+            leases, stats = store.acquire_scoped_sparse_reads(
+                [(a.store, x, intervals), (b.store, y, ((3, 2),)), (a.store, x, intervals)])
+            self.assertEqual([bytes(lease.view) for lease in leases], [b"bcg", b"45", b"bcg"])
+            self.assertEqual([stats["native_calls"], stats["native_keys"], store.window_used], [1, 2, 5])
+            self.assertEqual(native.requests, [[(x.key, 1, 2), (x.key, 6, 1), (y.key, 3, 2)]])
+            self.assertFalse(other.requests or reader.reads or writer.reads)
+            self.assertEqual(store.profile_snapshot()[f"read_native_{mode}_bytes"], 5)
+            self.assertEqual(store.native_read_stats(), {"batches": 1})
+            with self.assertRaises(BufferError):
+                store.release_native_reads()
+            with self.assertRaises(RuntimeError):
+                a.store.release_native_reads()
+            for lease in leases:
+                lease.release()
+            self.assertEqual(store.window_used, 0)
+            cache = store.read_mapping_cache(Mock)
+            self.assertIs(cache, b.store.read_mapping_cache(Mock))
+            cache.close.side_effect = lambda: self.assertEqual(native.releases, 0)
+            store.release_native_reads()
+            cache.close.assert_called_once()
+            self.assertEqual((native.releases, other.releases), (1, 0))
+            with ThreadPoolExecutor(1) as pool:
+                with a.store.prefetch(x, executor=pool).result() as lease:
+                    self.assertEqual(bytes(lease.view), b"abcdefgh")
+            self.assertEqual(native.requests[-1], [(x.key, 0, 8)])
+            store.release_native_reads()
+            a.close()
+            b.close()
+
+    def test_native_full_batches_split_at_byte_limit_and_keep_sampling(self):
+        client = NativeReadKV()
+        store = HiSparseStore(client, 32, native_read_mode="worker", profile=True,
+                              integrity_mode="sample", integrity_sample_bps=10000)
+        refs = [store.put(op, b"abcdef") for op in ("a", "b", "c")]
+        with patch("yr.datasystem.hisparse._PACKED_BYTES", 12):
+            leases, stats = store.acquire_sparse_reads([(ref, [(1, 1)]) for ref in refs])
+        self.assertEqual([len(batch) for batch in client.requests], [2, 1])
+        self.assertEqual(stats["native_calls"], 2)
+        self.assertEqual(stats["verified_bytes"], 18)
+        for lease in leases:
+            lease.release()
+
+    def test_native_verification_and_no_fallback_on_failure(self):
+        client = NativeReadKV()
+        store = HiSparseStore(client, 64, native_read_mode="worker", profile=True, sparse_chunk_bytes=4)
+        ref = store.put("a", b"abcdefgh")
+        client.reads.clear()
+        client.values[ref.key] = b"Abcdefgh"
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            store.acquire_sparse_reads([(ref, [(0, 1)])])
+        self.assertEqual(client.requests, [[(ref.key, 0, 4)]])
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            store.acquire_read(ref)
+        client.fail = True
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            store.acquire_reads([ref])
+        self.assertFalse(client.reads)
+        self.assertEqual(store.window_used, 0)
+        self.assertEqual(store.profile_snapshot()["read_native_worker_failures"], 1)
+
+    def test_drain_rejects_concurrent_reads_and_keeps_guard_on_error(self):
+        client = NativeReadKV()
+        store = HiSparseStore(client, 64, native_read_mode="worker", integrity_mode="standard")
+        ref = store.put("k", b"abcd")
+        cache = store.read_mapping_cache(Mock)
+
+        def close():
+            with self.assertRaises(BufferError):
+                store.acquire_read(ref)
+            with self.assertRaises(BufferError):
+                store.release_native_reads()
+            raise RuntimeError("quarantined")
+
+        cache.close.side_effect = close
+        with self.assertRaisesRegex(RuntimeError, "quarantined"):
+            store.release_native_reads()
+        self.assertIs(cache, store.read_mapping_cache(Mock))
+        self.assertEqual(client.releases, 0)
+        cache.close.side_effect = None
+        store.release_native_reads()
+        self.assertEqual(client.releases, 1)
+
+    def test_native_refuses_legacy_and_unpacked_routes_before_publication(self):
+        client = NativeReadKV()
+        with self.assertRaisesRegex(ValueError, "data2"):
+            HiSparseStore(client, 64, native_read_mode="worker", sparse_chunk_bytes=0, integrity_mode="strict")
+        for setting in ("HISPARSE_PACKED_INTERVALS", "HISPARSE_PACKED_SINGLETONS"):
+            with patch.dict("os.environ", {setting: "0"}), self.assertRaisesRegex(ValueError, setting):
+                HiSparseStore(client, 64, native_read_mode="worker", integrity_mode="standard")
+        for budget, payload in ((0, b"abcd"), (100, b"abcdefgh")):
+            store = HiSparseStore(client, 64, native_read_mode="worker", integrity_mode="strict",
+                                  sparse_chunk_bytes=4, sparse_index_max_bps=budget)
+            with self.assertRaisesRegex(ValueError, "two checksum chunks"):
+                store.begin_write("a", len(payload))
+            with self.assertRaisesRegex(ValueError, "two checksum chunks"):
+                store.put("a", payload)
+            with self.assertRaisesRegex(ValueError, "two checksum chunks"):
+                store.put_batch([("b", payload)])
+            self.assertFalse(client.values)
+            self.assertEqual(store.window_used, 0)
+        old = HiSparseStore(client, 64, integrity_mode="strict", sparse_chunk_bytes=0).put("old", b"abcd")
+        for operation in (lambda: store.acquire_read(old), lambda: store.acquire_sparse_reads([(old, [(0, 1)])])):
+            with self.assertRaisesRegex(ValueError, "Republish"):
+                operation()
+        self.assertFalse(client.requests)
+        self.assertEqual(store.window_used, 0)
+
+    def test_disabled_unchanged_and_invalid_routes_rejected(self):
+        store = HiSparseStore(MemoryKV(), 64)
+        self.assertEqual(store.native_read_mode, "off")
+        self.assertEqual(store.native_read_stats(), {})
+        store.release_native_reads()
+        with self.assertRaisesRegex(RuntimeError, "bindings"):
+            HiSparseStore(MemoryKV(), 64, native_read_mode="worker", integrity_mode="standard")
+        for mode, options in (("client", {}), ("worker", {"durable": True}),
+                              ("client", {"native_read_trusted": 1}), ("worker", {"rh2d_mode": "auto"}),
+                              ("worker", {"packed_intervals": False}), ("write", {})):
+            with self.assertRaises(ValueError):
+                HiSparseStore(NativeReadKV(), 64, native_read_mode=mode, **options)
+
+
 class PackedIntervalTest(unittest.TestCase):
     def setUp(self):
         self.client = PackedKV()

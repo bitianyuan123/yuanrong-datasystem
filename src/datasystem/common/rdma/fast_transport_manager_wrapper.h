@@ -21,6 +21,7 @@
 #ifndef DATASYSTEM_COMMON_FAST_TRANSPORT_MANAGER_WRAPPER_H
 #define DATASYSTEM_COMMON_FAST_TRANSPORT_MANAGER_WRAPPER_H
 
+#include "datasystem/common/rdma/native_read_plan.h"
 #include "datasystem/common/rdma/rdma_util.h"
 #include "datasystem/common/object_cache/ub_port_health.h"
 #include "datasystem/common/rdma/urma_send_lane.h"
@@ -38,6 +39,18 @@
 #include "datasystem/protos/meta_transport.pb.h"
 
 namespace datasystem {
+
+struct NativeReadSpan {
+    UrmaRemoteAddrPb remote;
+    uint64_t offset;
+    uint64_t length;
+    std::string instanceId;
+};
+
+// The caller owns both leases. On error, retain both if stats.drained is false.
+Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBase, uint64_t localSize,
+                      uint64_t destination, uint64_t capacity, NativeReadStats &stats,
+                      const std::function<int64_t()> &remainingMs);
 
 bool NeedDelayReleaseShmUnit(const Status &status);
 

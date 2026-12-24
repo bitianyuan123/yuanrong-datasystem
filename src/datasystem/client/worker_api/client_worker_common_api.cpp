@@ -1058,6 +1058,27 @@ void ClientWorkerRemoteCommonApi::PostRegisterClient(int32_t timeoutMs, const Re
     }
 }
 
+Status IClientWorkerCommonApi::RefreshNativeReadConnection(const std::string &, const std::string &)
+{
+    RETURN_STATUS(K_NOT_SUPPORTED, "Native READ requires a remote Worker connection");
+}
+
+Status ClientWorkerRemoteCommonApi::RefreshNativeReadConnection(const std::string &peer, const std::string &instanceId)
+{
+    CHECK_FAIL_RETURN_STATUS(!instanceId.empty() && peer == hostPort_.ToString(), K_URMA_NEED_CONNECT,
+                             "Native READ grant does not belong to the connected Worker");
+    CHECK_FAIL_RETURN_STATUS(IsUrmaEnabled() && (!HasClientTransportPolicy() || ClientPrefersUrma()), K_NOT_SUPPORTED,
+                             "Native READ requires an enabled UB endpoint");
+    auto remaining = ApiDeadline::Instance().ApiRemainingUs();
+    CHECK_FAIL_RETURN_STATUS(remaining > 0, K_RPC_DEADLINE_EXCEEDED, "Native READ handshake deadline");
+    const auto version = workerVersion_.load(std::memory_order_relaxed);
+    GetRequestContext()->reqTimeoutDuration.InitUs(remaining);
+    RETURN_IF_NOT_OK(TryUrmaHandshake(version, false));
+    CHECK_FAIL_RETURN_STATUS(workerVersion_.load(std::memory_order_relaxed) == version && CanUseUbDataPlane(),
+                             K_URMA_NEED_CONNECT, "Worker changed or UB unavailable during native READ refresh");
+    return CheckTransportConnectionStable(peer, instanceId);
+}
+
 Status ClientWorkerRemoteCommonApi::TryFastTransportAfterHeartbeat()
 {
     if (!pendingFtHandshake_.has_value()) {

@@ -383,6 +383,8 @@ public:
      */
     virtual Status TryFastTransportAfterHeartbeat() = 0;
 
+    virtual Status RefreshNativeReadConnection(const std::string &peer, const std::string &instanceId);
+
     /**
      * @brief Update token for yr iam
      * @param[in] Token message for auth certification
@@ -473,6 +475,7 @@ public:
     Status Disconnect(bool isDestruct) override;
     Status Reconnect() override;
     Status TryFastTransportAfterHeartbeat() override;
+    Status RefreshNativeReadConnection(const std::string &peer, const std::string &instanceId) override;
     Status UpdateToken(SensitiveValue &token) override;
     Status UpdateAkSk(const std::string &accessKey, SensitiveValue &secretKey) override;
 

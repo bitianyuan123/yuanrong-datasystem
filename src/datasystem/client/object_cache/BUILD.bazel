@@ -68,6 +68,7 @@ ds_cc_library(
     visibility = ["//visibility:public"],
     alwayslink = True,
     deps = [
+        "//src/datasystem/common/object_cache:native_read",
         ":exist_handler",
         ":hixl_device_batch",
         ":object_control_rpc_client",

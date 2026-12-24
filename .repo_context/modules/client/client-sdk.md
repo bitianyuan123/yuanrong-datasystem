@@ -1377,3 +1377,12 @@ vector+set per failover call.
 - End-to-end usage, memory accounting, recovery and validation commands are in
   `docs/source_zh_cn/best_practices/hisparse_host_pool.md`. The SDK unit tests are in
   `tests/python/test_hisparse.py` and the live-worker test is part of `test_kv_cache_client.py`.
+
+## Optional native READ sessions
+
+- `HiSparseStore` selects `off`, local Worker proxy or trusted Client READ. The two new paths require
+  explicit placements, volatile indexed objects and matching native bindings. `ReadNativeIntervals` bypasses
+  the ordinary Get transport only after validating the session and capabilities. Release at the root store.
+- A borrowed receive window and its mapping have distinct lifetimes. A completion failure cannot release
+  an unresolved buffer. Consult `docs/source_zh_cn/best_practices/hisparse_host_pool.md` for recovery limits.
+- Regression coverage includes `NativeReadSessionTest` and `tests/python/test_hisparse.py`.

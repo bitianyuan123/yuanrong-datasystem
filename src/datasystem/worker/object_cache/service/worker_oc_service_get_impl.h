@@ -46,6 +46,8 @@
 
 #include "datasystem/cluster/model/topology_snapshot.h"
 
+#include "datasystem/worker/object_cache/native_read_exports.h"
+
 namespace datasystem {
 class PerfPoint;
 
@@ -80,6 +82,8 @@ public:
      * @return Status of the call.
      */
     Status Get(std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> &serverApi);
+
+    Status ApplyPeerReadLease(const BatchGetObjectRemoteReqPb &req, NativeReadReplyPb &reply);
 
     void SetUbHealthSummaryProvider(UbHealthSummaryProvider provider)
     {
@@ -269,6 +273,15 @@ public:
                                  int32_t timeoutMs, UbHealthSummary &summary);
 
 private:
+    native_read::Exports nativeExports_;
+    native_read::ProxyTable nativeProxies_;
+    Status NativePeerRequest(const std::string &address, const std::string &session,
+                             BatchGetObjectRemoteReqPb &batch, NativeReadReplyPb &reply);
+    Status BindNativeSources(const std::vector<std::string> &cold, native_read::Session &state);
+    Status ReadNativeWindow(const GetReqPb &req, const std::vector<std::string> &keys,
+                            const std::vector<packed::Group> &groups, native_read::Session &state, GetRspPb &rsp);
+    Status HandleNativeRead(const GetReqPb &req, const std::string &tenant, const std::vector<std::string> &keys,
+                            const std::vector<packed::Group> &groups, GetRspPb &rsp);
     Status GetPacked(const GetReqPb &req, const std::string &tenantId,
                      std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> api);
     Status LoadPacked(const GetReqPb &req, const std::vector<std::string> &keys,

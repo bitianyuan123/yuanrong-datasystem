@@ -32,6 +32,7 @@
 
 #include <bthread/mutex.h>
 
+#include "datasystem/common/rdma/native_read_plan.h"
 #include "datasystem/common/rdma/packed_rails.h"
 #include "datasystem/common/rdma/urma_async_event_handler.h"
 #include "datasystem/common/rdma/urma_dlopen_util.h"
@@ -125,6 +126,18 @@ public:
      * @return Reference of UrmaManager
      */
     static UrmaManager &Instance();
+
+    uint64_t MaxNativeReadBytes() const
+    {
+        return urmaResource_ == nullptr ? 0 : urmaResource_->GetMaxReadSize();
+    }
+
+    Status CheckNativeReadSegments(const urma_read::Endpoint &peer, const std::vector<urma_read::Piece> &pieces,
+                                   size_t begin);
+    Status PostNativeReads(const urma_read::Endpoint &peer, const urma_read::Piece *pieces, size_t count,
+                           urma_read::Submitted &out, uint64_t &posts);
+    Status WaitNativeReads(const urma_read::Submitted &submitted, const std::function<int64_t()> &remainingMs,
+                           uint64_t &completed);
 
     uint64_t MaxGatherWriteBytes() const
     {

@@ -1633,6 +1633,10 @@ Status WorkerWorkerOCServiceImpl::BatchGetObjectRemoteImpl(BatchGetObjectRemoteR
                                                            std::vector<HitSource> &stagedHits,
                                                            BatchRh2dContext &batchTransportContext)
 {
+    if (req.has_native_read()) {
+        CHECK_FAIL_RETURN_STATUS(ocClientWorkerSvc_->getProc_ != nullptr, K_NOT_READY, "Object service unavailable");
+        return ocClientWorkerSvc_->getProc_->ApplyPeerReadLease(req, *rsp.mutable_native_read());
+    }
     if (req.read_interval_counts_size()) {
         CHECK_FAIL_RETURN_STATUS(!req.has_hixl_reader() && !batchTransportContext.IsUrmaTcpFallback(),
                                  K_INVALID, "Packed reads require an explicit supported transport");
