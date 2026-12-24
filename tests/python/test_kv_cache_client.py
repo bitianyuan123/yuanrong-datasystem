@@ -756,6 +756,33 @@ class TestKVClientMethods(unittest.TestCase):
         finally:
             req.close(batch_size=64)
 
+    def test_hisparse_adopted_handoff_keeps_original_payload(self):
+        producer = KVClient(self.host, self.port, enable_cross_node_connection=False)
+        decoder = KVClient(self.host, self.port, enable_cross_node_connection=False)
+        producer.init()
+        decoder.init()
+        ns = self.random_str()
+        p = HiSparseStore(producer, 8192, namespace=ns)
+        d = HiSparseStore(decoder, 8192, namespace=ns)
+        source = p.private_request()
+        data = b"KV" * 2048
+        ref = source.put("private", data)
+        source.seal_handoff("ticket", {"kv": ref}, {"valid": 4})
+        held = d.claim_handoff("ticket", "decoder").adopt()
+        try:
+            source.finish_handoff("ticket")
+            self.assertEqual(p.handoff_status("ticket"), "adopted")
+            self.assertEqual(held.shards["kv"].key, ref.key)
+            with held.store.acquire_read(ref) as lease:
+                self.assertEqual(bytes(lease.view), data)
+                with self.assertRaises(BufferError):
+                    held.release()
+        finally:
+            held.release()
+        self.assertEqual(p.handoff_status("ticket"), "released")
+        self.assertEqual(producer.query_object_sizes([ref.key]), [0])
+        p.purge_handoffs_offline(["ticket"])
+
     def test_hisparse_immutable_owner_and_nested_refs(self):
         reader = KVClient(self.host, self.port)
         movable_writer = KVClient(self.host, self.port, enable_cross_node_connection=True)

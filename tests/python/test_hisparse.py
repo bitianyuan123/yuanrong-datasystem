@@ -458,6 +458,22 @@ class BoundPrivateCommitTest(unittest.TestCase):
         self.assertIsNone(restored.store.query_commit(lease.op_id))
         self.assertFalse(self.kv.values)
 
+    def test_adopt_bound_inventory_includes_unoffered_versions(self):
+        ref = self.store.commit(self.prepare("row"))
+        other = self.store.commit(self.prepare("other"))
+        self.req.seal_handoff("room", {"kv": ref}, {})
+        claim = self.root.claim_handoff("room", "decoder")
+        held = claim.adopt()
+        self.req.finish_handoff("room")
+        with held.store.acquire_read(ref) as lease:
+            self.assertEqual(bytes(lease.view), b"abc")
+        with self.assertRaises(ValueError):
+            held.store.acquire_read(other)
+        held.release()
+        self.assertEqual(self.kv.exist([ref.key, other.key]), [False, False])
+        self.root.purge_handoffs_offline(["room"])
+        self.assertFalse(self.kv.values)
+
     def test_handoff_validates_bound_shards_and_retains_cleanup_inventory(self):
         ref = self.store.commit(self.prepare("row"))
         unused = self.store.commit(self.prepare("other"))
@@ -1645,6 +1661,60 @@ class LiveManifestTest(unittest.TestCase):
         self.assert_live(0, 0)
         self.assertFalse(any(self.kv.references.values()))
 
+    def test_independent_releases_use_one_admission_and_distinct_lifetimes(self):
+        snap = self.store.resolve_snapshot(["a", "b", "hole"])
+        self.assertEqual(snap.retain_independent([]), {})
+        with self.assertRaises(PrefixUnavailableError):
+            snap.retain_independent(["a", "hole"])
+        with patch.object(self.kv, "increase_refs", wraps=self.kv.increase_refs) as take, \
+                patch.object(self.store, "_present", wraps=self.store._present) as check:
+            pages = snap.retain_independent(["b", "a", "b"])
+            self.assertEqual(list(pages), ["b", "a"])
+            take.assert_called_once_with([self.b.key, self.a.key])
+            self.assertEqual(check.call_count, 1)
+        self.assert_live(2, 2 * self.size)
+        pages["b"].release()
+        pages["b"].release()
+        self.assert_live(1, self.size)
+        self.assertEqual(self.kv.references[self.b.key], 0)
+        self.assertEqual(pages["a"]["kv"], self.a)
+        self.assertEqual(self.kv.references[self.a.key], 1)
+        pages["a"].release()
+        self.assert_live(0, 0)
+
+    def test_independent_shared_keys_and_partial_acquisitions(self):
+        self.store.publish_manifest("alias", {"kv": self.a}, op_id="alias-pub")
+        snap = self.store.resolve_snapshot(["a", "alias", "b"])
+        pages = snap.retain_independent(["a", "alias"])
+        self.assertEqual(self.kv.references[self.a.key], 2)
+        pages["a"].release()
+        self.assertEqual(self.kv.references[self.a.key], 1)
+        pages["alias"].release()
+        self.assert_live(0, 0)
+        take = self.kv.increase_refs
+
+        def reject_b(keys):
+            return keys if self.b.key in keys else take(keys)
+
+        with patch.dict(HiSparseStore._hold_keys.__globals__, _NATIVE_GET_LIMIT=1), \
+                patch.object(self.kv, "increase_refs", side_effect=reject_b):
+            for names in (["a", "b"], ["alias", "a", "b"]):
+                with self.assertRaises(RuntimeError):
+                    snap.retain_independent(names)
+                self.assertFalse(any(self.kv.references.values()))
+                self.assert_live(0, 0)
+
+    def test_independent_rolls_back_changed_directory_and_expired_snapshot(self):
+        snap = self.store.resolve_snapshot(["a", "b"])
+        with patch.object(self.store, "_present", return_value=[True]):
+            with self.assertRaisesRegex(RuntimeError, "directory"):
+                snap.retain_independent(["a", "b"])
+        self.assertFalse(any(self.kv.references.values()))
+        self.assert_live(0, 0)
+        self.store.purge_offline([])
+        with self.assertRaises(PrefixUnavailableError):
+            snap.retain_independent(["a"])
+
     def test_group_rejects_gap_deletion_and_invalidation_without_leaks(self):
         snap = self.store.resolve_snapshot(["a", "b", "hole"])
         with snap.retain_group([]) as pages:
@@ -1902,6 +1972,220 @@ class LiveManifestTest(unittest.TestCase):
         stats = self.store.profile_snapshot()
         self.assertEqual((stats["resolve_manifest_fetch_keys"], stats["resolve_manifest_fetch_calls"]), (1001, 2))
         self.assertEqual((stats["resolve_manifest_get_keys"], stats["resolve_manifest_get_calls"]), (1, 1))
+
+
+class AdoptedHandoffTest(unittest.TestCase):
+    def setUp(self):
+        self.kv = MemoryKV()
+        self.p = HiSparseStore(self.kv, 16)
+        self.d = HiSparseStore(self.kv, 16)
+        self.source = self.p.private_request()
+        self.ref = self.source.put("kv", b"abcd")
+        self.stray = self.source.put("other", b"def")
+
+    def claim(self):
+        self.source.seal_handoff("ticket", {"0/kv": self.ref, "alias": self.ref}, {"rows": 2})
+        return self.d.claim_handoff("ticket", "D")
+
+    def test_adopt_transfers_cleanup_without_reading_data_or_copying(self):
+        producer_guard = self.source.store.acquire_cached_read_guard(self.ref)
+        with self.assertRaises(BufferError):
+            self.claim()
+        producer_guard.release()
+        claim = self.claim()
+        self.kv.reads.clear()
+        payload = self.kv.values[self.ref.key]
+        guard = claim.store.acquire_cached_read_guard(self.ref)
+        held = claim.adopt()
+        self.assertIs(held, claim.adopt())
+        self.assertIs(held.store, claim.store)
+        self.assertIs(held, self.d.claim_handoff("ticket", "D").adopt())
+        self.assertEqual(held.metadata, {"rows": 2})
+        self.assertFalse(claim.adoption_pending)
+        self.assertEqual({k for k, n in self.kv.references.items() if n}, {self.ref.key})
+        self.assertEqual(self.p.handoff_status("ticket"), "adopted")
+        self.assertEqual(self.kv.references[self.ref.key], 1)
+        self.assertEqual(self.kv.references[self.stray.key], 0)
+        self.assertFalse(self.kv.reads)
+        self.assertIs(payload, self.kv.values[self.ref.key])
+        with self.assertRaises(CommitConflict):
+            HiSparseStore(self.kv, 16).claim_handoff("ticket", "D")
+        for action in (claim.ack, claim.abort):
+            with self.assertRaises(CommitConflict):
+                action()
+        self.assertFalse(self.source.cancel_handoff("ticket"))
+        self.source.finish_handoff("ticket")
+        self.source.finish_handoff("ticket")
+        self.p.private_request(self.source.secret).finish_handoff("ticket")
+        with self.assertRaises(BufferError):
+            self.p.purge_handoffs_offline(["ticket"])
+        with self.assertRaises(BufferError):
+            held.release()
+        guard.release()
+        self.assertFalse(hasattr(held.store, "put"))
+        with self.assertRaises(ValueError):
+            held.store.acquire_read(self.stray)
+        with held.store.acquire_read(held.shards["0/kv"]) as lease:
+            self.assertEqual(bytes(lease.view), b"abcd")
+            with self.assertRaises(BufferError):
+                held.release()
+        held.release()
+        held.release()
+        self.assertFalse(any(self.kv.references.values()))
+        self.assertEqual(self.p.handoff_status("ticket"), "released")
+        with self.assertRaises(ValueError):
+            held.store.acquire_read(self.ref)
+        self.p.purge_handoffs_offline(["ticket"])
+        self.p.purge_handoffs_offline(["ticket"])
+        self.assertFalse(self.kv.values)
+
+    def test_adopt_retries_end_and_retirement_without_repinning(self):
+        claim = self.claim()
+        self.kv.fail_before_write = "handoff-end"
+        with self.assertRaises(TimeoutError):
+            claim.adopt()
+        self.assertTrue(claim.adoption_pending)
+        with self.assertRaises(BufferError):
+            self.source.finish_handoff("ticket")
+        with self.assertRaises(CommitConflict):
+            claim.abort()
+        self.kv.fail_write = "handoff-end"
+        with self.assertRaises(TimeoutError):
+            claim.adopt()
+        self.source.finish_handoff("ticket")
+        held = claim.adopt()
+        self.assertEqual(self.kv.references[self.ref.key], 1)
+        self.kv.fail_delete = self.ref.key
+        with self.assertRaises(RuntimeError):
+            held.release()
+        with self.assertRaises(ValueError):
+            held.store.acquire_read(self.ref)
+        self.kv.fail_write = "handoff."
+        with self.assertRaises(TimeoutError):
+            held.release()
+        held.release()
+        self.assertEqual(self.p.handoff_status("ticket"), "released")
+        self.assertFalse(any(self.kv.references.values()))
+        self.p.purge_handoffs_offline(["ticket"])
+        self.assertFalse(self.kv.values)
+
+    def test_partial_logical_release_retries_only_remaining_keys(self):
+        self.source.seal_handoff("two", {"one": self.ref, "two": self.stray}, {})
+        held = self.d.claim_handoff("two", "D").adopt()
+        drop = self.kv.decrease_refs
+
+        def partial(keys):
+            drop(keys[:1])
+            return keys[1:]
+
+        with patch.object(self.kv, "decrease_refs", side_effect=partial):
+            with self.assertRaises(IncompleteRelease):
+                held.release()
+        self.assertTrue(all(self.kv.exist([self.ref.key, self.stray.key])))
+        self.assertEqual(sum(self.kv.references.values()), 1)
+        held.release()
+        self.assertFalse(any(self.kv.references.values()))
+        self.source.finish_handoff("two")
+        self.p.purge_handoffs_offline(["two"])
+        self.assertFalse(self.kv.values)
+
+    def test_snapshot_fence_mismatch_rejects_adoption(self):
+        claim = self.claim()
+        key = self.source.store._fence_key
+        saved = self.kv.values[key]
+        self.kv.values[key] = b'{"state":"sealed"}'
+        with self.assertRaises(CommitConflict):
+            claim.adopt()
+        self.assertFalse(claim.adoption_pending)
+        self.kv.values[key] = saved
+        claim.abort()
+        self.source.finish_handoff("ticket")
+
+    def test_adoption_fails_closed_before_decision(self):
+        claim = self.claim()
+        self.kv.values.pop(self.ref.key)
+        with self.assertRaises(PrefixUnavailableError):
+            claim.adopt()
+        self.assertFalse(claim.adoption_pending)
+        self.assertEqual(self.p.handoff_status("ticket"), "claimed")
+        self.assertFalse(any(self.kv.references.values()))
+        self.kv.values[self.ref.key] = b"abcd"
+        claim.abort()
+        with self.assertRaises(CommitConflict):
+            claim.adopt()
+        self.source.finish_handoff("ticket")
+        self.p.purge_handoffs_offline(["ticket"])
+        self.assertFalse(self.kv.values)
+
+    def test_receiver_authority_cannot_be_inherited_or_reopened(self):
+        claim = self.claim()
+        with patch.object(claim._registry, "_pid", -1):
+            for action in (claim.adopt, claim.abort, lambda: self.d.claim_handoff("ticket", "D")):
+                with self.assertRaisesRegex(RuntimeError, "fork"):
+                    action()
+        held = claim.adopt()
+        with patch.object(claim._registry, "_pid", -1):
+            with self.assertRaisesRegex(RuntimeError, "fork"):
+                held.release()
+        held.release()
+        with self.assertRaises(CommitConflict):
+            claim.adopt()
+
+    def test_concurrent_adopt_and_receiver_first_release(self):
+        claim = self.claim()
+        with ThreadPoolExecutor(4) as pool:
+            handles = list(pool.map(lambda _: claim.adopt(), range(8)))
+            self.assertEqual(len(set(handles)), 1)
+            self.assertEqual(self.kv.references[self.ref.key], 1)
+            list(pool.map(lambda held: held.release(), handles))
+        self.assertFalse(any(self.kv.references.values()))
+        self.source.finish_handoff("ticket")
+        self.p.purge_handoffs_offline(["ticket"])
+        self.assertFalse(self.kv.values)
+
+    def test_pending_private_read_blocks_release(self):
+        held = self.claim().adopt()
+        started, resume = threading.Event(), threading.Event()
+        self.kv.delay_reads = started, resume
+        with ThreadPoolExecutor(1) as pool:
+            read = pool.submit(held.store.acquire_read, self.ref)
+            try:
+                self.assertTrue(started.wait(3))
+                self.source.finish_handoff("ticket")
+                with self.assertRaises(BufferError):
+                    held.release()
+            finally:
+                resume.set()
+            read.result(timeout=3).release()
+        held.release()
+
+    def test_worker_prepare_is_limited_to_claim_and_drained_on_release(self):
+        kv = PackedKV()
+        kv.supports_exact_packed_intervals = lambda: True
+        kv.supports_worker_read = lambda: True
+        kv.prepare_worker_intervals = Mock()
+        kv.release_worker_intervals = Mock()
+        root = HiSparseStore(kv, 16, worker_read={"preauthorize": True}, integrity_mode="standard")
+        req = root.private_request()
+        ref, other = req.put("x", b"abc"), req.put("y", b"def")
+        req.seal_handoff("worker", {"kv": ref}, {})
+        claim = root.claim_handoff("worker", "decode")
+        read = claim.store
+        self.assertTrue(read.worker_read_enabled and read.worker_preauthorize)
+        for operation in (read.prepare_worker_reads, read.release_worker_reads):
+            with self.assertRaises(ValueError):
+                operation([ref, other])
+        self.assertEqual(read.prepare_worker_reads([ref]), 1)
+        extra = root.put("public", b"abc")
+        self.assertEqual(root.prepare_worker_reads([extra]), 1)
+        held = claim.adopt()
+        req.finish_handoff("worker")
+        held.release()
+        kv.release_worker_intervals.assert_called_once_with([ref.key])
+        self.assertEqual(root.worker_read_stats()["live_keys"], 1)
+        root.release_worker_reads()
+        with self.assertRaises(ValueError):
+            read.prepare_worker_reads([ref])
 
 
 class HiSparseTest(unittest.TestCase):

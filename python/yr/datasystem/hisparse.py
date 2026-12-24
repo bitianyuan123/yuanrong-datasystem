@@ -983,18 +983,18 @@ class _ResolvedPages(Mapping):
     def __len__(self):
         return len(self._pages)
 
-    @contextmanager
-    def retain_group(self, page_keys):
-        """Hold one verified set of immutable pages until a common request boundary."""
-        store = self._store
-        keys = tuple(dict.fromkeys(store._page_keys(page_keys)))
-        pages = {key: self._pages[key] for key in keys}
-        if not pages:
-            yield MappingProxyType(pages)
-            return
+    def _admission_pages(self, page_keys):
+        pages = {key: self._pages[key] for key in self._store._page_keys(page_keys)}
         for key, shards in pages.items():
-            if shards is None or self._epoch != store._cached_read_epoch:
+            if shards is None or self._epoch != self._store._cached_read_epoch:
                 raise PrefixUnavailableError(key)
+        return pages
+
+    def _retain_batch(self, pages, dependencies, holds):
+        if not pages:
+            return {}
+        store = self._store
+        keys = tuple(pages)
         live = store._live_manifests
         if live is not None:
             revision = live.revision()
@@ -1002,29 +1002,56 @@ class _ResolvedPages(Mapping):
                 for key, fresh in zip(keys, store.resolve(keys), strict=True):
                     if fresh != pages[key]:
                         raise PrefixUnavailableError(key)
-        dependencies = list(dict.fromkeys(ref.key for shards in pages.values() for ref in shards.values()))
         check = dependencies + [store._key("manifest", key) for key in keys]
+        drops = {}
+        try:
+            for start in range(0, len(dependencies), _NATIVE_GET_LIMIT):
+                group = dependencies[start:start + _NATIVE_GET_LIMIT]
+                holds.enter_context(store._hold_keys(keys[0], {}, group))
+            store._validate_retained(keys[0], check)
+            if self._epoch != store._cached_read_epoch:
+                raise PrefixUnavailableError(keys[0])
+            if live is not None:
+                for key, shards in pages.items():
+                    drop = live.attach(key, shards, self._sizes[key], revision)
+                    if drop is not None:
+                        drops[key] = holds.callback(drop)
+        except BaseException:
+            if live is not None:
+                live.invalidate(keys)
+            raise
+        if store._profile:
+            store._profile.add(retain_snapshot_calls=len(keys), retain_groups=1,
+                               retain_group_keys=len(dependencies))
+        return drops
+
+    @contextmanager
+    def retain_group(self, page_keys):
+        """Hold one verified set of immutable pages until a common request boundary."""
+        pages = self._admission_pages(page_keys)
+        dependencies = list(dict.fromkeys(ref.key for shards in pages.values() for ref in shards.values()))
         with ExitStack() as holds:
-            try:
-                for start in range(0, len(dependencies), _NATIVE_GET_LIMIT):
-                    group = dependencies[start:start + _NATIVE_GET_LIMIT]
-                    holds.enter_context(store._hold_keys(keys[0], {}, group))
-                store._validate_retained(keys[0], check)
-                if self._epoch != store._cached_read_epoch:
-                    raise PrefixUnavailableError(keys[0])
-                if live is not None:
-                    for key, shards in pages.items():
-                        drop = live.attach(key, shards, self._sizes[key], revision)
-                        if drop is not None:
-                            holds.callback(drop)
-            except BaseException:
-                if live is not None:
-                    live.invalidate(keys)
-                raise
-            if store._profile:
-                store._profile.add(retain_snapshot_calls=len(keys), retain_groups=1,
-                                   retain_group_keys=len(dependencies))
+            self._retain_batch(pages, dependencies, holds)
             yield MappingProxyType(pages)
+
+    def retain_independent(self, page_keys):
+        """Acquire in batches and return one separately releasable LogicalRef per distinct page."""
+        pages = self._admission_pages(page_keys)
+        groups = {key: list(dict.fromkeys(ref.key for ref in shards.values())) for key, shards in pages.items()}
+        dependencies = [item for group in groups.values() for item in group]
+        result = {}
+        with ExitStack() as rollback:
+            if len(set(dependencies)) != len(dependencies):
+                for key in pages:
+                    result[key] = rollback.enter_context(self.retain(key))
+            else:
+                drops = self._retain_batch(pages, dependencies, rollback)
+                for key, shards in pages.items():
+                    held = LogicalRef(self._store._reader, shards, groups[key])
+                    held._drop_manifest = drops.get(key)
+                    result[key] = held
+            rollback.pop_all()
+        return result
 
     def retain(self, page_key):
         if self._epoch != self._store._cached_read_epoch:
@@ -2692,6 +2719,13 @@ class HiSparseStore:
     def handoff_status(self, ticket):
         end, gate = self._owner_records(self._key("handoff-end", ticket), self._key("handoff-gate", ticket))
         if end is not None:
+            if end["state"] == "adopted":
+                source = _PrivateStore(self, end["source"])
+                retired, = self._owner_records(source._retired_key)
+                if retired is not None:
+                    if retired != {"ticket": _identifier(ticket)}:
+                        raise CommitConflict("unexpected handoff retirement record")
+                    return "released"
             return end["state"]
         if gate is not None:
             return gate["state"]
@@ -2705,6 +2739,7 @@ class HiSparseStore:
             if self._claim_registry is None:
                 self._claim_registry = _Claims()
             registry = self._claim_registry
+        registry.check_process()
         with registry.lock:
             claim = registry.claims.get(ticket)
             if claim is None:
@@ -3532,7 +3567,7 @@ class PrivateRequest:
                 raise
             parent._checked_record(parent._key("handoff-owner", ticket), reservation)
             status = parent.handoff_status(ticket)
-            if status in ("acked", "aborted"):
+            if status in ("acked", "aborted", "adopted", "released"):
                 return
             if status == "cancelled":
                 raise CommitConflict("handoff was cancelled")
@@ -3571,14 +3606,22 @@ class PrivateRequest:
         parent = store._parent
         with store._lock:
             self._check_ticket(ticket)
+            if store._retired:
+                return
             reservation, = parent._owner_records(parent._key("handoff-owner", ticket))
             owns_ticket = reservation is not None and reservation["source"] == store._source_scope
-            if reservation is None or (owns_ticket and parent.handoff_status(ticket) not in
-                                       ("acked", "aborted", "cancelled")):
+            status = parent.handoff_status(ticket) if owns_ticket else None
+            if reservation is None or (owns_ticket and status not in
+                                       ("acked", "aborted", "cancelled", "adopted", "released")):
                 raise BufferError("handoff has no terminal receipt")
             if store._active:
                 raise BufferError("source has active readers")
             store._closed = True
+            if status in ("adopted", "released"):
+                store._ops.clear()
+                store._bindings = None
+                store._retired = True
+                return
             if owns_ticket:
                 parent._delete_existing([parent._key("handoff-offer", ticket)])
             for op_id in tuple(store._ops):
@@ -3592,8 +3635,13 @@ class PrivateRequest:
 class _Claims:
     def __init__(self):
         self.session_id = uuid.uuid4().hex
+        self._pid = os.getpid()
         self.lock = threading.Lock()
         self.claims = {}
+
+    def check_process(self):
+        if self._pid != os.getpid():
+            raise RuntimeError("handoff authority cannot be inherited after fork")
 
     def remove(self, claim):
         with self.lock:
@@ -3626,6 +3674,27 @@ class _SnapshotReader:
         if any(ref not in self._allowed for ref in refs):
             raise ValueError("shard outside claimed snapshot")
         return refs
+
+    @property
+    def worker_read_enabled(self):
+        return self._store.worker_read_enabled
+
+    @property
+    def worker_preauthorize(self):
+        return self._store.worker_preauthorize
+
+    def prepare_worker_reads(self, refs):
+        refs = self._checked_refs(refs)
+        if not refs:
+            return 0
+        guard = self._store.acquire_cached_read_guard(refs[0])
+        try:
+            return self._store.prepare_worker_reads(refs)
+        finally:
+            guard.release()
+
+    def release_worker_reads(self, refs=None):
+        self._store.release_worker_reads(self._allowed if refs is None else self._checked_refs(refs))
 
     def acquire_reads(self, refs):
         return self._store.acquire_reads(self._checked_refs(refs))
@@ -3720,6 +3789,7 @@ class ClaimedHandoff:
         self._gate = {"state": "claimed", "claimant": _identifier(claimant), "session": registry.session_id}
         self._lock = threading.Lock()
         self._verdict = None
+        self._adoption = None
         self.store = None
 
     def _open(self):
@@ -3744,12 +3814,38 @@ class ClaimedHandoff:
             if not isinstance(offer["metadata"], dict):
                 raise ValueError("invalid handoff metadata")
             p._checked_record(p._key("handoff-gate", self.ticket), self._gate)
+            self._digest = reservation["digest"]
             self.shards = MappingProxyType(shards)
             self.metadata = offer["metadata"]
             self.store = _SnapshotReader(self._source, shards.values())
             return self
 
+    @property
+    def adoption_pending(self):
+        """Only the same adopt() may reconcile a possibly published transfer."""
+        with self._lock:
+            return self._verdict == "adopted" and not self._adoption._confirmed
+
+    def adopt(self):
+        """Transfer cleanup to this live receiver, preserving its existing read guards."""
+        self._registry.check_process()
+        with self._lock:
+            if self._verdict not in (None, "adopted"):
+                raise CommitConflict("receiver already selected another handoff outcome")
+            if self._adoption is None:
+                self._adoption = AdoptedHandoff(self)
+            if self._verdict is None:
+                self._adoption._retain()
+                self._verdict = "adopted"
+            if not self._adoption._confirmed:
+                self._parent._checked_record(self._parent._key("handoff-end", self.ticket),
+                                             {"state": "adopted", "claimant": self._gate["claimant"],
+                                              "source": self._source._source_scope})
+                self._adoption._confirmed = True
+            return self._adoption
+
     def _finish(self, verdict):
+        self._registry.check_process()
         with self._lock:
             if self._verdict not in (None, verdict):
                 raise CommitConflict("receiver already selected another handoff outcome")
@@ -3758,6 +3854,10 @@ class ClaimedHandoff:
                     raise BufferError("drain snapshot DMA and release read leases before acknowledging")
                 self._source._closed = True
             self._verdict = verdict
+            self.store.release_worker_reads()
+            if self._adoption is not None:
+                self._adoption._drop_refs()
+                self._adoption = None
             self._parent._checked_record(self._parent._key("handoff-end", self.ticket),
                                          {"state": verdict, "claimant": self._gate["claimant"]})
             self._registry.remove(self)
@@ -3767,3 +3867,78 @@ class ClaimedHandoff:
 
     def abort(self):
         self._finish("aborted")
+
+
+class AdoptedHandoff:
+    """Single-session read-only owner of a sealed source. Explicitly drain and release."""
+
+    def __init__(self, claim):
+        self._claim = claim
+        self.ticket = claim.ticket
+        self.store = claim.store
+        self.shards = claim.shards
+        self.metadata = claim.metadata
+        self._holds = []
+        self._confirmed = False
+        self._released = False
+
+    def _drop_refs(self):
+        while self._holds:
+            self._holds[-1].release()
+            self._holds.pop()
+
+    def _retain(self):
+        self._drop_refs()
+        claim = self._claim
+        source, parent = claim._source, claim._parent
+        fence, = parent._owner_records(source._fence_key)
+        if (not fence or fence.get("state") != "sealed" or fence.get("ticket") != _identifier(self.ticket)
+                or fence.get("offer_digest") != claim._digest or not isinstance(fence.get("ops"), list)):
+            raise CommitConflict("source fence does not match the offered snapshot")
+        ops = set(fence["ops"])
+        if (any(type(op) is not str or not op for op in ops)
+                or any(ref.op_id not in ops for ref in self.shards.values())):
+            raise CommitConflict("incomplete sealed source inventory")
+        keys = list(dict.fromkeys(ref.key for ref in self.shards.values()))
+        controls = [parent._key("handoff-offer", self.ticket), source._fence_key]
+        try:
+            for offset in range(0, len(keys), _NATIVE_GET_LIMIT):
+                batch = keys[offset:offset + _NATIVE_GET_LIMIT]
+                try:
+                    self._holds.append(parent._hold_keys(self.ticket, {}, batch))
+                except IncompleteRelease as error:
+                    self._holds.append(error.logical_ref)
+                    raise
+            parent._validate_retained(self.ticket, keys + controls)
+        except BaseException:
+            self._drop_refs()
+            raise
+        source._ops = ops
+
+    def release(self):
+        """Retry on this handle after any uncertain retirement. Never infer a drain from time."""
+        claim = self._claim
+        claim._registry.check_process()
+        with claim._lock:
+            if self._released:
+                return
+            if not self._confirmed:
+                raise RuntimeError("unconfirmed handoff adoption")
+            source, parent = claim._source, claim._parent
+            with source._lock:
+                if source._active:
+                    raise BufferError("drain adopted reads and DMA before release")
+                source._closed = True
+            self.store.release_worker_reads()
+            self._drop_refs()
+            parent._delete_existing([parent._key("handoff-offer", self.ticket)])
+            ops = tuple(source._ops)
+            width = PrivateRequest.max_close_batch_size
+            for start in range(0, len(ops), width):
+                source._discard_group(ops[start:start + width])
+            source._checked_record(source._retired_key, {"ticket": _identifier(self.ticket)})
+            source._delete_existing([source._fence_key])
+            self._released = True
+            claim._verdict = "released"
+            claim._adoption = None
+            claim._registry.remove(claim)
