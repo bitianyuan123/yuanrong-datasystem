@@ -1371,6 +1371,7 @@ class HiSparseStore:
         self._private_data_receipts = not durable and os.getenv("HISPARSE_PRIVATE_DATA_RECEIPT") == "1"
         self._data_receipt = False
         self._claim_registry = None
+        self._request_registry = None
         self._scope = "hs1." + _identifier(namespace) + (".p" if durable else ".m")
         self._journal = (_CandidateJournal(candidate_journal_dir, self._scope, self._writer)
                          if candidate_journal_dir is not None else None)
@@ -2240,7 +2241,7 @@ class HiSparseStore:
         for item in items:
             if scoped:
                 scope, ref, ranges = item
-                self._check_read_scope(scope)
+                scope = self._check_read_scope(scope)
                 scopes.append(scope)
             else:
                 scope = self
@@ -2404,7 +2405,10 @@ class HiSparseStore:
 
     def shares_read_session(self, other):
         """Only the original staged reader and its private stores share a batch domain."""
-        return (type(self) in (HiSparseStore, _PrivateStore) and type(other) in (HiSparseStore, _PrivateStore)
+        if type(other) is _Adoption:
+            other = other._store
+        types = (HiSparseStore, _PrivateStore, _GrantedStore)
+        return (type(self) in types and type(other) in types
                 and self.rh2d_mode == other.rh2d_mode == "staged"
                 and self._native_reader is other._native_reader and self.native_read_mode == other.native_read_mode
                 and self._reader is other._reader and self._reads is other._reads)
@@ -2413,7 +2417,7 @@ class HiSparseStore:
         """Read ordered (store, ref) pairs together while pinning each source's private lifetime."""
         refs, scopes = [], []
         for scope, ref in items:
-            self._check_read_scope(scope)
+            scope = self._check_read_scope(scope)
             scope._check_ref(ref)
             scopes.append(scope)
             refs.append(ref)
@@ -2423,12 +2427,13 @@ class HiSparseStore:
     def _check_read_scope(self, scope):
         if not self.shares_read_session(scope):
             raise ValueError("scoped reads require the same staged reader and window")
+        return scope._store if type(scope) is _Adoption else scope
 
     def _reserve_scoped_reads(self, scopes, refs):
         entered = 0
         try:
             for scope, ref in zip(scopes, refs, strict=True):
-                if type(scope) is _PrivateStore:
+                if type(scope) in (_PrivateStore, _GrantedStore):
                     scope._enter_op(ref.op_id, writing=False)
                 entered += 1
             return self._reads.reserve(refs)
@@ -2546,6 +2551,47 @@ class HiSparseStore:
         records = dict(zip(found, values))
         return [json.loads(records[key]) if key in records else None for key in keys]
 
+    def publish_request(self, ticket, entries, metadata):
+        """Transfer exclusive private scopes and reference immutable public pages, root last."""
+        return _RequestOffer(self, ticket).publish(entries, metadata)
+
+    def request_status(self, ticket):
+        return _RequestOffer(self, ticket).status()
+
+    def cancel_request(self, ticket):
+        return _RequestOffer(self, ticket).cancel()
+
+    def finish_request(self, ticket):
+        """Retire a terminal offer. ACK transfers private cleanup to the decoder."""
+        _RequestOffer(self, ticket).finish()
+
+    def purge_requests_offline(self, tickets):
+        """Only for quiesced namespaces. Permanently retire the tickets and all producer secrets."""
+        if isinstance(tickets, (str, bytes)):
+            raise TypeError("expected a collection of retired tickets")
+        for ticket in dict.fromkeys(tickets):
+            _RequestOffer(self, ticket).purge()
+
+    def claim_request(self, ticket, claimant, *, expected_metadata=None):
+        offer = _RequestOffer(self, ticket)
+        with self._window.lock:
+            if self._request_registry is None:
+                self._request_registry = _Claims()
+            registry = self._request_registry
+        with registry.lock:
+            claim = registry.claims.get(ticket)
+            if claim is None:
+                claim = _RequestClaim(offer, claimant, registry)
+                registry.claims[ticket] = claim
+            if claim.claimant != claimant:
+                raise CommitConflict("request belongs to another claimant")
+        try:
+            return claim._open(expected_metadata)
+        except (KeyError, ValueError, CommitConflict):
+            if claim._private is None:
+                registry.remove(claim)
+            raise
+
     def handoff_status(self, ticket):
         end, gate = self._owner_records(self._key("handoff-end", ticket), self._key("handoff-gate", ticket))
         if end is not None:
@@ -2647,6 +2693,7 @@ class _PrivateStore(HiSparseStore):
         self._parent = parent
         self._source_scope = scope
         self._sealed_ticket = None
+        self._delegated = False
         self._cached_versions = None
         self._retired = False
         self._ops = set()
@@ -2908,7 +2955,7 @@ class _PrivateStore(HiSparseStore):
         if type(batch_size) is not int or not 1 <= batch_size <= PrivateRequest.max_close_batch_size:
             raise ValueError("close batch_size must be in [1, 500]")
         with self._lock:
-            if self._retired:
+            if self._retired or self._delegated:
                 return
             self._require_mutable()
             if self._active:
@@ -3030,6 +3077,12 @@ class PrivateRequest:
                 raise BufferError("source has active readers")
             store._closed = True
             if owns_ticket:
+                receipt, gate = parent._owner_records(parent._key("handoff-end", ticket),
+                                                       parent._key("handoff-gate", ticket))
+                if receipt is None and (not gate or gate["state"] != "cancelled"):
+                    raise BufferError("missing terminal decision")
+                if receipt is not None and receipt["state"] == "acked":
+                    store._ops.difference_update(receipt.get("adopted", ()))
                 parent._delete_existing([parent._key("handoff-offer", ticket)])
             for op_id in tuple(store._ops):
                 store._discard(op_id)
@@ -3054,6 +3107,13 @@ class _SnapshotReader:
     def __init__(self, store, refs):
         self._store = store
         self._allowed = frozenset(refs)
+
+    @property
+    def native_read_mode(self):
+        return self._store.native_read_mode
+
+    def read_mapping_cache(self, factory):
+        return self._store.read_mapping_cache(factory)
 
     def cached_read_version(self, ref):
         if ref not in self._allowed:
@@ -3169,7 +3229,17 @@ class ClaimedHandoff:
         self._gate = {"state": "claimed", "claimant": _identifier(claimant), "session": registry.session_id}
         self._lock = threading.Lock()
         self._verdict = None
+        self._adoption = None
         self.store = None
+
+    def adopt(self):
+        with self._lock:
+            if self._verdict:
+                raise CommitConflict("handoff already concluded")
+            if self._adoption is None:
+                private = {self._source._source_scope: list(self.shards.values())}
+                self._adoption = _Adoption(self._parent, self.ticket, self.shards, private)
+            return self._adoption
 
     def _open(self):
         with self._lock:
@@ -3206,9 +3276,378 @@ class ClaimedHandoff:
                 if self._source._active:
                     raise BufferError("drain snapshot DMA and release read leases before acknowledging")
                 self._source._closed = True
+            receipt = {"state": verdict, "claimant": self._gate["claimant"]}
+            if self._adoption is not None:
+                if verdict == "aborted":
+                    self._adoption._resolve(False)
+                else:
+                    receipt["adopted"] = sorted({ref.op_id for ref in self.shards.values()})
             self._verdict = verdict
-            self._parent._checked_record(self._parent._key("handoff-end", self.ticket),
-                                         {"state": verdict, "claimant": self._gate["claimant"]})
+            self._parent._checked_record(self._parent._key("handoff-end", self.ticket), receipt)
+            if self._adoption is not None and verdict == "acked":
+                self._adoption._resolve(True)
+            self._registry.remove(self)
+
+    def ack(self):
+        self._finish("acked")
+
+    def abort(self):
+        self._finish("aborted")
+
+
+class _GrantedStore(_PrivateStore):
+    """Only refs named in the admitted page index are readable."""
+
+    def __init__(self, parent, ticket, refs):
+        super().__init__(parent, parent._key("private", ticket))
+        self._allowed = frozenset(refs)
+
+    def _check_ref(self, ref):
+        if ref not in self._allowed:
+            raise ValueError("shard outside transferred snapshot")
+
+    def _enter_op(self, op_id, *, writing):
+        if writing:
+            raise ValueError("read-only snapshot")
+        super()._enter_op(op_id, writing=False)
+
+    def cached_read_version(self, ref):
+        self._check_ref(ref)
+        with self._lock:
+            if self._closed:
+                raise ValueError("transferred snapshot closed")
+            return self._cached_read_epoch, self
+
+
+class _Adoption(_SnapshotReader):
+    """D acquires independent logical references before P can detach."""
+
+    def __init__(self, parent, ticket, shards, private, *, request=False):
+        self._release_record = parent._key("pd-released", ticket) if request else None
+        self._shards = dict(shards)
+        self._private = private
+        self._holds = []
+        self._guard = threading.Lock()
+        self._state = "prepared"
+        self._parent = parent
+        super().__init__(_GrantedStore(parent, ticket, shards.values()), shards.values())
+        keys = list(dict.fromkeys(ref.key for ref in shards.values()))
+        try:
+            for start in range(0, len(keys), 500):
+                batch = keys[start:start + 500]
+                self._holds.append(parent._hold_keys(ticket, {}, batch))
+                parent._validate_retained(ticket, batch)
+        except BaseException:
+            self._drop_holds()
+            raise
+
+    def reader(self, role):
+        if role not in self._shards:
+            raise KeyError(role)
+        return self
+
+    def shares_read_session(self, other):
+        return self._store.shares_read_session(other)
+
+    def acquire_scoped_reads(self, items):
+        return self._store.acquire_scoped_reads(items)
+
+    def acquire_scoped_sparse_reads(self, items):
+        return self._store.acquire_scoped_sparse_reads(items)
+
+    def _drop_holds(self):
+        while self._holds:
+            self._holds[-1].release()
+            self._holds.pop()
+
+    def _resolve(self, accepted):
+        with self._guard:
+            if self._state == "closed":
+                return
+            if accepted:
+                self._state = "owned"
+            else:
+                self._drain()
+                self._drop_holds()
+                self._state = "closed"
+
+    def _drain(self):
+        with self._store._lock:
+            if self._store._active:
+                raise BufferError("drain adopted reads and cache guards first")
+            self._store._closed = True
+
+    def close(self):
+        with self._guard:
+            if self._state == "closed":
+                return
+            if self._state != "owned":
+                raise BufferError("acknowledge or abort the claim before release")
+            self._drain()
+            self._drop_holds()
+            _retire_objects(self._parent, self._private)
+            if self._release_record:
+                self._parent._checked_record(self._release_record, {"drained": True})
+            self._state = "closed"
+
+
+def _retire_objects(parent, private):
+    payloads, intents = [], []
+    for source, refs in private.items():
+        scope = _PrivateStore(parent, source)
+        for ref in set(refs):
+            scope._check_ref(ref)
+            payloads.extend(scope._payload_keys(ref.op_id, ref.key))
+            intents.append(scope._key("intent", ref.op_id))
+    for keys in (payloads, intents):
+        for start in range(0, len(keys), 500):
+            parent._delete_existing(keys[start:start + 500])
+
+
+def _checked_group(parent, entries):
+    for start in range(0, len(entries), 256):
+        group = entries[start:start + 256]
+        if getattr(parent._writer, "supports_immutable_batch", False) is True:
+            parent._writer.set_immutable_batch(group, durable=parent.durable)
+        else:
+            for key, data in group:
+                parent._writer.set_immutable(key, data, durable=parent.durable)
+        if list(parent._writer.get([key for key, _ in group])) != [data for _, data in group]:
+            raise CommitConflict("request metadata changed or incomplete")
+
+
+class _RequestOffer:
+    """Expose the immutable page index only after every role and source fence is confirmed."""
+
+    _PART_BYTES = 1 << 20
+
+    def __init__(self, parent, ticket):
+        if type(parent) is not HiSparseStore:
+            raise ValueError("request handoff requires the root store")
+        self.parent = parent
+        self.ticket = ticket
+        self.identity = _identifier(ticket)
+        self.root = parent._key("pd-root", ticket)
+        self.intent = parent._key("pd-reservation", ticket)
+        self.gate = parent._key("pd-gate", ticket)
+        self.end = parent._key("pd-end", ticket)
+        self.retired = parent._key("pd-retired", ticket)
+
+    def _part(self, number):
+        return self.parent._key("pd-index", f"{self.identity}/{number}")
+
+    def status(self):
+        end, gate, root = self.parent._owner_records(self.end, self.gate, self.root)
+        if end:
+            return end["state"]
+        if gate:
+            return gate["state"]
+        return "offered" if root else "missing"
+
+    def publish(self, entries, metadata):
+        if not isinstance(metadata, dict) or not isinstance(entries, Mapping) or not entries:
+            raise ValueError("expected a request description and named pages")
+        p = self.parent
+        scopes, roles, checks = {}, {}, {}
+        for role, (store, ref) in entries.items():
+            _identifier(role)
+            if store is not p and (type(store) is not _PrivateStore or store._parent is not p):
+                raise ValueError("request page belongs to a different writer")
+            store._check_ref(ref)
+            source = None if store is p else store._source_scope
+            if source is not None:
+                if scopes.setdefault(source, store) is not store:
+                    raise ValueError("ambiguous source handle")
+                kind = "intent" if store._data_receipt else "receipt"
+                checks[store._key(kind, ref.op_id)] = {"type": "object", "ref": ref.to_dict()}
+            roles[role] = [source, ref.to_dict()]
+        payload = _encode({"format": 1, "roles": roles, "metadata": metadata})
+        parts = [(self._part(i // self._PART_BYTES), payload[i:i + self._PART_BYTES])
+                 for i in range(0, len(payload), self._PART_BYTES)]
+        keys_by_ref = sorted({ref.key for _, ref in entries.values()})
+        if len(keys_by_ref) > _NATIVE_GET_LIMIT * len(parts) or len(parts) > _NATIVE_GET_LIMIT:
+            raise ValueError("request exceeds the supported dependency fanout")
+        root = {"digest": _digest(payload), "parts": len(parts)}
+        with ExitStack() as locks:
+            fences = []
+            for source, store in sorted(scopes.items()):
+                locks.enter_context(store._lock)
+                if store._active:
+                    raise BufferError("drain private page readers and writers before publication")
+                if store._closed or store._sealed_ticket not in (None, self.identity):
+                    raise CommitConflict("private page already transferred")
+                fence = {"state": "sealed", "ticket": self.identity, "ops": sorted(store._ops),
+                         "request": root["digest"]}
+                fences.append((store._fence_key, _encode(fence)))
+            p._checked_record(self.intent, root)
+            status = self.status()
+            if status in ("cancelled", "aborted", "acked"):
+                raise CommitConflict("request already terminated")
+            if status in ("offered", "claimed"):
+                return self
+            keys = list(checks)
+            for i in range(0, len(keys), 500):
+                batch = keys[i:i + 500]
+                if p._owner_records(*batch) != [checks[key] for key in batch]:
+                    raise CommitConflict("unconfirmed request page")
+            p._validate_retained(self.ticket, keys_by_ref)
+            for store in scopes.values():
+                store._sealed_ticket = self.identity
+                store._delegated = True
+            _checked_group(p, fences)
+            for i, (key, data) in enumerate(parts):
+                start = i * _NATIVE_GET_LIMIT
+                p._writer.set_immutable(key, data, durable=p.durable,
+                                        dependencies=keys_by_ref[start:start + _NATIVE_GET_LIMIT])
+                if p._writer.get([key])[0] != data:
+                    raise CommitConflict("different request index")
+            p._writer.set_immutable(self.root, _encode(root), durable=p.durable,
+                                    dependencies=[key for key, _ in parts])
+            if p._writer.get([self.root])[0] != _encode(root):
+                raise CommitConflict("different request root")
+        return self
+
+
+    def load(self):
+        p = self.parent
+        root, reservation = p._owner_records(self.root, self.intent)
+        if root is None:
+            raise KeyError("request was not published or has retired")
+        if root != reservation or type(root["parts"]) is not int or root["parts"] <= 0:
+            raise CommitConflict("invalid request root")
+        pieces = []
+        for i in range(0, root["parts"], 32):
+            keys = [self._part(j) for j in range(i, min(i + 32, root["parts"]))]
+            values = p._writer.get(keys)
+            if len(values) != len(keys) or any(v is None for v in values):
+                raise RuntimeError("incomplete request page index")
+            pieces.extend(values)
+        payload = b"".join(pieces)
+        if _digest(payload) != root["digest"]:
+            raise CommitConflict("request page index digest differs")
+        record = json.loads(payload)
+        if record["format"] != 1 or not isinstance(record["metadata"], dict):
+            raise ValueError("unsupported request format")
+        private, shards = {}, {}
+        for role, (source, data) in record["roles"].items():
+            _identifier(role)
+            ref = ObjectRef.from_dict(data)
+            if source is None:
+                p._check_ref(ref)
+            else:
+                private.setdefault(source, []).append(ref)
+            shards[role] = ref
+        for source, refs in private.items():
+            scope = _PrivateStore(p, source)
+            for ref in refs:
+                scope._check_ref(ref)
+        return record["metadata"], shards, private
+
+    def cancel(self):
+        if self.status() == "missing":
+            raise KeyError("no published request")
+        try:
+            self.parent._checked_record(self.gate, {"state": "cancelled"})
+        except CommitConflict:
+            return False
+        return True
+
+    def finish(self):
+        p = self.parent
+        retired, = p._owner_records(self.retired)
+        if not retired:
+            status = self.status()
+            if status not in ("cancelled", "aborted", "acked"):
+                raise BufferError("request is still live")
+            _, _, private = self.load()
+            sources = list(private)
+            for pos in range(0, len(sources), 500):
+                scopes = [_PrivateStore(p, name) for name in sources[pos:pos + 500]]
+                fences = p._owner_records(*(store._fence_key for store in scopes))
+                for store, fence in zip(scopes, fences):
+                    if not fence or fence.get("ticket") != self.identity:
+                        raise CommitConflict("wrong private scope fence")
+                    refs = private[store._source_scope]
+                    extra = sorted(set(fence["ops"]) - {r.op_id for r in refs})
+                    for i in range(0, len(extra), 500):
+                        store._discard_group(extra[i:i + 500])
+            if status != "acked":
+                _retire_objects(p, private)
+            root, = p._owner_records(self.root)
+            retired = {"parts": root["parts"], "sources": sources, "adopted": status == "acked"}
+            p._checked_record(self.retired, retired)
+        p._delete_existing([self.root])
+        for i in range(0, retired["parts"], 500):
+            p._delete_existing([self._part(j) for j in range(i, min(i + 500, retired["parts"]))])
+
+    def purge(self):
+        p = self.parent
+        released = p._key("pd-released", self.ticket)
+        retired, drained, root, reservation = p._owner_records(self.retired, released, self.root, self.intent)
+        if not any((root, reservation, retired)):
+            return
+        if root or not retired or (retired["adopted"] and drained != {"drained": True}):
+            raise BufferError("both producer retirement and decoder release must be confirmed")
+        self.finish()
+        sources = retired["sources"]
+        for i in range(0, len(sources), 500):
+            keys = [_PrivateStore(p, name)._fence_key for name in sources[i:i + 500]]
+            values = p._owner_records(*keys)
+            if any(value and value.get("ticket") != self.identity for value in values):
+                raise CommitConflict("scope belongs to a different transfer")
+            p._delete_existing(keys)
+        p._delete_existing([self.gate, self.end, self.intent])
+        p._delete_existing([self.retired])
+        p._delete_existing([released])
+
+
+class _RequestClaim:
+    def __init__(self, offer, claimant, registry):
+        self._offer, self._registry = offer, registry
+        self.ticket, self.claimant = offer.ticket, claimant
+        self._lock = threading.Lock()
+        self._verdict = self._adoption = self._private = None
+        self._gate = {"state": "claimed", "claimant": _identifier(claimant), "session": registry.session_id}
+
+    def _open(self, expected_metadata):
+        with self._lock:
+            if self._verdict:
+                raise CommitConflict("request claim concluded")
+            if self._private is None:
+                if self._offer.status() in ("cancelled", "acked", "aborted"):
+                    raise CommitConflict("request no longer claimable")
+                metadata, shards, private = self._offer.load()
+                if expected_metadata is not None and metadata != expected_metadata:
+                    raise ValueError("HiSparse P/D prompt, generation or layout mismatch")
+                self._offer.parent._checked_record(self._offer.gate, self._gate)
+                self._private = private
+                self.metadata = metadata
+                self.shards = MappingProxyType(shards)
+            elif expected_metadata is not None and self.metadata != expected_metadata:
+                raise ValueError("HiSparse P/D prompt, generation or layout mismatch")
+            return self
+
+    def adopt(self):
+        with self._lock:
+            if self._verdict:
+                raise CommitConflict("claim already concluded")
+            if self._adoption is None:
+                self._adoption = _Adoption(self._offer.parent, self.ticket, self.shards,
+                                           self._private, request=True)
+            return self._adoption
+
+    def _finish(self, verdict):
+        with self._lock:
+            if self._verdict not in (None, verdict):
+                raise CommitConflict("different request outcome")
+            if verdict == "acked" and self._adoption is None:
+                raise ValueError("adopt before acknowledging")
+            if verdict == "aborted" and self._adoption:
+                self._adoption._resolve(False)
+            self._verdict = verdict
+            self._offer.parent._checked_record(self._offer.end, dict(self._gate, state=verdict))
+            if verdict == "acked":
+                self._adoption._resolve(True)
             self._registry.remove(self)
 
     def ack(self):
