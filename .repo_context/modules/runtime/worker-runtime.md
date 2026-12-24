@@ -671,10 +671,21 @@
   The initial implementation accepts 1–4 physical UDMA rails in packed-rail order and up to
   1,024 keys per request, subject to the regular Get limit and available lease budget.
 - Mode 4 uses the authenticated Get and one batched lease operation per remote owner.
-  Each key gets a separate zero-padded mapping. The original read latch is released after
-  copying that version. The snapshot stays immutable until its own revocation. Count the
-  rounded mapping once per rail against the same physical lease budget. The original
-  Worker arena and Worker control tokens stay inside DataSystem. Only the dedicated snapshot address is exported.
+  With the default snapshot mode each key gets a private zero-padded copy. To export native
+  host SHM, set `hisparse_direct_read_partition=true` on B **before** issuing new writes.
+  Eligible indexed objects bypass aggregate allocation. `ReadPartitionLayout` isolates the
+  exact payload on OS pages. The grant requires a matching tenant-qualified key, size, metadata
+  and published version. Ineligible objects fail instead of falling back to a copy.
+  Keep the backing ShmOwner and ShmGuard until all READ-only segments are revoked.
+- Pre-registration runs on allocation only when `hisparse_direct_read_preregister_bytes` is
+  nonzero. The unused reservation budget is separate from the active lease limit. Set
+  `hisparse_direct_read_preregister_rails` to the exact requested width (0 uses every rail).
+  A reservation is private until claimed by a single validated physical lease. Further
+  independent grants register the same bytes with new credentials. Revoke unused reservations
+  before freeing their backing. Never export a generic whole-arena or write capability.
+- Validate `tests/ut/common/shared_memory/read_partition_test.cpp` and the lease tests on both
+  the snapshot and partition configurations. Drain existing clients and re-publish in a new
+  namespace when changing physical layout. No grant is restored after a process restart.
 - The client uses a fresh 32-character lowercase hexadecimal session for each admission.
   A session belongs to one client, authenticated tenant and rail count. The reader Worker
   remembers up to 262,144 session identities, including retired ones until client disconnect.
@@ -682,7 +693,7 @@
   Submit it only after the client has stopped new READs, confirmed all completions and
   detached the imported segments. Unconfirmed revocation retains the mapping for a retry.
 - Disconnect cleanup releases drained Worker-managed reads. Client-issued transfers require
-  an independent drain. Keep their live snapshots isolated across disconnect, timeout and
+  an independent drain. Keep their live regions isolated across disconnect, timeout and
   lost acknowledgements. A fresh client identity cannot claim a previous session.
 - Review `worker_oc_service_read_lease.cpp`, `worker_worker_oc_service_impl.cpp`,
   `packed_read_lease.h` and `common/rdma/packed_read_export.h` together. Verify control
@@ -778,4 +789,4 @@ Coordinator WORKER adds a membership-prefix watch. `TopologyEngine::EnqueueCoord
 - Heartbeat recovery probes reuse the client RPC authentication mode and owned credential provider through
   `CreateRpcChannel`; the stable per-Worker connection group isolates stale pooled sockets without bypassing signing.
 
-The optional `hisparse_owner_hint_trace` also records successful direct_export batches with lock, snapshot, registration and revoke times in microseconds. Do not log segment capabilities.
+The optional `hisparse_owner_hint_trace` also records successful direct_export batches with the source, logical bytes, copies, pre-registration hits, new MRs, revocations and timings. The direct_preregister event tracks the cost at allocation. Do not log segment capabilities.

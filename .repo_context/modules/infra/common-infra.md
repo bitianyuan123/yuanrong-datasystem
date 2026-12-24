@@ -37,8 +37,10 @@
 - `UrmaManager::CreateReadExportEndpoint` opens an independent RM receive context on
   a physical device in `urma_read_export.h`. Each endpoint has its own CQ, JFR and Jetty.
   Never give SDK clients the ordinary Worker Jetty token or whole-arena segment.
-- `packed_read_export.h` charges page-aligned snapshots per rail and retains the mapping
-  when unregister fails. The 48-byte network-order descriptor contains EID, UASID, token ID,
+- `packed_read_export.h` charges each page-rounded segment per rail and retains its backing,
+  guard and any unused budget on unconfirmed revoke. The source can be a private snapshot or an
+  isolated SHM partition. All registrations on a rail use the same dedicated receiving endpoint.
+  Pre-registration transfers at most once to a matching active grant. The 48-byte network-order descriptor contains EID, UASID, token ID,
   VA, padded length, attributes and a separate segment token. Accept only plain-token READ
   permission and matching endpoint identity. The client must enforce the logical byte limit.
 - Build the standalone CPU check against the installed URMA headers using

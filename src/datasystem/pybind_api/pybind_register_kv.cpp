@@ -325,6 +325,8 @@ py::tuple PrepareDirectReads(ObjectClientImpl &client, const std::vector<std::st
         item["token"] = grant.token();
         item["version"] = grant.version();
         item["size"] = grant.size();
+        item["read_partition"] = grant.read_partition();
+        item["preregistered"] = grant.preregistered();
         py::list ports;
         for (const auto &rail : grant.rails()) {
             py::dict port;

@@ -28,6 +28,8 @@
 
 namespace datasystem {
 class ShmOwner;
+class ReadReservation;
+struct ReadPartitionLayout;
 
 class ShmUnit : public ShmUnitInfo {
 public:
@@ -123,6 +125,19 @@ public:
     // A distributed slice retains its entire parent allocation.
     const ShmUnit &GetBackingAllocation() const;
 
+    bool HasReadPartition() const
+    {
+        return partition_ != nullptr;
+    }
+
+    bool IsReadPartition(uint64_t bytes, uint64_t meta) const;
+    bool MatchesReadPartition(const std::string &key, uint64_t bytes, uint64_t meta) const;
+    std::shared_ptr<ShmUnit> ReadPartitionOwner() const;
+    void SetReadReservation(std::shared_ptr<ReadReservation> value);
+    std::shared_ptr<ReadReservation> GetReadReservation() const;
+    void ExpectInitialPayload();
+    bool TakeInitialPayload();
+
 private:
     friend class ShmOwner;
 
@@ -136,6 +151,8 @@ private:
     int32_t deviceId_ = -1;
 
     std::shared_ptr<ShmOwner> shmOwner_{ nullptr };
+    struct Partition;
+    std::unique_ptr<Partition> partition_;
 };
 
 class ShmOwner : public ShmUnit, public std::enable_shared_from_this<ShmOwner> {
@@ -147,6 +164,7 @@ public:
      * @return Status of the call.
      */
     Status DistributeMemory(uint64_t shmSize, ShmUnit &shmUnit);
+    Status DistributeReadPartition(const std::string &key, const ReadPartitionLayout &layout, ShmUnit &unit);
 
 private:
     /**

@@ -252,6 +252,7 @@ UrmaManager::UrmaManager()
 UrmaManager::~UrmaManager()
 {
     Stop();
+    readEndpoint_.reset();
     packedRails_.clear();
     if (!packedSecondary_) {
         OsXprtPipln::UnInitOsPiplnRH2DEnv();
@@ -3204,11 +3205,16 @@ Status UrmaManager::UrmaRead(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &l
 std::shared_ptr<ReadExportEndpoint> UrmaManager::CreateReadExportEndpoint()
 {
 #ifndef USE_URMA_MOCK
+    std::lock_guard<std::mutex> lock(readEndpointMutex_);
+    if (readEndpoint_) {
+        return readEndpoint_;
+    }
     auto endpoint = std::make_shared<UrmaReadExport>();
     if (urmaResource_ && !urmaResource_->IsBonding()
         && endpoint->Open(urmaResource_->GetDevice(), urmaResource_->GetContext(),
                           urmaResource_->GetJettyPriority(), urmaResource_->GetUrmaToken().token)) {
-        return endpoint;
+        readEndpoint_ = endpoint;
+        return readEndpoint_;
     }
 #endif
     return nullptr;

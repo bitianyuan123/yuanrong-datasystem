@@ -563,6 +563,7 @@ ds_cc_library(
         "spill/worker_oc_spill.h",
     ],
     deps = [
+        ":interval_owner_hints",
         ":worker_master_oc_api_header",
         "//src/datasystem/worker:metadata_route_resolver",
         "//src/datasystem/worker/object_cache:object_endpoint_policy",
@@ -655,6 +656,7 @@ ds_cc_library(
         "obj_cache_shm_unit.h",
     ],
     deps = [
+        ":interval_owner_hints",
         "//src/datasystem/common:common_constants",
         "//src/datasystem/common/iam:common_iam",
         "//src/datasystem/common/object_cache:object_base",

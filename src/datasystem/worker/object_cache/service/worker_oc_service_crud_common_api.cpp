@@ -583,9 +583,13 @@ Status WorkerOcServiceCrudCommonApi::AttachShmUnitToObject(const ClientKey &clie
         const auto metadataSize = GetMetadataSize();
         CHECK_FAIL_RETURN_STATUS(metadataSize <= shmUnit->GetSize() && dataSize <= shmUnit->GetSize() - metadataSize,
                                  K_INVALID, "Published object exceeds its allocation");
+        CHECK_FAIL_RETURN_STATUS(!shmUnit->HasReadPartition()
+                                     || shmUnit->MatchesReadPartition(objectKey, dataSize, GetMetadataSize()),
+                                 K_INVALID, "Published object does not match read partition");
     } else {
         uint64_t metaDataSz = GetMetadataSize();
         RETURN_IF_NOT_OK(AllocateNewShmUnit(objectKey, dataSize, metaDataSz, false, evictionManager_, shmUnit));
+        shmUnit->ExpectInitialPayload();
     }
     entry->SetShmUnit(shmUnit);
     entry->SetDataSize(dataSize);

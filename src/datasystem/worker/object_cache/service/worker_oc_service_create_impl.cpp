@@ -20,6 +20,7 @@
 
 #include "datasystem/common/util/validator.h"
 #include "datasystem/worker/object_cache/service/worker_oc_service_create_impl.h"
+#include "datasystem/worker/object_cache/obj_cache_shm_unit.h"
 
 #include "datasystem/common/flags/flags.h"
 #include "datasystem/common/flags/common_flags.h"
@@ -219,6 +220,9 @@ Status WorkerOcServiceCreateImpl::AggregateAllocateHelper(const MultiCreateReqPb
         [&](const std::function<void(uint64_t, uint64_t, uint32_t)> &collector, bool &needAggregate) {
             needAggregate = count > 1;
             for (int i = 0; i < req.object_key_size(); i++) {
+                if (WantsReadPartition(req.object_key(i), req.data_size(i))) {
+                    continue;
+                }
                 if (resp.exists().empty() || !resp.exists(i)) {
                     collector(req.data_size(i), req.data_size(i) + metaSz, i);
                 }

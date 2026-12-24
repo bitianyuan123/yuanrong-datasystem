@@ -17,10 +17,14 @@
 /**
  * Description: Some Object struct of worker
  */
+#include <atomic>
 #include "datasystem/worker/object_cache/obj_cache_shm_unit.h"
 
 #include "datasystem/common/object_cache/object_base.h"
 #include "datasystem/common/constants.h"
+#include "datasystem/common/flags/flags.h"
+#include "datasystem/common/shared_memory/read_partition_layout.h"
+#include "datasystem/worker/object_cache/interval_owner_hints.h"
 #include "datasystem/common/iam/tenant_auth_manager.h"
 #include "datasystem/common/perf/perf_manager.h"
 #include "datasystem/common/rdma/fast_transport_base.h"
@@ -44,8 +48,24 @@
         LOG(INFO) << "try get shm for payload " << currCnt_ << " times";        \
     } while (0)
 
+DS_DEFINE_bool(hisparse_direct_read_partition, false, "Isolate indexed HiSparse payloads on native SHM pages.");
+DS_DECLARE_uint32(memory_alignment);
+
 namespace datasystem {
 namespace object_cache {
+
+static std::atomic<ReadPartitionInitializer> readInitializer{ nullptr };
+
+void SetReadPartitionInitializer(ReadPartitionInitializer init)
+{
+    readInitializer.store(init, std::memory_order_release);
+}
+
+bool WantsReadPartition(const std::string &key, uint64_t bytes)
+{
+    return FLAGS_hisparse_direct_read_partition && IsIndexedMemoryObject(key, bytes);
+}
+
 constexpr int64_t K_MIN_OOM_RETRY_TIMEOUT_MS = 5;
 
 ObjCacheShmUnit::ObjCacheShmUnit()
@@ -237,6 +257,16 @@ Status AllocateMemoryForObject(const std::string &objectKey, const uint64_t data
         UINT64_MAX - metadataSize >= dataSize, K_RUNTIME_ERROR,
         FormatString("The size is overflow, size:%d + add:%d > UINT64_MAX:%d", dataSize, metadataSize, UINT64_MAX));
     uint64_t needSize = dataSize + metadataSize;
+    ReadPartitionLayout layout;
+    std::shared_ptr<ShmOwner> owner;
+    // Zero metadata identifies aggregate owners, transfer scratch or device-specific storage.
+    if (metadataSize && WantsReadPartition(objectKey, dataSize)) {
+        layout = ReadPartitionLayout::Plan(dataSize, metadataSize, FLAGS_memory_alignment);
+        CHECK_FAIL_RETURN_STATUS(layout.backing, K_INVALID, "Invalid read partition size");
+        needSize = layout.backing;
+        owner = std::make_shared<ShmOwner>();
+    }
+    ShmUnit &allocation = owner ? *owner : shmUnit;
     PerfPoint point(PerfKey::WORKER_MEMORY_ALLOCATE);
     if (retryOnOOM) {
         (void)EvictWhenMemoryExceedThrehold(objectKey, needSize, evictionManager, ServiceType::OBJECT);
@@ -245,7 +275,7 @@ Status AllocateMemoryForObject(const std::string &objectKey, const uint64_t data
     auto tenantId = TenantAuthManager::ExtractTenantId(objectKey);
     constexpr int maxOomRetries = 13;
     constexpr int64_t maxOomBackoffMs = 2048;
-    Status rc = shmUnit.AllocateMemory(tenantId, needSize, populate, ServiceType::OBJECT);
+    Status rc = allocation.AllocateMemory(tenantId, needSize, populate, ServiceType::OBJECT);
     if (rc.GetCode() == K_OUT_OF_MEMORY && retryOnOOM) {
         INJECT_POINT("worker.AllocateMemory.afterOOM");
         for (int retry = 0; retry < maxOomRetries; ++retry) {
@@ -267,7 +297,7 @@ Status AllocateMemoryForObject(const std::string &objectKey, const uint64_t data
             VLOG(1) << FormatString("OOM, sleep time: %ld, objectKey: %s, needSize %ld", sleepTime, objectKey,
                                     needSize);
             SleepCurrentFor(std::chrono::milliseconds(sleepTime));
-            rc = shmUnit.AllocateMemory(tenantId, needSize, populate, ServiceType::OBJECT);
+            rc = allocation.AllocateMemory(tenantId, needSize, populate, ServiceType::OBJECT);
             if (rc.GetCode() != K_OUT_OF_MEMORY) {
                 break;
             }
@@ -275,7 +305,15 @@ Status AllocateMemoryForObject(const std::string &objectKey, const uint64_t data
     }
     RETURN_IF_NOT_OK_PRINT_ERROR_MSG(rc, FormatString("[ObjectKey %s] Error while allocating memory.", objectKey));
 
+    if (owner) {
+        RETURN_IF_NOT_OK(owner->DistributeReadPartition(objectKey, layout, shmUnit));
+    }
     RETURN_IF_NOT_OK(InitializeMetadataMemory(objectKey, metadataSize, populate, shmUnit));
+    if (owner) {
+        if (auto init = readInitializer.load(std::memory_order_acquire)) {
+            init(shmUnit, dataSize, metadataSize);
+        }
+    }
 
     point.Record();
     GetWorkerTimeCost().Append("AllocateMemory", timer.ElapsedMilliSecond());
@@ -467,11 +505,10 @@ Status SaveBinaryObjectToMemory(ObjectKV &objectKV, const std::vector<RpcMessage
         payloadData.emplace_back(reinterpret_cast<const uint8_t *>(msg.Data()), msg.Size());
         payloadSz += msg.Size();
     }
-    // Only create new shm if size changed or not exist.
     auto metaSz = entry->GetMetadataSize();
-    uint64_t cap = payloadSz + metaSz;
-    bool szChanged = (entry->GetShmUnit() == nullptr) || (entry->GetShmUnit()->size != cap);
-    if (szChanged) {
+    const auto current = entry->GetShmUnit();
+    if (!current || current->size != payloadSz + metaSz
+        || (current->HasReadPartition() && !current->TakeInitialPayload())) {
         auto shmUnit = std::make_shared<ShmUnit>();
         RETURN_IF_NOT_OK(AllocateMemoryForObject(objectKey, payloadSz, metaSz, false, evictionManager, *shmUnit,
                                                  retryOnOOM));
