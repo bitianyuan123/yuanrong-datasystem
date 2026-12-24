@@ -3112,5 +3112,212 @@ class HiSparseTest(unittest.TestCase):
         owner.finish_handoff("one")
 
 
+class RequestTransferTest(unittest.TestCase):
+    def setUp(self):
+        self.kv = NativeReadKV()
+        self.p, self.d = self.store(), self.store()
+        self.a, self.b = self.p.private_request(), self.p.private_request()
+        self.x = self.a.put("same", b"abcdefgh")
+        self.y = self.b.put("same", b"12345678")
+        self.z = self.p.put("public", b"ZYXWVUTS")
+        self.rows = {"0/kv": (self.a.store, self.x), "1/kv": (self.b.store, self.y),
+                     "0/index": (self.p, self.z)}
+        self.meta = {"length": 12, "generation": 4, "valid": [255, 15]}
+
+    def store(self, mode="client"):
+        return HiSparseStore(self.kv, 128, integrity_mode="standard", native_read_mode=mode,
+                             native_read_trusted=mode == "client")
+
+    def publish(self):
+        return self.p.publish_request("ticket", self.rows, self.meta)
+
+    def test_direct_and_proxy_exact_cross_scope_after_source_retirement(self):
+        for mode in ("client", "worker"):
+            if mode == "worker":
+                self.setUp()
+                self.d = self.store(mode)
+            self.publish()
+            self.assertEqual(self.p.request_status("ticket"), "offered")
+            self.publish()
+            with self.assertRaises(RuntimeError):
+                self.a.put("next", b"no")
+            self.a.close()
+            self.b.close()
+            claim = self.d.claim_request("ticket", "receiver")
+            self.assertIs(claim, self.d.claim_request("ticket", "receiver"))
+            self.assertEqual(claim.metadata, self.meta)
+            self.assertEqual(claim.shards["0/kv"], self.x)
+            with self.assertRaises(ValueError):
+                claim.ack()
+            grant = claim.adopt()
+            self.assertIs(grant, claim.adopt())
+            self.assertFalse(self.p.cancel_request("ticket"))
+            with self.assertRaises(BufferError):
+                self.p.finish_request("ticket")
+            claim.ack()
+            self.p.finish_request("ticket")
+            self.p.finish_request("ticket")
+            reader = grant.reader("1/kv")
+            self.assertEqual(reader.native_read_mode, mode)
+            self.assertTrue(self.d.shares_read_session(reader))
+            self.kv.requests.clear()
+            with patch.object(self.kv, "get", side_effect=AssertionError), \
+                 patch.object(self.kv, "query_object_sizes", side_effect=AssertionError), \
+                 patch.object(self.kv, "exist", side_effect=AssertionError), \
+                 patch.object(self.kv, "increase_refs", side_effect=AssertionError):
+                for step in range(128):
+                    leases, stats = self.d.acquire_scoped_sparse_reads([
+                        (reader, self.x, ((1, 2), (6, 1))), (reader, self.y, ((1, 2),)),
+                        (self.d, self.z, ((4, 2),))])
+                    self.assertEqual([bytes(r.view) for r in leases], [b"bcg", b"23", b"VU"])
+                    self.assertEqual(stats["native_calls"], 1)
+                    if step == 127:
+                        with self.assertRaises(BufferError):
+                            grant.close()
+                    for lease in leases:
+                        lease.release()
+            self.assertEqual(len(self.kv.requests), 128)
+            self.assertEqual(self.d.window_used, 0)
+            guard = reader.acquire_cached_read_guard(self.y)
+            with self.assertRaises(BufferError):
+                grant.close()
+            guard.release()
+            self.kv.fail_delete = self.x.key
+            with self.assertRaises(RuntimeError):
+                grant.close()
+            grant.close()
+            grant.close()
+            with self.assertRaises(ValueError):
+                reader.acquire_read(self.x)
+            self.assertFalse(any(self.kv.references.values()))
+            self.assertIn(self.z.key, self.kv.values)
+            for ref in (self.x, self.y):
+                self.assertNotIn(ref.key, self.kv.values)
+
+    def test_single_scope_adoption_retains_only_granted_objects(self):
+        hidden = self.a.put("hidden", b"private")
+        self.a.seal_handoff("t", {"kv": self.x}, self.meta)
+        claim = self.d.claim_handoff("t", "nonce")
+        grant = claim.adopt()
+        self.assertEqual(claim.store.native_read_mode, "client")
+        self.kv.fail_write = "handoff-end"
+        with self.assertRaises(TimeoutError):
+            claim.ack()
+        with self.assertRaises(CommitConflict):
+            claim.abort()
+        self.a.finish_handoff("t")
+        self.assertNotIn(hidden.key, self.kv.values)
+        claim.ack()
+        with self.assertRaises(ValueError):
+            self.d.acquire_scoped_reads([(grant, hidden)])
+        with grant.acquire_read(self.x) as lease:
+            self.assertEqual(bytes(lease.view), b"abcdefgh")
+        grant.close()
+        self.assertNotIn(self.x.key, self.kv.values)
+
+    def test_unconfirmed_and_live_sources_cannot_publish(self):
+        with self.a.store.acquire_read(self.x):
+            with self.assertRaises(BufferError):
+                self.publish()
+        self.rows["1/kv"] = self.b.store, self.x
+        with self.assertRaises(ValueError):
+            self.publish()
+        self.assertEqual(self.d.request_status("ticket"), "missing")
+
+    def test_lost_publication_and_immutable_generation(self):
+        self.kv.fail_write = "pd-index"
+        with self.assertRaises(TimeoutError):
+            self.publish()
+        with self.assertRaises(KeyError):
+            self.d.claim_request("ticket", "D")
+        self.publish()
+        with self.assertRaises(CommitConflict):
+            self.p.publish_request("ticket", self.rows, dict(self.meta, generation=5))
+        self.assertTrue(self.p.cancel_request("ticket"))
+        with self.assertRaises(CommitConflict):
+            self.d.claim_request("ticket", "D")
+        self.p.finish_request("ticket")
+        self.assertNotIn(self.x.key, self.kv.values)
+        self.assertIn(self.z.key, self.kv.values)
+
+
+    def test_one_session_wins_and_unknown_ack_is_retried(self):
+        self.publish()
+        barrier = threading.Barrier(6)
+
+        def race(_):
+            client = self.store()
+            barrier.wait(timeout=5)
+            try:
+                return client.claim_request("ticket", "same-nonce")
+            except CommitConflict:
+                return None
+
+        with ThreadPoolExecutor(6) as pool:
+            results = list(pool.map(race, range(6)))
+        claim, = [c for c in results if c is not None]
+        grant = claim.adopt()
+        self.kv.fail_write = "pd-end"
+        with self.assertRaises(TimeoutError):
+            claim.ack()
+        with self.assertRaises(CommitConflict):
+            claim.abort()
+        with self.assertRaises(BufferError):
+            grant.close()
+        claim.ack()
+        grant.close()
+        self.p.finish_request("ticket")
+
+    def test_abort_before_ack_revokes_adoption(self):
+        self.publish()
+        claim = self.d.claim_request("ticket", "decoder")
+        reader = claim.adopt()
+        with reader.acquire_read(self.x):
+            with self.assertRaises(BufferError):
+                claim.abort()
+        claim.abort()
+        reader.close()
+        with self.assertRaises(ValueError):
+            reader.acquire_read(self.x)
+        self.p.finish_request("ticket")
+        self.assertFalse(any(self.kv.references.values()))
+        self.assertNotIn(self.y.key, self.kv.values)
+
+    def test_stale_consumer_cannot_cancel_the_valid_generation(self):
+        offer = self.publish()
+        self.assertEqual(self.kv.dependencies[offer.root], {offer._part(0)})
+        self.assertEqual(self.kv.dependencies[offer._part(0)], {self.x.key, self.y.key, self.z.key})
+        with self.assertRaises(ValueError):
+            self.d.claim_request("ticket", "first", expected_metadata=dict(self.meta, generation=3))
+        self.assertEqual(offer.status(), "offered")
+        claim = self.d.claim_request("ticket", "second", expected_metadata=self.meta)
+        claim.abort()
+        offer.finish()
+
+    def test_quiescent_control_cleanup_requires_both_sides(self):
+        self.publish()
+        claim = self.d.claim_request("ticket", "receiver")
+        grant = claim.adopt()
+        claim.ack()
+        self.p.finish_request("ticket")
+        with self.assertRaises(BufferError):
+            self.p.purge_requests_offline(["ticket"])
+        grant.close()
+        self.p.purge_requests_offline(["ticket"])
+        self.p.purge_requests_offline(["ticket"])
+        self.assertFalse(any(".pd-" in key or ".handoff." in key for key in self.kv.values))
+        self.assertIn(self.z.key, self.kv.values)
+
+    def test_index_shards_are_checked_before_claim(self):
+        self.meta["padding"] = "x" * (1 << 20)
+        offer = self.publish()
+        key = offer._part(1)
+        self.kv.values[key] = b"bad"
+        with self.assertRaises(CommitConflict):
+            self.d.claim_request("ticket", "receiver")
+        self.assertEqual(self.p.request_status("ticket"), "offered")
+
+
+
 if __name__ == "__main__":
     unittest.main()
