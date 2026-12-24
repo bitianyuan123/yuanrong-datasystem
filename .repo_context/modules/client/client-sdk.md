@@ -1386,3 +1386,14 @@ vector+set per failover call.
 - A borrowed receive window and its mapping have distinct lifetimes. A completion failure cannot release
   an unresolved buffer. Consult `docs/source_zh_cn/best_practices/hisparse_host_pool.md` for recovery limits.
 - Regression coverage includes `NativeReadSessionTest` and `tests/python/test_hisparse.py`.
+
+### Private extent request indexes
+
+- `python/yr/datasystem/hisparse.py` writes HSP4 in compact mode when private pages share a parent.
+  HSP3 is a writer rollback option (`request_index_format="hsp3"`). Both readers reconstruct the
+  immutable parent from HSP2. A missing slice digest gives no evidence of equality across objects.
+- `_SlicePermissions` checks the parent, interval, alignment and stride before address translation.
+  Private retirement checks the live bit. The root, parent checksum, grant fence and drain order are
+  unchanged. Deploy readers before writers. Do not change the encoding when retrying a ticket.
+- Run `tests/python/test_hisparse_extents.py` and `test_hisparse.py` for the codec, ownership,
+  retirement, permission holes, short reads and alternate integrity modes.

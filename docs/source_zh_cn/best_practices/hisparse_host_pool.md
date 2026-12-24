@@ -523,3 +523,11 @@ with leases[0] as lease:
 `tests/python/test_hisparse.py` 和 `tests/python/test_kv_cache_client.py`。
 现场应验证 1 B 短读、分离的 value/scale、单页多次复用、越界、断连、池配额、旧协议拒绝、
 异常完成与正常关闭。首读成功后比较热读增量，防止普通 Get 被误记为单边 READ。
+
+## P/D 私有 Extent 的请求索引
+
+`HiSparseStore(..., extent_pages=64, request_index_format="compact")` 在 staged 模式把一批等宽私有页写成一个不可变对象。请求包含切片时默认发布 HSP4。无切片仍写 HSP2。显式 `"json"` 仅支持单页配置。升级时先更新 D 和所有清理程序，之后再更新 P。要与上一版 D 互通，新 P 用 `"hsp3"` 写带页摘要的旧格式。不要用旧 D 读取 HSP4，也不要让同一 ticket 跨格式重试。回退前先排空现有 HSP4 请求。
+
+HSP4 保留父对象和请求索引的 SHA-256。每段记录首角色、父对象编号、偏移、页步长及页数。通过 `claim.shards[role]` 获取不可变切片，使用 `claim.adopt()` 返回的受限读者。HSP4 的 `PageSlice.digest` 为 `None`。两份独立 KV 的空摘要不能证明相同，复用端必须核对布局、有效行和内容。禁止把父对象摘要当成单页内容摘要。范围校验不替代物理租约，受信 Client 的授权粒度仍为整个父对象。
+
+`standard` 局部精确读检查区间、长度及完成状态，无法识别等长内容错误。有内容校验需求时使用现有 `strict` 或 `sample` 策略，注意分块对齐或整对象校验带来的额外读取。打开 `profile=True` 后按阶段读取 `profile_snapshot()` 差值，检查 `pd_hsp4_indexes`、`pd_index_bytes`、`pd_index_parts`、`pd_index_page_digest_bytes`、`extent_page_hashes`、`extent_page_hash_bytes` 和 `extent_page_hash_ns`。后四项在纯 HSP4 切片上应为零。父对象的 `write_checksum_ns` 与普通写入确认 `write_confirm_ns` 单列。
