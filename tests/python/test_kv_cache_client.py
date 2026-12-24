@@ -191,6 +191,20 @@ class TestReadIntervalBatches(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.client.prepare_native_reads("worker", "set", ["a"])
 
+    def test_private_decode_identity_reads_remain_bounded_on_both_routes(self):
+        key = self.indexed_key().replace(".data2.", ".data4.")
+        native = self.client._client.ReadNativeIntervals
+        native.return_value = self.status, [self.native_buffer(b"aq")]
+        batch = [(key, 0, 1), (key, 15, 1)]
+        for mode in ("worker", "client"):
+            result = self.client.native_read_intervals(mode, batch, trusted=mode == "client")
+            native.assert_called_with(mode, batch)
+            self.assertEqual(bytes(result.compact_view(0, 2)), b"aq")
+            with self.assertRaises(ValueError):
+                self.client.native_read_intervals(mode, [(key, 15, 2)], trusted=mode == "client")
+        self.assertEqual(native.call_count, 2)
+        self.client._client.GetReadOnlyBuffers.assert_not_called()
+
     def test_native_read_route_keeps_compact_group_and_never_issues_get(self):
         key, key2 = self.indexed_key(), self.indexed_key("b").replace(".data2.", ".data3.")
         batch = [(key, 1, 2), (key2, 0, 1), (key, 8, 2)]
@@ -294,7 +308,7 @@ class TestReadIntervalBatches(unittest.TestCase):
         self.assertEqual(bytes(result.compact_view(0, 2)), b"bnop")
         self.assertTrue(result.compact_view(0, 2).readonly)
         self.assertEqual(bytes(result.compact_view(2, 1)), b"z")
-        for tag in (".p.data3.", ".m.data4.", ".m.data1."):
+        for tag in (".p.data3.", ".p.data4.", ".m.data5.", ".m.data1."):
             bad = a.replace(".m.data3.", tag)
             with self.assertRaises(ValueError):
                 self.client.read_intervals([(bad, 0, 1), (bad, 3, 2)])
@@ -528,6 +542,22 @@ class TestKVClientMethods(unittest.TestCase):
             self.assertIsNone(store.query_commit("conflict"))
         finally:
             store.purge_offline(["a", "b", "conflict"])
+
+    def test_hisparse_confirmed_nx_first_insert_and_replay(self):
+        writer = KVClient(self.host, self.port, enable_local_cache=False)
+        writer.init()
+        self.assertTrue(writer.supports_immutable_confirmed)
+        first, second = writer.generate_key(), writer.generate_key()
+        data = bytearray(b"A" * 37440)
+        try:
+            result = writer.set_immutable_batch_confirmed([(first, memoryview(data).toreadonly())], frozen=True)
+            self.assertEqual(result, [(True, False)])
+            data[0] = 0
+            mixed = writer.set_immutable_batch_confirmed([(first, data), (second, b"metadata")])
+            self.assertEqual(mixed, [(False, False), (True, False)])
+            self.assertEqual(writer.get([first, second]), [b"A" * len(data), b"metadata"])
+        finally:
+            writer.delete([first, second])
 
     def test_hisparse_fixed_owner_batch_and_private_receipts(self):
         writer = KVClient(self.host, self.port, enable_local_cache=False)

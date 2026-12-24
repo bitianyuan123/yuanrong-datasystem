@@ -1,5 +1,12 @@
 # Worker Runtime
 
+## Immutable NX publication
+
+- `PublishReqPb.want_created` opts into authoritative first-insert acknowledgement through CreateMeta.
+  Local reservation or ordinary NX success cannot establish creation. Require a successful non-retry
+  Publish, matching size and generation, and an exact allocation match for a hash-free commit grant.
+  A data4 nonce identifies a terminal private lease and cannot attest content equality.
+
 ## Immutable object interval reads
 
 - The worker preserves the original byte offsets through Get. A range request must use

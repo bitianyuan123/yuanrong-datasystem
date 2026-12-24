@@ -44,12 +44,12 @@ constexpr size_t MAX_IMMUTABLE_BATCH_SIZE = 256;
 
 Status SetImmutableEntry(ObjectClientImpl &client, const std::string &key, const py::buffer_info &info, WriteMode mode,
                          const HostPort &owner, const std::unordered_set<std::string> &dependencies,
-                         object_cache::CommitGrantTarget *grant = nullptr)
+                         object_cache::CommitGrantTarget *grant = nullptr, bool *created = nullptr)
 {
     TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
     StringView bytes(reinterpret_cast<const char *>(info.ptr), info.size);
     auto access = AccessRecorder::Object(AccessRecorderKey::DS_KV_CLIENT_SET);
-    auto rc = client.SetImmutableOnWorker(key, bytes, mode, owner, dependencies, grant);
+    auto rc = client.SetImmutableOnWorker(key, bytes, mode, owner, dependencies, grant, created);
     access.ObjectKeyRef(key).WriteModeProvider([mode] { return static_cast<int>(mode); })
         .Existence(static_cast<int>(ExistenceOpt::NX)).Result(rc).DataSize(info.size).Record();
     return rc;
@@ -86,6 +86,30 @@ std::vector<std::pair<Status, bool>> SetImmutableBatchAndBind(
         object_cache::CommitGrantTarget grant{ group };
         auto rc = SetImmutableEntry(client, keys[i], buffers[i], WriteMode::NONE_L2_CACHE, owner, {}, &grant);
         results.emplace_back(std::move(rc), grant.installed);
+    }
+    return results;
+}
+
+std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmed(
+    ObjectClientImpl &client, const std::vector<std::string> &keys, const std::vector<py::buffer> &values,
+    WriteMode mode, const std::string &host, int port, const std::string &group)
+{
+    auto buffers = ImmutableBuffers(keys, values);
+    for (const auto &buffer : buffers) {
+        if (!buffer.readonly) {
+            throw py::value_error("SetImmutableBatchConfirmed requires read-only buffers");
+        }
+    }
+    std::vector<std::tuple<Status, bool, bool>> results;
+    results.reserve(keys.size());
+    const HostPort owner(host, port);
+    py::gil_scoped_release release;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        object_cache::CommitGrantTarget grant{ group };
+        bool created = false;
+        auto rc = SetImmutableEntry(client, keys[i], buffers[i], mode, owner, {}, group.empty() ? nullptr : &grant,
+                                    &created);
+        results.emplace_back(std::move(rc), created, grant.installed);
     }
     return results;
 }
@@ -502,6 +526,7 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
              })
         .def("SetImmutableBatch", &SetImmutableBatch)
         .def("SetImmutableBatchAndBind", &SetImmutableBatchAndBind)
+        .def("SetImmutableBatchConfirmed", &SetImmutableBatchConfirmed)
         .def("ChangeReferences",
              [](ObjectClientImpl &client, const std::vector<std::string> &keys, bool increase) {
                  py::gil_scoped_release release;

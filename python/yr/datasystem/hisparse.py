@@ -76,7 +76,7 @@ def _chunk_identity(size, digest, chunk_bytes, table):
 class ObjectRef:
     key: str
     size: int
-    digest: str
+    digest: Optional[str]
     durable: bool
     op_id: str
     chunk_bytes: int = 0
@@ -384,7 +384,7 @@ def _verify_slice(ref, view, offset, length):
         raise ValueError("short sparse read")
     chunk = ref.chunk_bytes
     if not chunk:
-        if ".m.data3." not in ref.key:
+        if ".m.data3." not in ref.key and ".m.data4." not in ref.key:
             raise ValueError("unindexed range outside the memory protocol")
         return
     for pos in range(0, length, chunk):
@@ -1122,7 +1122,12 @@ class WriteLease:
         self._lock = threading.Lock()
         self._state = "open"
         self._receipt = None
+        self._decode_ref = None
         self._on_release = None
+
+    @property
+    def decode_ref(self):
+        return self._decode_ref
 
     def _finish(self, state):
         self.view.release()
@@ -1711,6 +1716,12 @@ class HiSparseStore:
         self.durable = durable
         self._native_nx_batch = os.getenv("HISPARSE_NATIVE_NX_BATCH") == "1"
         self._private_data_receipts = not durable and os.getenv("HISPARSE_PRIVATE_DATA_RECEIPT") == "1"
+        confirm = os.getenv("HISPARSE_CONFIRM_CREATED", "1")
+        if confirm not in ("0", "1"):
+            raise ValueError("HISPARSE_CONFIRM_CREATED must be 0 or 1")
+        self._private_confirm = (confirm == "1" and mode == "standard" and not durable
+                                 and getattr(self._writer, "supports_immutable_confirmed", False) is True)
+        self.confirm_created = False
         self._data_receipt = False
         self._claim_registry = None
         self._request_registry = None
@@ -1845,6 +1856,9 @@ class HiSparseStore:
         if ref.durable != self.durable or key != ref.key:
             raise ValueError("object reference outside store scope or confirmation policy")
 
+    def _check_stored_ref(self, ref):
+        self._check_ref(ref)
+
     def _present(self, client, keys):
         if self.durable:
             return [size > 0 for size in client.query_object_sizes(keys)]
@@ -1920,7 +1934,7 @@ class HiSparseStore:
                         target = self._key("manifest", record["page"])
                     else:
                         ref = ObjectRef.from_dict(record["ref"])
-                        self._check_ref(ref)
+                        self._check_stored_ref(ref)
                         if ref.op_id != op_id:
                             raise ValueError("misaddressed cleanup intent")
                         target = ref.key
@@ -1946,7 +1960,7 @@ class HiSparseStore:
     def _payload_keys(self, op_id, target):
         return [target] if self._data_receipt else [target, self._key("receipt", op_id)]
 
-    def _verify_memory_commit(self, refs):
+    def _verify_memory_commit(self, refs, pending=None):
         # NX can report an existing key as a successful put. Validate before publishing its receipt.
         read = getattr(self._writer, "get_commit_buffers", None) or self._writer.get_read_only_buffers
         start = perf_counter_ns() if self._profile else 0
@@ -1970,7 +1984,13 @@ class HiSparseStore:
                 if buffer is None:
                     raise CommitConflict("missing immutable memory payload")
                 with buffer.immutable_data().cast("B") as view:
-                    if view.nbytes != ref.size or _digest(view) != ref.digest:
+                    if view.nbytes != ref.size:
+                        raise CommitConflict("immutable memory payload conflict")
+                    if ref.digest is None:
+                        matches = pending is not None and view == pending[ref.op_id]
+                    else:
+                        matches = _digest(view) == ref.digest
+                    if not matches:
                         raise CommitConflict("immutable memory payload conflict")
             del buffer, buffers
         if self._profile:
@@ -1992,6 +2012,7 @@ class HiSparseStore:
         return ref
 
     def commit(self, write):
+        """Drain all writers first. No alias may mutate the payload until the lease finishes."""
         if write.store is not self:
             raise ValueError("write lease belongs to another session")
         with write._lock:
@@ -1999,7 +2020,11 @@ class HiSparseStore:
                 return write._receipt
             if write._state != "open":
                 raise ValueError("write lease has been aborted")
-            write._receipt = self._commit_bytes(write.op_id, write.view)
+            if write._decode_ref is not None:
+                write._receipt = self._commit_group({write.op_id: write.view}, None, batch=False,
+                                                    decode_ref=write._decode_ref)[0]
+            else:
+                write._receipt = self._commit_bytes(write.op_id, write.view)
             write._finish("committed")
             return write._receipt
 
@@ -2025,18 +2050,40 @@ class HiSparseStore:
     def _timed_set(ticket, write, args, durable):
         ticket.append(perf_counter_ns())
         try:
-            write(*args, durable=durable)
+            return write(*args, durable=durable)
         finally:
             ticket.append(perf_counter_ns())
+
+    def _confirmed_set(self, entries, *, durable=False, grant_set=None):
+        frozen = [(key, value if isinstance(value, bytes) else memoryview(value).toreadonly())
+                  for key, value in entries]
+        reply = self._writer.set_immutable_batch_confirmed(
+            frozen, durable=durable, frozen=True, grant_set=grant_set, trusted=grant_set is not None)
+        if (not isinstance(reply, (tuple, list)) or len(reply) != len(entries)
+                or any(not isinstance(pair, (tuple, list)) or len(pair) != 2
+                       or type(pair[0]) is not bool or type(pair[1]) is not bool
+                       or (pair[1] and grant_set is None) for pair in reply)):
+            raise RuntimeError("invalid immutable creation reply")
+        return reply
+
+    @staticmethod
+    def _record_created(samples, stage, entries, created):
+        prefix = "write_" + stage
+        samples[prefix + "_created_keys"] = sum(created)
+        samples[prefix + "_unconfirmed_keys"] = len(entries) - sum(created)
+        samples[prefix + "_created_bytes"] = sum(len(value) for (_, value), ok in zip(entries, created) if ok)
 
     def _write_group(self, entries, executor, stage, samples):
         many = len(entries) > 1
         requested = many and self._native_nx_batch
-        native = requested and getattr(self._writer, "supports_immutable_batch", False) is True
+        native = self.confirm_created or (requested and getattr(self._writer, "supports_immutable_batch", False) is True)
+        results = []
         if native:
-            write = self._writer.set_immutable_batch
-            # Keep owner RPCs overlapped when the caller supplies a publication pool.
-            chunk = min(4, max(1, len(entries) // 2)) if executor is not None else len(entries)
+            write = self._confirmed_set if self.confirm_created else self._writer.set_immutable_batch
+            # Preserve caller-selected owner parallelism, including one-task-per-key.
+            chunk = len(entries)
+            if executor is not None:
+                chunk = min(4, max(1, len(entries) // 2)) if requested else 1
             tasks = ((entries[i:i + chunk],) for i in range(0, len(entries), chunk))
         else:
             write = self._writer.set_immutable
@@ -2051,6 +2098,7 @@ class HiSparseStore:
         try:
             if parallel:
                 # Drain every submitted operation before releasing its source window.
+                futures = []
                 with ExitStack() as drain:
                     for args in tasks:
                         if profile:
@@ -2062,12 +2110,18 @@ class HiSparseStore:
                         else:
                             future = executor.submit(write, *args, durable=self.durable)
                         drain.callback(future.result)
+                        if self.confirm_created:
+                            futures.append(future)
+                for future in futures:
+                    results.extend(future.result())
             else:
                 for args in tasks:
                     if profile:
                         calls += 1
                         keys += len(args[0]) if native else 1
-                    write(*args, durable=self.durable)
+                    result = write(*args, durable=self.durable)
+                    if self.confirm_created:
+                        results.extend(result)
         finally:
             if profile:
                 elapsed = perf_counter_ns() - start
@@ -2081,8 +2135,15 @@ class HiSparseStore:
                 samples["write_queue_ns"] += sum(t[1] - t[0] for t in tickets if len(t) == 3)
                 samples["write_task_ns"] += (sum(t[2] - t[1] for t in tickets if len(t) == 3)
                                              if parallel else elapsed)
+        created = [pair[0] for pair in results] if self.confirm_created else None
+        if profile and created is not None:
+            self._record_created(samples, stage, entries, created)
         if stage == "data":
-            return
+            return created
+        if created is not None:
+            entries = [entry for entry, ok in zip(entries, created) if not ok]
+            if not entries:
+                return
         if profile:
             start = perf_counter_ns()
         try:
@@ -2113,18 +2174,24 @@ class HiSparseStore:
                        write_chunk_count=raw // _DIGEST_BYTES, write_chunk_table_bytes=raw,
                        write_chunk_base64_bytes=encoded, write_record_bytes=copies * sum(map(len, records)))
 
-    def _commit_group(self, pending, executor, *, batch=True):
+    def _commit_group(self, pending, executor, *, batch=True, decode_ref=None):
         profile = self._profile
         samples = Counter() if profile else None
         start = perf_counter_ns() if profile else 0
-        refs = [self._payload_ref(op_id, data) for op_id, data in pending.items()]
+        refs = ([decode_ref] if decode_ref is not None else
+                [self._payload_ref(op_id, data) for op_id, data in pending.items()])
         hashed = perf_counter_ns() if profile else 0
         records = [_encode({"type": "object", "ref": ref.to_dict()}) for ref in refs]
         intents = [(self._key("intent", op_id), record) for op_id, record in zip(pending, records)]
         if not self._data_receipt:
             receipts = [(self._key("receipt", op_id), record) for op_id, record in zip(pending, records)]
         if profile:
-            samples["write_checksum_ns"] = hashed - start
+            if decode_ref is not None:
+                samples["write_decode_identity_keys"] = 1
+                samples["write_decode_identity_bytes"] = decode_ref.size
+            else:
+                samples["write_checksum_ns"] = hashed - start
+                samples["write_checksum_bytes"] = sum(ref.size for ref in refs)
             samples["write_metadata_prepare_ns"] = perf_counter_ns() - hashed
         try:
             self._write_group(intents, executor, "intent", samples)
@@ -2133,9 +2200,12 @@ class HiSparseStore:
             if self.native_commit_bind and isinstance(self, _PrivateStore):
                 verify = self._commit_with_grants(refs, pending, samples)
             else:
-                self._write_group([(ref.key, pending[ref.op_id]) for ref in refs], executor, "data", samples)
+                entries = [(ref.key, pending[ref.op_id]) for ref in refs]
+                created = self._write_group(entries, executor, "data", samples)
+                if created is not None:
+                    verify = [ref for ref, ok in zip(refs, created) if not ok]
             if self.integrity_mode != "strict" and verify:
-                self._verify_memory_commit(verify)
+                self._verify_memory_commit(verify, pending)
             received = perf_counter_ns() if profile else 0
             if not self._data_receipt:
                 self._write_group(receipts, executor, "receipt", samples)
@@ -2147,7 +2217,8 @@ class HiSparseStore:
             samples["write_metadata_ns"] = (sending - hashed) + (perf_counter_ns() - received)
             samples["write_owner_ns"] = received - sending
             if batch:
-                samples.update(write_batch_groups=1, write_batch_verify_calls=1 if self._data_receipt else 2)
+                checks = samples["write_intent_verify_calls"] + samples["write_receipt_verify_calls"]
+                samples.update(write_batch_groups=1, write_batch_verify_calls=checks)
             if self._data_receipt:
                 samples["write_data_receipts"] = len(refs)
             self._record_write_sizes(samples, refs, records)
@@ -2205,6 +2276,8 @@ class HiSparseStore:
         if record["type"] == "object":
             ref = ObjectRef.from_dict(record["ref"])
             self._check_ref(ref)
+            if ref.op_id != op_id:
+                raise CommitConflict("receipt belongs to another operation")
             return ref
         return self._manifest_refs(record)
 
@@ -2421,7 +2494,7 @@ class HiSparseStore:
             raise KeyError(ref.key)
         view = buffer.immutable_data().cast("B").toreadonly()
         try:
-            if view.nbytes != ref.size or _digest(view) != ref.digest:
+            if view.nbytes != ref.size or (ref.digest is not None and _digest(view) != ref.digest):
                 raise ValueError("KV content length or checksum mismatch")
         except BaseException:
             view.release()
@@ -2474,7 +2547,8 @@ class HiSparseStore:
         fetched = perf_counter_ns() if profile else 0
         result = self._verified_buffer(ref, buffer)
         if profile:
-            profile.add(materializations=1, materialized_bytes=ref.size, read_verified_bytes=ref.size,
+            profile.add(materializations=1, materialized_bytes=ref.size,
+                        read_verified_bytes=ref.size if ref.digest is not None else 0,
                         read_checksum_ns=perf_counter_ns() - fetched)
         return result
 
@@ -2498,10 +2572,12 @@ class HiSparseStore:
             stats["native_keys"] += len(refs)
             total = sum(ref.size for ref in refs)
             stats["materialized_bytes"] += total
-            stats["verified_bytes"] += total
+            stats["verified_bytes"] += sum(ref.size for ref in refs if ref.digest is not None)
         if profile:
             sizes = [ref.size for ref, result in zip(refs, results) if not isinstance(result, BaseException)]
-            profile.add(materializations=len(sizes), materialized_bytes=sum(sizes), read_verified_bytes=sum(sizes),
+            verified = sum(r.size for r, v in zip(refs, results)
+                           if r.digest is not None and not isinstance(v, BaseException))
+            profile.add(materializations=len(sizes), materialized_bytes=sum(sizes), read_verified_bytes=verified,
                         read_checksum_ns=perf_counter_ns() - fetched, read_batches=calls, read_batch_reads=len(refs))
         return results
 
@@ -2546,8 +2622,8 @@ class HiSparseStore:
 
     def requires_full_verification(self, ref):
         ref = _physical(ref)
-        return not ref.chunk_bytes and (self.integrity_mode == "strict" or ".m.data3." not in ref.key
-                                        or self.is_sampled(ref))
+        return not ref.chunk_bytes and (self.integrity_mode == "strict" or self.is_sampled(ref)
+                                        or (".m.data3." not in ref.key and ".m.data4." not in ref.key))
 
     def sparse_read_granularity(self, ref):
         self._check_ref(ref)
@@ -3117,6 +3193,12 @@ class _PrivateStore(HiSparseStore):
         self._device_gather_fault = parent._device_gather_fault
         self._profile = parent._profile
         self._data_receipt = data_receipt
+        self.confirm_created = parent._private_confirm
+        identity = os.getenv("HISPARSE_DECODE_IDENTITY", "0")
+        if identity not in ("0", "1"):
+            raise ValueError("HISPARSE_DECODE_IDENTITY must be 0 or 1")
+        self.decode_identity = (identity == "1" and self.confirm_created and self._native_reader is not None
+                                and not data_receipt)
         self.extent_pages = parent.extent_pages
         self.request_index_format = parent.request_index_format
         self._extents = {}
@@ -3192,6 +3274,19 @@ class _PrivateStore(HiSparseStore):
                 del self._active[op_id]
 
     def _check_ref(self, ref):
+        if type(ref) is ObjectRef and ref.digest is None and not self.decode_identity:
+            raise ValueError("terminal decode reads require the enabled standard native path")
+        self._check_stored_ref(ref)
+
+    def _check_stored_ref(self, ref):
+        if type(ref) is ObjectRef and ref.digest is None:
+            prefix = f"{self._key('data4', ref.op_id)}.{ref.size}."
+            if (self.durable or self._data_receipt or ref.durable is not False or ref.chunk_bytes
+                    or type(ref.size) is not int
+                    or ref.size < 1 or not isinstance(ref.key, str) or not ref.key.startswith(prefix)
+                    or not _DIGEST.fullmatch(ref.key[len(prefix):])):
+                raise ValueError("invalid private decode identity")
+            return
         if type(ref) is not PageSlice:
             return super()._check_ref(ref)
         info = self._extents.get(ref.parent)
@@ -3201,7 +3296,8 @@ class _PrivateStore(HiSparseStore):
             raise ValueError("page outside live private extent")
 
     def commit_extent(self, write, page_bytes):
-        if write.store is not self or type(page_bytes) is not int or page_bytes <= 0:
+        if (write.store is not self or write.decode_ref is not None
+                or type(page_bytes) is not int or page_bytes <= 0):
             raise ValueError("invalid extent write")
         count, extra = divmod(write.size, page_bytes)
         if extra or not 2 <= count <= self.extent_pages or write.size > _PACKED_BYTES:
@@ -3256,6 +3352,20 @@ class _PrivateStore(HiSparseStore):
             raise
 
 
+    def begin_decode_write(self, op_id, payload):
+        """Borrow a frozen final decode page. A new lease always gets a distinct identity."""
+        if not self.decode_identity:
+            return self.begin_sealed_write(op_id, payload)
+        nonce = os.urandom(32).hex()
+        lease = self.begin_sealed_write(op_id, payload)
+        try:
+            key = f"{self._key('data4', op_id)}.{lease.size}.{nonce}"
+            lease._decode_ref = ObjectRef(key, lease.size, None, False, op_id)
+            return lease
+        except BaseException:
+            self.abort(lease)
+            raise
+
     def begin_sealed_write(self, op_id, payload):
         """Borrow frozen private bytes until commit succeeds or abort releases the lease.
 
@@ -3274,6 +3384,8 @@ class _PrivateStore(HiSparseStore):
             self._window.reserve(size)
             try:
                 lease = WriteLease(self, op_id, size, sealed=payload)
+                if self._profile:
+                    self._profile.add(write_sealed_borrowed_bytes=size)
                 lease._on_release = lambda: self._leave_op(op_id)
                 return lease
             except BaseException:
@@ -3371,7 +3483,7 @@ class _PrivateStore(HiSparseStore):
         if not isinstance(record, dict) or record.get("type") != "object":
             raise CommitConflict("intent does not match the private operation")
         ref = ObjectRef.from_dict(record["ref"])
-        self._check_ref(ref)
+        self._check_stored_ref(ref)
         if ref.op_id != op_id:
             raise CommitConflict("intent does not match the private operation")
         return ref
@@ -3424,18 +3536,28 @@ class _PrivateStore(HiSparseStore):
         entries = [(ref.key, pending[ref.op_id]) for ref in refs]
         started = perf_counter_ns() if samples is not None else 0
         batch = len(entries) > 1 and callable(getattr(writer, "set_immutable_batch_and_bind", None))
-        if batch:
+        created = None
+        if self.confirm_created:
+            reply = self._confirmed_set(entries, grant_set=group)
+            created = [pair[0] for pair in reply]
+            flags = [pair[1] for pair in reply]
+            if samples is not None:
+                self._record_created(samples, "data", entries, created)
+            batch = True
+        elif batch:
             flags = writer.set_immutable_batch_and_bind(entries, grant_set=group, trusted=True)
         else:
             flags = [writer.set_immutable_and_bind(key, value, grant_set=group, trusted=True)
                      for key, value in entries]
-        if len(flags) != len(refs) or any(type(flag) is not bool for flag in flags):
+        if (len(flags) != len(refs) or any(type(flag) is not bool for flag in flags)
+                or any(ref.digest is None and flags[i] and not (created and created[i])
+                       for i, ref in enumerate(refs))):
             raise RuntimeError("invalid commit-and-bind reply")
         if samples is not None:
             samples.update(write_commit_bind_keys=sum(flags), write_commit_bind_misses=len(flags) - sum(flags),
                            write_data_set_ns=perf_counter_ns() - started,
                            write_data_set_calls=1 if batch else len(flags), write_data_set_keys=len(flags))
-        return [ref for ref, bound in zip(refs, flags) if not bound]
+        return [ref for i, ref in enumerate(refs) if not flags[i] and not (created and created[i])]
 
     def _release_ops(self, ops):
         targets = [op for op in ops if op in self._grant_members]
@@ -3570,6 +3692,8 @@ class PrivateRequest:
         for role, ref in shards.items():
             _identifier(role)
             store._check_ref(ref)
+            if ref.digest is None:
+                raise ValueError("terminal decode pages cannot be transferred")
             refs[role] = ref.to_dict()
         record = {"source": store._source_scope, "shards": refs, "metadata": metadata}
         payload = _encode(record)
@@ -3827,6 +3951,8 @@ class ClaimedHandoff:
                 raise CommitConflict("handoff offer differs from the owner's reservation")
             shards = {role: ObjectRef.from_dict(record) for role, record in offer["shards"].items()}
             for ref in shards.values():
+                if ref.digest is None:
+                    raise ValueError("terminal decode pages cannot be transferred")
                 self._source._check_ref(ref)
             if not isinstance(offer["metadata"], dict):
                 raise ValueError("invalid handoff metadata")
@@ -4190,6 +4316,8 @@ class _RequestOffer:
             if store is not p and (type(store) is not _PrivateStore or store._parent is not p):
                 raise ValueError("request page belongs to a different writer")
             store._check_ref(ref)
+            if ref.digest is None:
+                raise ValueError("terminal decode pages cannot be transferred")
             source = None if store is p else store._source_scope
             if source is not None:
                 if scopes.setdefault(source, store) is not store:
@@ -4301,6 +4429,8 @@ class _RequestOffer:
         for source, refs in private.items():
             scope = _PrivateStore(p, source)
             for ref in refs:
+                if ref.digest is None:
+                    raise ValueError("terminal decode pages cannot be transferred")
                 scope._check_ref(ref)
         if runs is not None:
             shards = _SliceTable(shards, runs, private)

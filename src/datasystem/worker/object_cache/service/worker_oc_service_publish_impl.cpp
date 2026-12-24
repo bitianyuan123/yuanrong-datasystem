@@ -253,6 +253,7 @@ Status WorkerOcServicePublishImpl::CreateMetadataToMaster(const ObjectKV &object
 
     master::CreateMetaReqPb metaReq;
     ConstructCreateMetaRequest(objectKV, params, metaReq);
+    metaReq.set_want_created(params.createdVersion != nullptr);
     master::CreateMetaRspPb metaResp;
     PerfPoint point(PerfKey::WORKER_CREATE_META);
 
@@ -288,6 +289,9 @@ Status WorkerOcServicePublishImpl::CreateMetadataToMaster(const ObjectKV &object
     RETURN_IF_NOT_OK(rc);
     point.Record();
     version = metaResp.version();
+    if (params.createdVersion && metaResp.created() && !params.isRetry) {
+        *params.createdVersion = version;
+    }
     return Status::OK();
 }
 
@@ -572,12 +576,32 @@ Status WorkerOcServicePublishImpl::PublishObject(ObjectKV &objectKV, const Publi
     return Status::OK();
 }
 
+static bool MatchesNxPayloadSize(const PublishReqPb &req, const std::vector<RpcMessage> &payloads)
+{
+    uint64_t remaining = req.data_size();
+    if (!remaining || payloads.empty()) {
+        return remaining && !req.shm_id().empty();
+    }
+    for (const auto &part : payloads) {
+        if (part.Size() > remaining) {
+            return false;
+        }
+        remaining -= part.Size();
+    }
+    return remaining == 0;
+}
+
 Status WorkerOcServicePublishImpl::PublishObjectWithLock(const std::string &objectKey, const PublishReqPb &req,
                                                          const ClientKey &clientId, const ShmKey &shmUnitId,
                                                          const std::vector<std::string> &nestedObjectKeys,
-                                                         std::vector<RpcMessage> &payloads, std::future<Status> &future)
+                                                         std::vector<RpcMessage> &payloads, CreatedObject &created,
+                                                         std::future<Status> &future)
 {
+    created = {};
     INJECT_POINT("worker.PublishObjectWithLock.begin");
+    const bool wantCreated = req.want_created() && req.existence() == ExistenceOptPb::NX;
+    CHECK_FAIL_RETURN_STATUS(!wantCreated || MatchesNxPayloadSize(req, payloads), K_INVALID,
+                             "NX payload does not match published size");
     std::shared_ptr<SafeObjType> entry;
     bool isInsert;
     Timer timer;
@@ -603,10 +627,12 @@ Status WorkerOcServicePublishImpl::PublishObjectWithLock(const std::string &obje
                                    .nestedObjectKeys = nestedObjectKeys,
                                    .isRetry = req.is_retry(),
                                    .ttlSecond = req.ttl_second(),
-                                   .existence = req.existence() };
+                                   .existence = req.existence(),
+                                   .createdVersion = wantCreated ? &created.version : nullptr };
     auto rc = PublishObject(objectKV, params, payloads);
     INJECT_POINT("publish.sleep");
     if (rc.IsError()) {
+        created = {};
         if (req.existence() == ExistenceOptPb::NX && rc.GetCode() == K_OC_KEY_ALREADY_EXIST) {
             LOG_IF_ERROR(TryDeleteObjFromEvictionAndSpillFile(objectKV, isInsert),
                          "Rollback local object for remote NX conflict failed");
@@ -618,6 +644,16 @@ Status WorkerOcServicePublishImpl::PublishObjectWithLock(const std::string &obje
         return rc;
     }
 
+    if (created.version) {
+        const auto &unit = (*entry)->GetShmUnit();
+        const auto meta = (*entry)->GetMetadataSize();
+        if (!(*entry)->IsShmUnitExistsAndComplete() || !unit->GetPointer() || (*entry)->GetCreateTime() != created.version
+            || (*entry)->GetDataSize() != req.data_size() || meta > unit->size || req.data_size() > unit->size - meta) {
+            created.version = 0;
+        } else if (req.has_commit_grant()) {
+            created.unit = unit;
+        }
+    }
     if ((*entry)->IsWriteBackMode() && IsSupportL2Storage(supportL2Storage_)) {
         LOG(INFO) << "Asyn save binary object to l2cache";
         return asyncSendManager_->Add(objectKey, entry, future);
@@ -644,6 +680,8 @@ Status WorkerOcServicePublishImpl::TryDeleteObjFromEvictionAndSpillFile(ObjectKV
 Status WorkerOcServicePublishImpl::PublishImpl(const PublishReqPb &req, PublishRspPb &resp,
                                                std::vector<RpcMessage> &payloads)
 {
+    resp.clear_created();
+    resp.clear_commit_grant();
     // Step1: Add namespace for objectKeys.
     VLOG(1) << FormatString("[ObjectKey %s] is being publishing [Sz: %zu].", req.object_key(), req.data_size());
     std::string tenantId;
@@ -665,10 +703,10 @@ Status WorkerOcServicePublishImpl::PublishImpl(const PublishReqPb &req, PublishR
     std::future<Status> future;
     auto shmUnitId = ShmKey::Intern(req.shm_id());
     auto clientId = ClientKey::Intern(req.client_id());
-    Status rc =
-        RetryWhenDeadlock([this, &namespaceUri, &req, &clientId, &shmUnitId, &nestedObjectKeys, &payloads, &future] {
-            return PublishObjectWithLock(namespaceUri, req, clientId, shmUnitId, nestedObjectKeys, payloads, future);
-        });
+    CreatedObject created;
+    Status rc = RetryWhenDeadlock([&] {
+        return PublishObjectWithLock(namespaceUri, req, clientId, shmUnitId, nestedObjectKeys, payloads, created, future);
+    });
 
     // If worker diable shared-memory transfer but the request still carries shmUnitId, client-to-worker data transfer
     // is through UB; we need clean memoryRefTable to avoid memory leak.
@@ -690,9 +728,12 @@ Status WorkerOcServicePublishImpl::PublishImpl(const PublishReqPb &req, PublishR
     INJECT_POINT("worker.publish_failure");
     VLOG(1) << "Put success";
     INJECT_POINT("worker.after_publish");
+    resp.set_created(created.version != 0);
     if (req.has_commit_grant() && nativeExports_ && FLAGS_native_read_trusted_client
         && req.existence() == ExistenceOptPb::NX && req.commit_grant().operation() == NativeReadRequestPb::BIND
-        && !req.client_id().empty() && IsIndexedMemoryObject(namespaceUri, req.data_size())) {
+        && !req.client_id().empty()
+        && (IsIndexedData3(namespaceUri, req.data_size())
+            || (created.unit && IsIndexedData4(namespaceUri, req.data_size())))) {
         auto client = ClientManager::Instance().GetClientInfo(ClientKey::Intern(req.client_id()));
         if (!client || !client->AcceptsNativeReads()) {
             return Status::OK();
@@ -700,7 +741,8 @@ Status WorkerOcServicePublishImpl::PublishImpl(const PublishReqPb &req, PublishR
         const auto principal = native_read::ClientPrefix(req.client_id()) + tenantId;
         NativeReadReplyPb reply;
         const auto grantRc = nativeExports_->Apply(*objectTable_, localAddress_, ShmEnable(), principal,
-                                                  req.commit_grant(), { namespaceUri }, { 0 }, reply, true, client);
+                                                  req.commit_grant(), { namespaceUri }, { created.version }, reply,
+                                                  true, client, created.unit);
         // NX has committed even if its optional lease could not be prepared.
         if (grantRc.IsOk()) {
             resp.mutable_commit_grant()->Swap(&reply);

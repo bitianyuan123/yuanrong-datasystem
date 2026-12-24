@@ -56,7 +56,8 @@ inline uint64_t IndexedMemorySize(std::string_view key)
         key.remove_prefix(digestSize);
         return true;
     };
-    if (!consume("hs1.") || !digest() || !(consume(".m.data2.") || consume(".m.data3.")) || !digest()
+    if (!consume("hs1.") || !digest() || !(consume(".m.data2.") || consume(".m.data3.") || consume(".m.data4."))
+        || !digest()
         || !consume(".") || key.empty() || key.front() == '0') {
         return 0;
     }
@@ -74,12 +75,23 @@ inline bool IsIndexedMemoryObject(std::string_view key, uint64_t size)
     return size && IndexedMemorySize(key) == size;
 }
 
+inline bool IsIndexedData3(std::string_view key, uint64_t size)
+{
+    key.remove_prefix(key.rfind('$') + 1);
+    return IsIndexedMemoryObject(key, size) && key.find(".m.data3.") != key.npos;
+}
+
+inline bool IsIndexedData4(std::string_view key, uint64_t size)
+{
+    key.remove_prefix(key.rfind('$') + 1);
+    return IsIndexedMemoryObject(key, size) && key.find(".m.data4.") != key.npos;
+}
+
 inline bool MatchesData3Digest(std::string_view key, uint64_t size, const unsigned char *bytes, size_t length)
 {
     constexpr size_t digestBytes = 32;
     constexpr std::string_view hex = "0123456789abcdef";
-    key.remove_prefix(key.rfind('$') + 1);
-    if (!bytes || length != digestBytes || !IsIndexedMemoryObject(key, size) || key.find(".m.data3.") == key.npos) {
+    if (!bytes || length != digestBytes || !IsIndexedData3(key, size)) {
         return false;
     }
     auto suffix = key.substr(key.size() - 2 * digestBytes);

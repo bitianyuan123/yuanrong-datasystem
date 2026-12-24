@@ -1160,6 +1160,7 @@ Status TransportLayer::RetrySet(const HostPort &workerAddr, ObjectBuffer &buffer
     PrepareLocalUbLateCompletion(mutableBufferInfo, transporter->Kind());
     result = TransportSetResult{};
     Status rc = transporter->Set(buffer, retryParam, &result);
+    result.rsp.clear_created();
     const auto &bufferInfo = ObjectBufferInternal::GetInfo(buffer);
     (void)ReportLocalUbSenderFailure(
         { workerAddr, transporter->Kind(), bufferInfo.ubFailureReportRc, bufferInfo.ubProviderStatus,

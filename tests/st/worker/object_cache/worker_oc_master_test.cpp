@@ -237,6 +237,40 @@ private:
 
 RandomData WorkerOCMasterTest::random_;
 
+TEST_F(WorkerOCMasterTest, AuthoritativeNxCreationRequiresFirstInsert)
+{
+    auto client = CreateClient();
+    const std::string key = "nx-created-test";
+    CreateMetaReqPb req;
+    req.set_address(GetWorkerAddr(0));
+    req.set_want_created(true);
+    req.mutable_meta()->set_object_key(key);
+    req.mutable_meta()->set_data_size(32);
+    req.mutable_meta()->set_existence(ExistenceOptPb::NX);
+    CreateMetaRspPb first;
+    DS_ASSERT_OK(client->CreateMeta(req, first));
+    ASSERT_TRUE(first.created());
+    EXPECT_NE(first.version(), 0u);
+
+    req.set_address(GetWorkerAddr(1));
+    CreateMetaRspPb duplicate;
+    EXPECT_EQ(client->CreateMeta(req, duplicate).GetCode(), K_OC_KEY_ALREADY_EXIST);
+    EXPECT_FALSE(duplicate.created());
+    GetObjectLocationsReqPb lookup;
+    lookup.add_object_keys(key);
+    GetObjectLocationsRspPb locations;
+    DS_ASSERT_OK(client->GetObjectLocations(lookup, locations));
+    ASSERT_EQ(locations.location_infos_size(), 1);
+    ASSERT_EQ(locations.location_infos(0).object_locations_size(), 1);
+    EXPECT_EQ(locations.location_infos(0).object_locations(0), GetWorkerAddr(0));
+
+    req.clear_want_created();
+    req.mutable_meta()->set_object_key("nx-without-confirmation");
+    CreateMetaRspPb legacy;
+    DS_ASSERT_OK(client->CreateMeta(req, legacy));
+    EXPECT_FALSE(legacy.created());
+}
+
 TEST_F(WorkerOCMasterTest, TestCreateQueryRemoveMeta)
 {
     int num = 5;

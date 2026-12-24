@@ -67,6 +67,75 @@ class CommitAndBindTest(unittest.TestCase):
         self.client._client.SetImmutableBatch.assert_not_called()
 
 
+class ConfirmedWritesTest(unittest.TestCase):
+    def setUp(self):
+        self.client = KVClient.__new__(KVClient)
+        self.client._endpoint = ("worker", 1337)
+        self.client._client = Mock(spec=["SetImmutableBatchConfirmed"])
+        self.publish = self.client._client.SetImmutableBatchConfirmed
+        self.ok = Mock()
+        self.ok.is_error.return_value = False
+        self.batch = [("a", b"data"), ("b", b"more")]
+
+    def test_create_and_grant_are_independent(self):
+        bits = [(True, True), (False, True), (True, False), (False, False)]
+        self.publish.return_value = [(self.ok, *entry) for entry in bits]
+        entries = [(str(i), b"v") for i in range(len(bits))]
+        result = self.client.set_immutable_batch_confirmed(entries, grant_set="decode", trusted=True)
+        self.assertEqual(bits, result)
+        self.assertEqual(self.publish.call_args[0][-3:], ("worker", 1337, "decode"))
+
+    def test_plain_nx_snapshot_and_borrowed_buffers(self):
+        self.publish.return_value = [(self.ok, True, False), (self.ok, False, False)]
+        source = bytearray(b"payload!")
+        entries = [("a", memoryview(source)[1:-1].toreadonly()), ("b", b"bytes")]
+        result = self.client.set_immutable_batch_confirmed(entries)
+        self.assertEqual(result, [(True, False), (False, False)])
+        self.assertEqual(self.publish.call_args[0][-1], "")
+        snapshot, literal = self.publish.call_args[0][1]
+        self.assertIsNot(snapshot.obj, source)
+        self.assertIs(literal.obj, entries[1][1])
+        self.client.set_immutable_batch_confirmed(entries, frozen=True)
+        borrowed = self.publish.call_args[0][1][0]
+        self.assertTrue(borrowed.readonly)
+        self.assertIs(borrowed.obj, source)
+        self.assertEqual(bytes(borrowed), b"ayload")
+        source[1] = 0
+        self.assertEqual(bytes(snapshot), b"ayload")
+
+    def test_no_write_with_bad_inputs_or_missing_binding(self):
+        for flags in (dict(grant_set="request"), dict(grant_set="request", trusted=True, durable=True),
+                      dict(grant_set="", trusted=True), dict(frozen=1), dict(trusted=1), dict(durable=None)):
+            with self.subTest(flags=flags), self.assertRaises((ValueError, TypeError)):
+                self.client.set_immutable_batch_confirmed(self.batch, **flags)
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            self.client.set_immutable_batch_confirmed([("a", bytearray(b"live"))], frozen=True)
+        with self.assertRaises(ValueError):
+            self.client.set_immutable_batch_confirmed([("a", b"x"), ("a", b"y")])
+        self.publish.assert_not_called()
+        self.client._endpoint = None
+        self.assertFalse(self.client.supports_immutable_confirmed)
+        self.client._endpoint = ("worker", 1337)
+        self.client._client = Mock(spec=["SetImmutableBatch"])
+        self.assertFalse(self.client.supports_immutable_confirmed)
+        with self.assertRaises(NotImplementedError):
+            self.client.set_immutable_batch_confirmed(self.batch)
+        self.client._client.SetImmutableBatch.assert_not_called()
+
+    def test_malformed_or_partial_response_is_not_a_confirmation(self):
+        error = Mock()
+        error.is_error.return_value = True
+        error.to_string.return_value = "lost response"
+        fresh = (self.ok, True, False)
+        for replies, pattern in (([fresh], "incomplete"), ([fresh, (self.ok, True)], "invalid"),
+                                 ([fresh, (self.ok, 1, False)], "invalid"),
+                                 ([fresh, (self.ok, False, True)], "invalid"),
+                                 ([fresh, (error, True, False)], "index 1: lost response")):
+            self.publish.return_value = replies
+            with self.assertRaisesRegex(RuntimeError, pattern):
+                self.client.set_immutable_batch_confirmed(self.batch)
+
+
 class NativeRecoveryTest(unittest.TestCase):
     def setUp(self):
         self.client = KVClient.__new__(KVClient)
@@ -87,6 +156,17 @@ class NativeRecoveryTest(unittest.TestCase):
         self.client._client.NativeReadRecoveryTicket.return_value = b"private"
         self.assertEqual(self.client.native_read_recovery_ticket(anchor_key=key), b"private")
         self.client._client.NativeReadRecoveryTicket.assert_called_once_with(key)
+
+    def test_private_decode_anchor_requires_a_complete_nonce(self):
+        token = "c" * 64
+        key = f"hs1.{token}.m.data4.{token}.37440.{token}"
+        ticket = self.client._client.NativeReadRecoveryTicket
+        ticket.return_value = b"private"
+        self.assertEqual(self.client.native_read_recovery_ticket(anchor_key=key), b"private")
+        for bad in (key[:-1], key.replace(".m.", ".p."), key.replace(".data4.", ".data5.")):
+            with self.assertRaises(ValueError):
+                self.client.native_read_recovery_ticket(anchor_key=bad)
+        ticket.assert_called_once_with(key)
 
     def test_private_ticket_round_trip_and_server_refusal(self):
         self.client._client.NativeReadRecoveryTicket.return_value = b""

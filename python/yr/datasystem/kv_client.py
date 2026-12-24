@@ -186,7 +186,7 @@ class _PackedIntervalBuffers(_IntervalBuffers):
         return ReadOnlyBuffer.immutable_data(first).cast("B").toreadonly()
 
 
-_PACKED_MEMORY_KEY = re.compile(r"hs1\.[0-9a-f]{64}\.m\.data[23]\.[0-9a-f]{64}\.([1-9][0-9]{0,19})\.[0-9a-f]{64}")
+_PACKED_MEMORY_KEY = re.compile(r"hs1\.[0-9a-f]{64}\.m\.data[234]\.[0-9a-f]{64}\.([1-9][0-9]{0,19})\.[0-9a-f]{64}")
 
 
 def _read_packed_intervals(client, groups, native_mode=None):
@@ -195,7 +195,7 @@ def _read_packed_intervals(client, groups, native_mode=None):
     for key, ranges in groups.items():
         match = _PACKED_MEMORY_KEY.fullmatch(key)
         if not match or len(ranges) > 256:
-            raise ValueError("Packed reads require data2 or data3 memory keys and at most 256 intervals per key")
+            raise ValueError("Packed reads require data2, data3 or data4 keys and at most 256 intervals per key")
         length = int(match.group(1))
         end = 0
         ranges.sort()
@@ -460,8 +460,46 @@ class KVClient:
             installed.append(bound)
         return installed
 
+    @property
+    def supports_immutable_confirmed(self):
+        return self._endpoint is not None and callable(getattr(self._client, "SetImmutableBatchConfirmed", None))
+
+    def set_immutable_batch_confirmed(self, entries, *, durable=False, grant_set=None, trusted=False, frozen=False):
+        """Return (created, installed) per independent NX write, in input order.
+
+        Only a confirmed new publication sets created. Existing keys, retries and
+        older servers require reconciliation unless a verified grant was installed.
+        A failure can leave a partially committed batch and outstanding grants.
+        With frozen=True, callers must prohibit all alias writes until this call
+        finishes. The read-only buffer exports keep the storage alive across RPCs.
+        """
+        if type(durable) is not bool or type(frozen) is not bool or type(trusted) is not bool:
+            raise TypeError("durable, frozen and trusted must be bool")
+        if grant_set is not None:
+            if not trusted or durable:
+                raise ValueError("commit-and-bind requires explicit trust and in-memory objects")
+            self._check_grant_name(grant_set)
+        if not self.supports_immutable_confirmed:
+            raise NotImplementedError("creation outcomes require a fixed owner and matching native bindings")
+        keys, buffers = self._immutable_entries(entries, frozen=frozen)
+        mode = WriteMode.WRITE_THROUGH_L2_CACHE if durable else WriteMode.NONE_L2_CACHE
+        replies = self._client.SetImmutableBatchConfirmed(keys, buffers, mode.value, *self._endpoint, grant_set or "")
+        if len(replies) != len(keys):
+            raise RuntimeError("incomplete immutable creation response")
+        results = []
+        for index, reply in enumerate(replies):
+            if not isinstance(reply, tuple) or len(reply) != 3:
+                raise RuntimeError("invalid immutable creation response")
+            status, created, installed = reply
+            if status.is_error():
+                raise RuntimeError(f"immutable write failed at index {index}: {status.to_string()}")
+            if type(created) is not bool or type(installed) is not bool or (installed and grant_set is None):
+                raise RuntimeError("invalid immutable creation response")
+            results.append((created, installed))
+        return results
+
     @staticmethod
-    def _immutable_entries(entries):
+    def _immutable_entries(entries, *, frozen=False):
         keys, buffers = [], []
         for key, value in entries:
             if not isinstance(key, str) or not key or len(keys) >= 256:
@@ -470,7 +508,9 @@ class KVClient:
             if not view.nbytes:
                 raise ValueError("empty immutable object")
             keys.append(key)
-            buffers.append(view if isinstance(view.obj, bytes) else memoryview(bytes(view)))
+            if frozen and not view.readonly:
+                raise ValueError("frozen immutable writes require read-only buffers")
+            buffers.append(view if frozen or isinstance(view.obj, bytes) else memoryview(bytes(view)))
         if not keys or len(set(keys)) != len(keys):
             raise ValueError("expected a nonempty batch of distinct keys")
         return keys, buffers
@@ -793,7 +833,7 @@ class KVClient:
         if anchor_key:
             match = _PACKED_MEMORY_KEY.fullmatch(anchor_key)
             if not match or int(match.group(1)) >= 1 << 64:
-                raise ValueError("Expected a data2 or data3 memory key")
+                raise ValueError("Expected a data2, data3 or data4 memory key")
         ticket = self._client.NativeReadRecoveryTicket(anchor_key)
         if not ticket:
             raise RuntimeError("No direct READ registration to recover")
@@ -830,7 +870,7 @@ class KVClient:
         return self.supports_read_intervals() and callable(getattr(self._client, "ReadPackedIntervals", None))
 
     def supports_exact_packed_intervals(self) -> bool:
-        """Check local data3 support. Each packed request still needs updated workers."""
+        """Check local exact interval support. Each packed request still needs updated workers."""
         return self.supports_packed_intervals()
 
     @property
@@ -849,7 +889,7 @@ class KVClient:
         """Read exact (key, offset, size) byte ranges in order from immutable objects.
 
         By default repeated keys use independent calls. With set_packed_intervals(True),
-        a batch containing a repeated key requires disjoint hs1 memory data2 or data3
+        a batch containing a repeated key requires disjoint hs1 memory data2, data3 or data4
         intervals (256/key, 10000 total, 64 MiB). All-singleton batches use regular Get.
         Packed calls fail on unsupported workers and never retry via the legacy API.
         The result exposes native_calls, excluding internal retries and RPC splits.

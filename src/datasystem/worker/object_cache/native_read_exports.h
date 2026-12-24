@@ -34,7 +34,8 @@ struct Pinned {
 
 inline Status VerifyCommit(std::string_view key, const char *payload, uint64_t size)
 {
-    CHECK_FAIL_RETURN_STATUS(payload && size, K_INVALID, "Empty native commit");
+    CHECK_FAIL_RETURN_STATUS(payload && IsIndexedData3(key, size), K_INVALID,
+                             "Commit verification requires a digest-bearing object");
     Hasher hasher;
     std::unique_ptr<unsigned char[]> bytes;
     unsigned int length = 0;
@@ -94,7 +95,8 @@ public:
     Status Apply(ObjectTable &objects, const HostPort &address, bool latch, const std::string &principal,
                  const NativeReadRequestPb &request, const std::vector<std::string> &keys,
                  const std::vector<uint64_t> &versions, NativeReadReplyPb &reply, bool verifyCommit = false,
-                 const std::shared_ptr<worker::ClientInfo> &client = nullptr)
+                 const std::shared_ptr<worker::ClientInfo> &client = nullptr,
+                 const std::shared_ptr<ShmUnit> &createdUnit = nullptr)
     {
         CHECK_FAIL_RETURN_STATUS(request.session().size() == UUID_SIZE && !principal.empty(), K_INVALID,
                                  "Missing native reader identity");
@@ -131,7 +133,11 @@ public:
             RETURN_IF_NOT_OK(packed::Pin(objects, keys[i], packed::Group{ 0, 1, size, size }, versions[i],
                                          latch, pin.source));
             auto &src = pin.source;
-            if (verifyCommit) {
+            if (verifyCommit && createdUnit) {
+                // Publish drops the object lock before Pin. Require the exact allocation and generation.
+                CHECK_FAIL_RETURN_STATUS(versions[i] && createdUnit == src.unit, K_INVALID,
+                                         "Published allocation changed before binding");
+            } else if (verifyCommit) {
                 auto *data = reinterpret_cast<const char *>(src.unit->GetPointer()) + src.meta;
                 RETURN_IF_NOT_OK(VerifyCommit(keys[i], data, size));
             }

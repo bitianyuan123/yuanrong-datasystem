@@ -58,6 +58,7 @@ struct TransportSetParam {
     int64_t subTimeoutMs = 0;
     bool isRetry = false;
     const NativeReadRequestPb *commitGrant = nullptr;
+    bool wantCreated = false;
 };
 
 struct TransportSetResult {

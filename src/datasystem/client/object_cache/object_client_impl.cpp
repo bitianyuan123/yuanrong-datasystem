@@ -4309,8 +4309,9 @@ Status ObjectClientImpl::MSet(const std::vector<std::shared_ptr<Buffer>> &buffer
 
 Status ObjectClientImpl::PublishAndBind(const std::string &key, uint64_t size,
                                         const std::shared_ptr<IClientWorkerApi> &worker,
-                                        CommitGrantTarget &target, const PublishCall &publish)
+                                        const FullParam &param, const PublishCall &publish)
 {
+    auto &target = *param.commitGrant;
     std::lock_guard<std::mutex> guard(nativeReader_.mutex);
     RETURN_IF_NOT_OK(IsClientReady());
     const auto &scope = GetRequestContext()->tenantId;
@@ -4350,15 +4351,18 @@ Status ObjectClientImpl::PublishAndBind(const std::string &key, uint64_t size,
     }
     target.installed = true;
     ++counts["commit_bind_installed"];
-    counts["commit_bind_verified_bytes"] += size;
+    counts[param.created && *param.created ? "commit_bind_created_bytes" : "commit_bind_verified_bytes"] += size;
     return Status::OK();
 }
 
 Status ObjectClientImpl::SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
                                               const HostPort &owner,
                                               const std::unordered_set<std::string> &dependencies,
-                                              CommitGrantTarget *grant)
+                                              CommitGrantTarget *grant, bool *created)
 {
+    if (created) {
+        *created = false;
+    }
     CHECK_FAIL_RETURN_STATUS(!owner.Empty() && !value.empty(), K_INVALID, "Immutable writes require owner and bytes");
     CHECK_FAIL_RETURN_STATUS(mode == WriteMode::NONE_L2_CACHE || mode == WriteMode::WRITE_THROUGH_L2_CACHE,
                              K_INVALID, "Invalid immutable write mode");
@@ -4382,6 +4386,7 @@ Status ObjectClientImpl::SetImmutableOnWorker(const std::string &key, const Stri
     GetRequestContext()->reqTimeoutDuration.InitUs(ApiDeadline::Instance().ApiRemainingUs());
     FullParam param;
     param.commitGrant = grant;
+    param.created = created;
     param.writeMode = mode;
     param.consistencyType = ConsistencyType::CAUSAL;
     SetRouteContext route;
@@ -7922,13 +7927,17 @@ Status ObjectClientImpl::ProcessTransportPut(const std::string &objectKey, const
     failureStage = SetFailureStage::PUBLISH;
     auto publish = [&](const NativeReadRequestPb *request, NativeReadReplyPb *reply) {
         setParam.commitGrant = request;
+        setParam.wantCreated = param.created != nullptr;
         auto rc = transportLayer_->Set(*buffer, setParam, transportResult);
+        if (rc.IsOk() && param.created) {
+            *param.created = transportResult.rsp.created();
+        }
         if (rc.IsOk() && reply && transportResult.rsp.has_commit_grant()) {
             reply->Swap(transportResult.rsp.mutable_commit_grant());
         }
         return rc;
     };
-    Status setRc = param.commitGrant ? PublishAndBind(objectKey, size, workerApi_, *param.commitGrant, publish)
+    Status setRc = param.commitGrant ? PublishAndBind(objectKey, size, workerApi_, param, publish)
                                     : publish(nullptr, nullptr);
     if (setRc.GetCode() == K_URMA_NEED_CONNECT) {
         // TransportLayer returns this only after same-worker UB reconnect failed, before Publish was sent.

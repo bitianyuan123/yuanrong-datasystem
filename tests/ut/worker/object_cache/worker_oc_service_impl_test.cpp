@@ -1889,7 +1889,10 @@ TEST_F(WorkerOcRemoteGetAdmissionTest, BatchAdmissionPinsRequestToTcpBeforeLaneA
     BINEXPECT_CALL(&datasystem::AcquireUrmaSendLane, (_, _)).Times(0);
     BINEXPECT_CALL(&datasystem::UrmaWritePayload, (_, _, _, _, _, _, _, _, _, _, _, _, _, _)).Times(0);
     BINEXPECT_CALL(&datasystem::UrmaWritePayloadWithLane, (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _)).Times(0);
-    BINEXPECT_CALL(&datasystem::UrmaGatherWrite, (_, _, _, _, _, _)).Times(0);
+    using GatherWrite = Status (*)(const RemoteSegInfo &, const std::vector<LocalSgeInfo> &, bool,
+                                   std::vector<uint64_t> &, std::optional<UrmaLateCompletionContext>,
+                                   const UrmaRemoteAddrPb *);
+    BINEXPECT_CALL(static_cast<GatherWrite>(&datasystem::UrmaGatherWrite), (_, _, _, _, _, _)).Times(0);
     BINEXPECT_CALL(&datasystem::UrmaGatherWriteWithLane, (_, _, _, _, _, _)).Times(0);
     WorkerWorkerOCServiceImpl remoteService(
         impl_, topologyRuntime_.Engine()->Membership(), []() { return true; },
@@ -2707,6 +2710,37 @@ TEST_F(WorkerOcServiceImplTest, CreateMetadataPreservesCapacityRejection)
     EXPECT_EQ(rc.GetMsg(), "metadata capacity exceeded");
     EXPECT_EQ(rc.GetExtra(), K_METADATA_FAILURE_TEST_EXTRA);
     EXPECT_EQ(api->CreateMetaCallCount(), 1);
+}
+
+TEST_F(WorkerOcServiceImplTest, PublishAcceptsOnlyAuthoritativeFirstAttemptCreation)
+{
+    ScopedRequestContext requestContext;
+    GetRequestContext()->reqTimeoutDuration.Init(K_META_MOVING_RETRY_TIMEOUT_MS);
+    const std::string key = "publish-nx-creation";
+    placement_.SetOwner(key, localAddress_);
+    auto api = std::make_shared<FakeWorkerMasterOCApi>(localAddress_);
+    bool confirmed = true;
+    api->SetCreateMetaHandler([&confirmed](master::CreateMetaReqPb &req, master::CreateMetaRspPb &rsp) {
+        EXPECT_TRUE(req.want_created());
+        rsp.set_version(42);
+        rsp.set_created(confirmed);
+        return Status::OK();
+    });
+    auto manager = std::make_shared<FakeWorkerMasterApiManager>(localAddress_, metadataRoute_);
+    manager->SetApi(api);
+    auto publish = MakePublishProcessor(manager);
+    const std::vector<std::string> nestedKeys;
+    for (const auto &attempt : { std::make_pair(false, true), std::make_pair(true, true), std::make_pair(false, false) }) {
+        auto safeObj = MakeMetadataFailureObject(ObjectLifeState::OBJECT_INVALID);
+        ObjectKV objectKV(key, *safeObj);
+        uint64_t version = 0;
+        confirmed = attempt.second;
+        const WorkerOcServicePublishImpl::PublishParams params{
+            ObjectLifeState::OBJECT_PUBLISHED, nestedKeys, attempt.first, 0, ExistenceOptPb::NX, &version
+        };
+        DS_ASSERT_OK(publish->RequestingToMasterCore(objectKV, params));
+        EXPECT_EQ(version, confirmed && !attempt.first ? 42u : 0u);
+    }
 }
 
 TEST_F(WorkerOcServiceImplTest, PublishSetsFirstHopRedirectOnCreateMeta)

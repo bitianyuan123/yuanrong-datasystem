@@ -134,6 +134,7 @@ Status BuildSetRequest(const ObjectBufferInfo &info, const TransportSetParam &pa
     request.set_shm_id(info.shmId);
     request.set_keep(param.keep);
     request.set_is_retry(param.isRetry);
+    request.set_want_created(param.wantCreated);
     if (param.commitGrant) {
         *request.mutable_commit_grant() = *param.commitGrant;
     }
@@ -142,7 +143,6 @@ Status BuildSetRequest(const ObjectBufferInfo &info, const TransportSetParam &pa
 
 Status SetTransportResponseStatus(const PublishRspPb &response, AccessTransportKind kind)
 {
-    // PublishRspPb carries only latency trace fields (latency_phase_us, latency_tick_dropped_count).
     // Set errors are in the RPC return Status, handled by TransportLayer::Set's rebuild ladder.
     (void)response;
     AccessTransportTracker::Record(kind);
