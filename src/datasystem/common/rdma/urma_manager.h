@@ -651,7 +651,8 @@ private:
      */
     Status CreateEvent(uint64_t requestId, const std::shared_ptr<UrmaConnection> &connection,
                        const std::shared_ptr<UrmaJetty> &jetty, const std::string &remoteAddress, uint64_t dataSize,
-                       UrmaEvent::OperationType operationType, std::shared_ptr<EventWaiter> waiter = nullptr);
+                       UrmaEvent::OperationType operationType, std::shared_ptr<EventWaiter> waiter = nullptr,
+                       const urma_read::Submitted *batch = nullptr, size_t index = 0);
 
     struct UrmaWriteArgs {
         std::shared_ptr<UrmaConnection> connection;

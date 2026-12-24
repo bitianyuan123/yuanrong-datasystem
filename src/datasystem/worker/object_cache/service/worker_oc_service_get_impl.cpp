@@ -395,6 +395,11 @@ Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::
         summary->set_rails(std::max(summary->rails(), part.rails()));
         summary->set_completed(summary->completed() + part.completed());
         summary->set_read_ns(summary->read_ns() + part.read_ns());
+        summary->set_intervals(summary->intervals() + part.intervals());
+        summary->set_completion_groups(summary->completion_groups() + part.completion_groups());
+        summary->set_dst_sges(summary->dst_sges() + part.dst_sges());
+        summary->set_post_ns(summary->post_ns() + part.post_ns());
+        summary->set_wait_ns(summary->wait_ns() + part.wait_ns());
         pointer += bytes;
         begin = end;
     }

@@ -51,6 +51,12 @@ protected:
             EXPECT_EQ(spans[0].offset, 1152);
             EXPECT_EQ(spans[1].offset, 36880);
             EXPECT_EQ(spans[1].instanceId, "B");
+            EXPECT_EQ(&spans[0].remote, &session.bindings.at("x").urma_info());
+            EXPECT_EQ(&spans[1].instanceId, &session.bindings.at("x").instance_id());
+            stats.completionGroups = 1;
+            stats.dstSges = 2;
+            stats.postNs = 10;
+            stats.waitNs = 90;
             stats.bytes = 584;
             stats.wrs = 2;
             stats.completed = complete;
@@ -122,6 +128,12 @@ TEST_F(NativeReadSessionTest, ExactReadAndReuse)
     ASSERT_TRUE(Run().IsOk());
     EXPECT_EQ(calls, 2);
     EXPECT_EQ(output.bytes(), 584);
+    session.Record(output);
+    EXPECT_EQ(session.counters.at("intervals"), 2u);
+    EXPECT_EQ(session.counters.at("completion_groups"), 1u);
+    EXPECT_EQ(session.counters.at("dst_sges"), 2u);
+    EXPECT_EQ(session.counters.at("post_ns"), 10u);
+    EXPECT_EQ(session.counters.at("wait_ns"), 90u);
     EXPECT_FALSE(session.quarantine);
     session.Reset();
     EXPECT_TRUE(Run().IsError());

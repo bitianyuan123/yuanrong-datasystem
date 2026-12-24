@@ -192,6 +192,11 @@ message NativeReadReplyPb {
   uint64 bytes = 9;
   uint64 bind_ns = 10;
   uint64 read_ns = 11;
+  uint64 intervals = 12;
+  uint64 completion_groups = 13;
+  uint64 dst_sges = 14;
+  uint64 post_ns = 15;
+  uint64 wait_ns = 16;
 }
 
 message GetReqPb {

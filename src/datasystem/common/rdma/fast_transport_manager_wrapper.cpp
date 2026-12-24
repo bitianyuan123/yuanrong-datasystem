@@ -196,6 +196,16 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     urma_read::Endpoint endpoint{ HostPort(peer.host(), peer.port()).ToString(), spans.front().instanceId,
                                     localBase, localSize };
     static const auto chain = GetUint32FromEnv("DS_NATIVE_READ_CHAIN", urma_read::CHAIN);
+    static const auto depth = GetUint32FromEnv("DS_NATIVE_READ_PIPELINE", 1);
+    static const auto groupWait = GetUint32FromEnv("DS_NATIVE_READ_GROUP_WAIT", 1);
+    static const auto dstSge = GetUint32FromEnv("DS_NATIVE_READ_DST_SGE", 1);
+    static const auto requireRegistered = GetUint32FromEnv("DS_NATIVE_READ_REQUIRE_REGISTERED", 0);
+    CHECK_FAIL_RETURN_STATUS(depth && depth <= urma_read::MAX_PIPELINE && groupWait <= 1 && dstSge
+                                 && dstSge <= urma_read::MAX_DST_SGE && requireRegistered <= 1,
+                             K_INVALID, "Invalid native READ configuration");
+    endpoint.groupWait = groupWait != 0;
+    endpoint.requireRegistered = requireRegistered != 0;
+    endpoint.dstSgeLimit = dstSge;
     static const auto threshold = GetUint64FromEnv("DS_NATIVE_READ_STRIPE_BYTES", urma_read::STRIPE_THRESHOLD);
     CHECK_FAIL_RETURN_STATUS(chain && chain <= urma_read::CHAIN, K_INVALID, "DS_NATIVE_READ_CHAIN must be in [1,32]");
     static thread_local uint32_t nextRail = 0;
@@ -220,12 +230,20 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     }
     auto post = [&](size_t rail, const urma_read::Piece *pieces, size_t size, urma_read::Submitted &submitted) {
         CHECK_FAIL_RETURN_STATUS(remainingMs() > 0, K_URMA_WAIT_TIMEOUT, "Native READ deadline before post");
-        return manager.PackedRail(rail).PostNativeReads(endpoint, pieces, size, submitted, stats.posts);
+        const auto start = std::chrono::steady_clock::now();
+        auto rc = manager.PackedRail(rail).PostNativeReads(endpoint, pieces, size, submitted, stats.posts);
+        stats.postNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        return rc;
     };
     auto wait = [&](size_t rail, const urma_read::Submitted &submitted, uint64_t &completed) {
-        return manager.PackedRail(rail).WaitNativeReads(submitted, remainingMs, completed);
+        const auto start = std::chrono::steady_clock::now();
+        auto rc = manager.PackedRail(rail).WaitNativeReads(submitted, remainingMs, completed);
+        stats.waitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        return rc;
     };
-    auto rc = urma_read::Execute<Status>(plan, stats, post, wait, chain);
+    auto rc = urma_read::Execute<Status>(plan, stats, post, wait, chain, depth);
     RETURN_IF_NOT_OK(rc);
     CHECK_FAIL_RETURN_STATUS(stats.wrs && stats.drained, K_URMA_ERROR, "Native READ completion mismatch");
 #ifdef __aarch64__

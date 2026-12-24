@@ -32,6 +32,7 @@
 #include <ub/umdk/urma/urma_api.h>
 #include <ub/umdk/urma/urma_ubagg.h>
 
+#include "datasystem/common/rdma/native_read_plan.h"
 #include "datasystem/common/rdma/rdma_util.h"
 #include "datasystem/common/rdma/urma_info.h"
 #include "datasystem/common/util/thread_pool.h"
@@ -55,6 +56,19 @@ enum class JettyType : uint8_t {
 class UrmaEvent : public Event {
 public:
     enum class OperationType : uint8_t { UNKNOWN = 0, READ = 1, WRITE = 2 };
+
+    void AttachReadGroup(const std::shared_ptr<urma_read::CompletionGroup<Event>> &group, size_t index)
+    {
+        readGroup_ = group;
+        readIndex_ = index;
+    }
+
+    void CompleteReadGroup()
+    {
+        if (readGroup_) {
+            readGroup_->Complete(readIndex_, IsFailed());
+        }
+    }
 
     /**
      * @brief Construct an Urma event for an in-flight request.
@@ -173,6 +187,9 @@ public:
     }
 
 private:
+    std::shared_ptr<urma_read::CompletionGroup<Event>> readGroup_;
+    size_t readIndex_ = 0;
+
     std::shared_ptr<void> retainedGatherSource_;
     int statusCode_{ 0 };
     std::weak_ptr<UrmaJetty> jetty_;
