@@ -777,3 +777,5 @@ Coordinator WORKER adds a membership-prefix watch. `TopologyEngine::EnqueueCoord
 
 - Heartbeat recovery probes reuse the client RPC authentication mode and owned credential provider through
   `CreateRpcChannel`; the stable per-Worker connection group isolates stale pooled sockets without bypassing signing.
+
+The optional `hisparse_owner_hint_trace` also records successful direct_export batches with lock, snapshot, registration and revoke times in microseconds. Do not log segment capabilities.
