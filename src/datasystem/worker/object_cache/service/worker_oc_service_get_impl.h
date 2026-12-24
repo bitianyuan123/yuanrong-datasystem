@@ -272,7 +272,7 @@ private:
     Status LeaseRpc(const std::string &address, BatchGetObjectRemoteReqPb &batch,
                     BatchGetObjectRemoteRspPb &rsp, bool &refused);
     Status RetirePacked(const GetReqPb &req, const std::vector<std::string> &keys);
-    Status FetchLeased(const std::string &client, const std::string &address,
+    Status FetchLeased(const GetReqPb &req, const std::string &address,
                        const BatchGetObjectRemoteReqPb &batch,
                        const std::vector<std::shared_ptr<const master::QueryMetaInfoPb>> &metadata,
                        std::vector<RpcMessage> &out, bool &rejected);

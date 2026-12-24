@@ -427,6 +427,14 @@ Status ClientWorkerBaseApi::PreGet(const GetParam &getParam, int64_t subTimeoutM
         FormatString("subTimeoutMs %lld is out of range, which should be between[%d, %d]", subTimeoutMs, 0, INT32_MAX));
     const bool packed = getParam.packedIntervals || readParams.size() > objectKeys.size();
     const bool control = PackedReadControl(getParam.packedReadMode);
+    CHECK_FAIL_RETURN_STATUS(DirectReadControl(getParam.packedReadMode) == (getParam.directRead != nullptr),
+                             K_INVALID, "Invalid direct READ operation");
+    if (getParam.directRead) {
+        CHECK_FAIL_RETURN_STATUS(direct_read::ValidOptions(*getParam.directRead),
+                                 K_INVALID, "Invalid direct READ session or rail count");
+        req.set_direct_read_session(getParam.directRead->session);
+        req.set_direct_read_rails(getParam.directRead->rails);
+    }
     CHECK_FAIL_RETURN_STATUS(PackedReadRequestAllowed(getParam.packedReadMode, getParam.packedIntervals,
                                                       !readParams.empty()),
                              K_INVALID, "Invalid Worker READ operation");

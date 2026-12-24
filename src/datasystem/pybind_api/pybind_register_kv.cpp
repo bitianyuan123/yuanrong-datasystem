@@ -306,6 +306,40 @@ int64_t StateValueBuffer::GetSize() const
 }
 
 namespace {
+py::tuple PrepareDirectReads(ObjectClientImpl &client, const std::vector<std::string> &keys, uint32_t rails,
+                             const std::string &session)
+{
+    TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
+    std::vector<DirectReadGrantPb> grants;
+    Status status;
+    {
+        py::gil_scoped_release release;
+        status = client.PrepareDirectReads(keys, rails, session, grants);
+    }
+    py::list result;
+    for (const auto &grant : grants) {
+        py::dict item;
+        item["key"] = grant.key();
+        item["owner"] = grant.owner();
+        item["epoch"] = grant.epoch();
+        item["token"] = grant.token();
+        item["version"] = grant.version();
+        item["size"] = grant.size();
+        py::list ports;
+        for (const auto &rail : grant.rails()) {
+            py::dict port;
+            port["index"] = rail.index();
+            port["jetty_id"] = rail.jetty_id();
+            port["jetty_token"] = rail.jetty_token();
+            port["segment"] = py::bytes(rail.segment());
+            ports.append(std::move(port));
+        }
+        item["rails"] = std::move(ports);
+        result.append(std::move(item));
+    }
+    return py::make_tuple(status, result);
+}
+
 using ByteInterval = std::tuple<std::string, uint64_t, uint64_t>;
 
 template <bool packed, bool workerRead = false>
@@ -633,6 +667,8 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
         .def("ReadIntervals", &ReadIntervals<false>, py::call_guard<py::gil_scoped_release>())
         .def("ReadPackedIntervals", &ReadIntervals<true>, py::call_guard<py::gil_scoped_release>())
         .def("ReadWorkerIntervals", &ReadIntervals<true, true>, py::call_guard<py::gil_scoped_release>())
+        .def("PrepareDirectReads", &PrepareDirectReads)
+        .def("ReleaseDirectReads", &ObjectClientImpl::ReleaseDirectReads, py::call_guard<py::gil_scoped_release>())
         .def("PrepareWorkerIntervals", &ObjectClientImpl::PrepareWorkerIntervals,
              py::call_guard<py::gil_scoped_release>())
         .def("ReleaseWorkerIntervals", &ObjectClientImpl::ReleaseWorkerIntervals,

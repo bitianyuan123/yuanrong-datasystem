@@ -195,6 +195,114 @@ class TestReadIntervalBatches(unittest.TestCase):
         self.client.release_worker_intervals([a, b, a])
         native.ReleaseWorkerIntervals.assert_called_once_with([a, b])
 
+    @staticmethod
+    def direct_grant(key, i=0, rails=2):
+        size = int(key.split(".")[-2])
+        page = os.sysconf("SC_PAGE_SIZE")
+        length = (size + page - 1) // page * page
+        entries = []
+        for index in range(rails):
+            wire = struct.pack("!16sIIQQII", bytes([index + 1]) * 16, 123, index,
+                               (i + 1) * length, length, 0x41, 91 + index)
+            entries.append({"index": index, "jetty_id": 9, "jetty_token": 92 + index, "segment": wire})
+        return {"key": key, "version": 7, "size": size, "owner": "remote:2333",
+                "epoch": "aaaaaaaa-bbbb-cccc-dddd-ffffffffffff",
+                "token": f"aaaaaaaa-bbbb-cccc-dddd-{i:012x}", "rails": entries}
+
+    def test_direct_grants_order_and_retire_identity(self):
+        native, session = self.client._client, "d" * 32
+        a, b = self.indexed_key(), self.indexed_key("b", 8193).replace("data2", "data3")
+        native.PrepareDirectReads.return_value = self.status, [self.direct_grant(a), self.direct_grant(b, 1)]
+        grants = self.client.prepare_direct_reads([a, b], 2, session)
+        native.PrepareDirectReads.assert_called_once_with([a, b], 2, session)
+        self.assertEqual([entry["key"] for entry in grants], [a, b])
+        self.assertEqual(grants[1]["size"], 8193)
+        self.assertEqual(grants[0]["rails"][1]["uasid"], 123)
+        self.assertEqual(grants[0]["rails"][1]["eid"], bytes([2]) * 16)
+        self.assertEqual(len(grants[0]["rails"][0]["segment"]), 48)
+        native.ReleaseDirectReads.return_value = self.status
+        self.client.release_direct_reads([a, b], session, rails=2)
+        native.ReleaseDirectReads.assert_called_once_with([a, b], 2, session)
+        native.PrepareWorkerIntervals.assert_not_called()
+        native.ReleaseWorkerIntervals.assert_not_called()
+
+    def test_direct_grants_validate_before_rpc(self):
+        key, session = self.indexed_key(), "a" * 32
+        for keys, count, identity in (([], 1, session), ([key, key], 1, session), (["manifest"], 1, session),
+                                      ([self.indexed_key(size=2**64)], 1, session), ([key], True, session),
+                                      ([key], 0, session), ([key], 5, session), ([key], 1, "A"*32), ([key], 1, "")):
+            with self.assertRaises(ValueError):
+                self.client.prepare_direct_reads(keys, count, identity)
+            with self.assertRaises(ValueError):
+                self.client.release_direct_reads(keys, identity, rails=count)
+        self.client._client.PrepareDirectReads.assert_not_called()
+        self.client._client.ReleaseDirectReads.assert_not_called()
+        self.client._client.ReleaseDirectReads = None
+        self.assertFalse(self.client.supports_direct_reads())
+        with self.assertRaises(RuntimeError):
+            self.client.prepare_direct_reads([key], 1, session)
+
+    def test_direct_grants_reject_malformed_batch_and_unsafe_capabilities(self):
+        native, key, session = self.client._client, self.indexed_key(), "b" * 32
+        def reject(rows):
+            native.PrepareDirectReads.return_value = self.status, rows
+            with self.assertRaises(RuntimeError):
+                self.client.prepare_direct_reads([key], 2, session)
+        reject([])
+        reject([self.direct_grant(key, rails=1)])
+        for change in ({"version": 0}, {"key": "other"}, {"owner": ""}, {"epoch": "wrong"},
+                       {"token": "wrong"}, {"size": 8}, {"size": True}, {"rails": []}):
+            reject([dict(self.direct_grant(key), **change)])
+        page = os.sysconf("SC_PAGE_SIZE")
+        for change in ({"jetty_id": 0}, {"jetty_token": 0xACFE}, {"index": 1}, {"segment": bytes(47)}):
+            grant = self.direct_grant(key)
+            grant["rails"][0].update(change)
+            reject([grant])
+        for slot, value in [(0, bytes(16)), (3, 1), (4, page * 2), (5, 0xc1), (6, 0xACFE), (6, 0)]:
+            grant = self.direct_grant(key)
+            port = grant["rails"][0]
+            fields = list(struct.unpack("!16sIIQQII", port["segment"]))
+            fields[slot] = value
+            port["segment"] = struct.pack("!16sIIQQII", *fields)
+            reject([grant])
+        grant = self.direct_grant(key)
+        grant["rails"][1]["segment"] = grant["rails"][0]["segment"]
+        reject([grant])
+        grant = self.direct_grant(key)
+        second = grant["rails"][1]
+        fields = list(struct.unpack("!16sIIQQII", second["segment"]))
+        fields[3] += page
+        second["segment"] = struct.pack("!16sIIQQII", *fields)
+        reject([grant])
+        native.ReadPackedIntervals.assert_not_called()
+        native.ReleaseDirectReads.assert_not_called()
+
+    def test_direct_grants_disallow_duplicate_tokens_and_mixed_epochs(self):
+        a, b = self.indexed_key(), self.indexed_key("b")
+        one, two = self.direct_grant(a), self.direct_grant(b, 1)
+        for changed in (dict(two, token=one["token"]), dict(two, epoch=two["token"])):
+            self.client._client.PrepareDirectReads.return_value = self.status, [one, changed]
+            with self.assertRaises(RuntimeError):
+                self.client.prepare_direct_reads([a, b], 2, "d"*32)
+
+    def test_direct_retire_can_replay_after_partial_failure(self):
+        keys = [self.indexed_key(size=i + 1) for i in range(1025)]
+        native, session = self.client._client, "e" * 32
+        failed = Mock()
+        failed.is_error.return_value = True
+        first = [self.direct_grant(k, i, 1) for i, k in enumerate(keys[:1024])]
+        native.PrepareDirectReads.side_effect = [(self.status, first), (failed, [])]
+        with self.assertRaises(RuntimeError):
+            self.client.prepare_direct_reads(keys, 1, session)
+        self.assertEqual(native.PrepareDirectReads.call_count, 2)
+        native.ReleaseDirectReads.assert_not_called()
+        native.ReleaseDirectReads.side_effect = [self.status, failed, self.status, self.status]
+        with self.assertRaises(RuntimeError):
+            self.client.release_direct_reads(keys, session)
+        self.client.release_direct_reads(keys, session)
+        calls = native.ReleaseDirectReads.call_args_list
+        self.assertEqual([c[0] for c in calls], [(keys[:1024], 1, session), (keys[1024:], 1, session)] * 2)
+
     def test_worker_prepare_without_payload(self):
         native = self.client._client
         native.PrepareWorkerIntervals.return_value = self.status

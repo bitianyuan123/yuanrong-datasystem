@@ -339,6 +339,11 @@ public:
 
     Status ReleaseWorkerIntervals(const std::vector<std::string> &keys);
 
+    Status PrepareDirectReads(const std::vector<std::string> &keys, uint32_t rails, const std::string &session,
+                              std::vector<DirectReadGrantPb> &grants);
+
+    Status ReleaseDirectReads(const std::vector<std::string> &keys, uint32_t rails, const std::string &session);
+
     /**
      * @brief Invoke worker client to get an object.
      * @param[in] objectKeys The vector of the object key.
@@ -731,8 +736,11 @@ public:
     Status SetWorkerHealthCallback(std::function<void(const Status &)> callback, uint32_t intervalMs);
 
 private:
+    DirectReadRoutes directReadRoutes_;
+
     Status ReadPackedBatch(const std::vector<ReadRangeParam> &intervals, std::vector<Optional<Buffer>> &buffers,
-                           PackedReadMode mode, const std::vector<std::string> &controlKeys = {});
+                           PackedReadMode mode, const std::vector<std::string> &controlKeys = {},
+                           const DirectReadOptions *direct = nullptr, std::vector<DirectReadGrantPb> *grants = nullptr);
 
     Status BuildSetRouteContext(const HostPort &worker, SetRouteContext &routeContext);
     std::vector<HostPort> MergeWriteTargetExclusions(const std::vector<HostPort> &excludedWorkers) const;

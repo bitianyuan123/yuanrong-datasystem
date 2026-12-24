@@ -18,6 +18,9 @@
  * Description: Urma manager for urma context, jfce, jfs, jfr, jfc queues, etc.
  */
 #include "datasystem/common/rdma/urma_manager.h"
+#ifndef USE_URMA_MOCK
+#include "datasystem/common/rdma/urma_read_export.h"
+#endif
 #include "datasystem/common/rdma/client_port_health_admission_observer.h"
 
 #include <algorithm>
@@ -3189,6 +3192,19 @@ Status UrmaManager::UrmaRead(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &l
 {
     return ReadFromWorkerEpoch(urmaInfo, localSegAddress, localSegSize, localObjectAddress, dataSize, metaDataSize,
                                keys, {});
+}
+
+std::shared_ptr<ReadExportEndpoint> UrmaManager::CreateReadExportEndpoint()
+{
+#ifndef USE_URMA_MOCK
+    auto endpoint = std::make_shared<UrmaReadExport>();
+    if (urmaResource_ && !urmaResource_->IsBonding()
+        && endpoint->Open(urmaResource_->GetDevice(), urmaResource_->GetContext(),
+                          urmaResource_->GetJettyPriority(), urmaResource_->GetUrmaToken().token)) {
+        return endpoint;
+    }
+#endif
+    return nullptr;
 }
 
 Status UrmaManager::ReadFromWorkerEpoch(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localSegAddress,

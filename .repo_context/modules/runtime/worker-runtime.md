@@ -657,6 +657,31 @@
   On hardware exercise two keys, preauthorization without data, wrong generations,
   response loss, repeated release and exact bytes without adding a client replica.
 
+## Client-issued READ grants
+
+- Enable `hisparse_direct_read_exports=true` on the exporting worker only after the preceding
+  worker lease prerequisites are met. Keep this option off by default. Build with URMA.
+  The initial implementation accepts 1–4 physical UDMA rails in packed-rail order and up to
+  1,024 keys per request, subject to the regular Get limit and available lease budget.
+- Mode 4 uses the authenticated Get and one batched lease operation per remote owner.
+  Each key gets a separate zero-padded mapping. The original read latch is released after
+  copying that version. The snapshot stays immutable until its own revocation. Count the
+  rounded mapping once per rail against the same physical lease budget. The original
+  Worker arena and Worker control tokens stay inside DataSystem. Only the dedicated snapshot address is exported.
+- The client uses a fresh 32-character lowercase hexadecimal session for each admission.
+  A session belongs to one client, authenticated tenant and rail count. The reader Worker
+  remembers up to 262,144 session identities, including retired ones until client disconnect.
+  Mode 5 may release subsets and be repeated. It permanently closes admission on that session.
+  Submit it only after the client has stopped new READs, confirmed all completions and
+  detached the imported segments. Unconfirmed revocation retains the mapping for a retry.
+- Disconnect cleanup releases drained Worker-managed reads. Client-issued transfers require
+  an independent drain. Keep their live snapshots isolated across disconnect, timeout and
+  lost acknowledgements. A fresh client identity cannot claim a previous session.
+- Review `worker_oc_service_read_lease.cpp`, `worker_worker_oc_service_impl.cpp`,
+  `packed_read_lease.h` and `common/rdma/packed_read_export.h` together. Verify control
+  traffic, padded bytes, concurrent client identities, rollback and failed revocation
+  before measuring hot READ throughput. No GPU or CPU data is returned by modes 4 and 5.
+
 ## Fast Verification
 
 - Build worker and tests:

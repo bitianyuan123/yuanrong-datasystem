@@ -9,7 +9,7 @@ package(
 
 ds_cc_library(
     name="packed_rails",
-    hdrs=["packed_rails.h"],
+    hdrs=["packed_rails.h", "packed_read_export.h"],
 )
 
 # Header-only target: needed by common_shared_memory (breaks cycle)
@@ -160,6 +160,7 @@ ds_cc_library(
         "client_port_health_admission_observer.h",
         "urma_info.h",
         "urma_manager.h",
+        "urma_read_export.h",
         "urma_port_status_provider.h",
         "urma_resource.h",
         "rdma_util.h",

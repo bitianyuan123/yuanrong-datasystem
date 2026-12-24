@@ -14,6 +14,7 @@
 #ifndef DATASYSTEM_WORKER_OBJECT_CACHE_PACKED_READ_LEASE_H
 #define DATASYSTEM_WORKER_OBJECT_CACHE_PACKED_READ_LEASE_H
 
+#include <algorithm>
 #include <bitset>
 #include <cstdint>
 #include <map>
@@ -30,6 +31,84 @@ namespace packed {
 constexpr uint32_t ACQUIRE_READ = 1;
 constexpr uint32_t RELEASE_READ = 2;
 constexpr uint32_t PREPARE_READ = 3;
+constexpr uint32_t DIRECT_PREPARE = 4;
+constexpr uint32_t DIRECT_RELEASE = 5;
+constexpr int MAX_DIRECT_KEYS = 1024;
+
+inline bool ValidDirectSession(const std::string &session, uint32_t rails)
+{
+    return rails && rails <= 4 && session.size() == 32
+           && std::all_of(session.begin(), session.end(), [](char c) {
+                  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+              });
+}
+
+class DirectSessions {
+public:
+    bool Enter(const std::string &client, const std::string &session, uint32_t rails, bool release,
+               const std::string &tenant)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = states_.find(session);
+        if (it == states_.end()) {
+            if (states_.size() >= MAX_SESSIONS) {
+                return false;
+            }
+            it = states_.emplace(session, State{ client, tenant, rails, false, false, false }).first;
+        }
+        auto &state = it->second;
+        if (state.client != client || state.tenant != tenant || state.busy || state.detached || rails != state.rails
+            || (!release && state.closed)) {
+            return false;
+        }
+        state.busy = true;
+        state.closed |= release;
+        return true;
+    }
+
+    void Leave(const std::string &client, const std::string &session)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = states_.find(session);
+        if (it != states_.end() && it->second.client == client) {
+            it->second.busy = false;
+        }
+    }
+
+    // Drop only replay markers. A client disappearance never certifies a direct READ drain.
+    template <typename Held>
+    size_t Disconnect(const std::string &client, Held held)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        size_t isolated = 0;
+        for (auto it = states_.begin(); it != states_.end();) {
+            auto &state = it->second;
+            if (state.client != client) {
+                ++it;
+            } else if (state.busy || held(it->first)) {
+                state.detached = true;
+                ++isolated;
+                ++it;
+            } else {
+                it = states_.erase(it);
+            }
+        }
+        return isolated;
+    }
+
+private:
+    struct State {
+        std::string client;
+        std::string tenant;
+        uint32_t rails;
+        bool busy;
+        bool closed;
+        bool detached;
+    };
+    static constexpr size_t MAX_SESSIONS = 262144;
+    std::mutex mutex_;
+    std::map<std::string, State> states_;
+};
 
 // A lost release reply may mean the owner already reused the address.
 enum class ReadState { PENDING, READY, RETIRING, QUARANTINED };
@@ -101,6 +180,13 @@ public:
             ++item;
         }
         return true;
+    }
+
+    bool HasScope(const std::string &name)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto item = entries_.lower_bound({ name, {} });
+        return item != entries_.end() && item->first.first == name;
     }
 
     Entry Find(const Key &key)

@@ -457,23 +457,40 @@ Status WorkerOcServiceGetImpl::GetPacked(const GetReqPb &req, const std::string 
                              K_NOT_SUPPORTED, "Packed reads require an immediate memory-only Get");
     auto keys = TenantAuthManager::ConstructNamespaceUriWithTenantId(tenantId, req.object_keys());
     const bool leased = req.packed_read_mode() != 0;
+    const bool direct = req.packed_read_mode() == packed::DIRECT_PREPARE
+                        || req.packed_read_mode() == packed::DIRECT_RELEASE;
+    const auto scope = leased ? packed::ReadScope(req) : std::string{};
+    CHECK_FAIL_RETURN_STATUS(direct ? (req.object_keys_size() <= packed::MAX_DIRECT_KEYS
+                                 && packed::ValidDirectSession(req.direct_read_session(), req.direct_read_rails()))
+                                 : (req.direct_read_session().empty() && !req.direct_read_rails()),
+                             K_INVALID, "Invalid direct READ session");
     if (leased) {
-        CHECK_FAIL_RETURN_STATUS(req.packed_read_mode() <= packed::PREPARE_READ && !req.client_id().empty()
+        CHECK_FAIL_RETURN_STATUS(req.packed_read_mode() <= packed::DIRECT_RELEASE && !req.client_id().empty()
                                      && readConsumer_ && IsUrmaEnabled() && IsRegisterWholeArenaEnabled(),
                                  K_NOT_SUPPORTED, "Worker read leases require registered Worker arenas");
-        CHECK_FAIL_RETURN_STATUS(readConsumer_->Enter(req.client_id(), keys), K_TRY_AGAIN, "Worker read lease busy");
+        CHECK_FAIL_RETURN_STATUS(readConsumer_->Enter(scope, keys), K_TRY_AGAIN, "Worker read lease busy");
     }
     Raii leave([&] {
         if (leased) {
-            readConsumer_->Leave(req.client_id(), keys);
+            readConsumer_->Leave(scope, keys);
+        }
+    });
+    if (direct) {
+        CHECK_FAIL_RETURN_STATUS(readConsumer_->directSessions.Enter(req.client_id(), req.direct_read_session(),
+                                     req.direct_read_rails(), req.packed_read_mode() == packed::DIRECT_RELEASE, tenantId),
+                                 K_TRY_AGAIN, "Direct READ session busy, retired, mismatched or out of slots");
+    }
+    Raii finish([&] {
+        if (direct) {
+            readConsumer_->directSessions.Leave(req.client_id(), req.direct_read_session());
         }
     });
     if (leased) {
         auto client = worker::ClientManager::Instance().GetClientInfo(ClientKey::Intern(req.client_id()));
         CHECK_FAIL_RETURN_STATUS(client, K_NOT_AUTHORIZED, "Worker READ session disconnected");
     }
-    if (req.packed_read_mode() == packed::RELEASE_READ || req.packed_read_mode() == packed::PREPARE_READ) {
-        if (req.packed_read_mode() == packed::RELEASE_READ) {
+    if (direct || req.packed_read_mode() == packed::RELEASE_READ || req.packed_read_mode() == packed::PREPARE_READ) {
+        if (req.packed_read_mode() == packed::RELEASE_READ || req.packed_read_mode() == packed::DIRECT_RELEASE) {
             RETURN_IF_NOT_OK(RetirePacked(req, keys));
         } else {
             CHECK_FAIL_RETURN_STATUS(!req.read_offset_list_size() && !req.read_size_list_size() && !keys.empty()
@@ -493,6 +510,21 @@ Status WorkerOcServiceGetImpl::GetPacked(const GetReqPb &req, const std::string 
         GetRspPb rsp;
         rsp.set_read_interval_version(packed::VERSION);
         rsp.set_packed_read_mode(req.packed_read_mode());
+        if (direct) {
+            rsp.set_direct_read_session(req.direct_read_session());
+            rsp.set_direct_read_rails(req.direct_read_rails());
+            if (req.packed_read_mode() == packed::DIRECT_PREPARE) {
+                for (int i = 0; i < req.object_keys_size(); ++i) {
+                    auto grant = readConsumer_->Find({ scope, keys[i] });
+                    CHECK_FAIL_RETURN_STATUS(grant && grant->state == packed::ReadState::READY && grant->direct,
+                                             K_RUNTIME_ERROR, "Incomplete direct READ grant");
+                    auto *item = rsp.add_direct_read_grants();
+                    *item = *grant->direct;
+                    item->set_object_index(i);
+                    item->set_key(req.object_keys(i));
+                }
+            }
+        }
         std::vector<RpcMessage> empty;
         RETURN_IF_NOT_OK(api->Write(rsp));
         RETURN_IF_NOT_OK(api->SendPayload(empty));
@@ -536,6 +568,7 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
         IntervalOwnerTable::Value info;
         bool hinted = false;
     };
+    const auto scope = req.packed_read_mode() ? packed::ReadScope(req) : std::string{};
     const bool trace = FLAGS_hisparse_owner_hint_trace;
     auto timestamp = [trace]() -> int64_t {
         if (!trace) {
@@ -557,7 +590,7 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
         }
         const auto started = timestamp();
         if (req.packed_read_mode()) {
-            auto grant = readConsumer_->Find({ req.client_id(), keys[i] });
+            auto grant = readConsumer_->Find({ scope, keys[i] });
             if (grant) {
                 CHECK_FAIL_RETURN_STATUS(grant->state == packed::ReadState::READY, K_TRY_AGAIN,
                                          "Worker read lease requires explicit release");
@@ -679,7 +712,7 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
             for (int i : indices) {
                 metadata.emplace_back(directory[i].info);
             }
-            rc = FetchLeased(req.client_id(), address, batch, metadata, payload, rejected);
+            rc = FetchLeased(req, address, batch, metadata, payload, rejected);
         } else {
             rc = FetchPacked(address, batch, payload, rejected);
         }
@@ -706,7 +739,7 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
         }
         size_t part = 0;
         for (int i : indices) {
-            if (req.packed_read_mode() != packed::PREPARE_READ) {
+            if (req.packed_read_mode() != packed::PREPARE_READ && req.packed_read_mode() != packed::DIRECT_PREPARE) {
                 output[i] = std::move(payload[part++]);
             }
             if (ownerHints_ && !directory[i].hinted) {

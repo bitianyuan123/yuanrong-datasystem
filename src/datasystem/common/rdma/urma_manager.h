@@ -53,6 +53,7 @@
 #include "datasystem/utils/status.h"
 
 namespace datasystem {
+class ReadExportEndpoint;
 
 using datasystem::memory::Allocator;
 using datasystem::memory::AllocatorFuncRegister;
@@ -135,6 +136,8 @@ public:
     {
         return 1 + static_cast<uint32_t>(packedRails_.size());
     }
+
+    std::shared_ptr<ReadExportEndpoint> CreateReadExportEndpoint();
 
     UrmaManager &PackedRail(size_t index)
     {
