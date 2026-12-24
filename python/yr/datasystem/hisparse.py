@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import stat
+import struct
 import tempfile
 import threading
 import uuid
@@ -1307,11 +1308,30 @@ class HiSparseStore:
                  candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None, host_cache_provider=None,
                  expected_owner_id=None, sparse_chunk_bytes=None, sparse_index_max_bps=None, live_manifest_bytes=None,
                  packed_intervals=None, integrity_mode=None, integrity_sample_bps=None,
-                 native_read_mode="off", native_read_trusted=False):
+                 native_read_mode="off", native_read_trusted=False, native_read_prebind="lazy",
+                 native_read_prebind_bytes=0, native_commit_bind=False, request_index_format="compact"):
         mode, self.integrity_sample_bps, self.sparse_chunk_bytes, self.sparse_index_max_bps = self.validate_read_config(
             native_read_mode=native_read_mode, native_read_trusted=native_read_trusted, durable=durable,
             packed_intervals=packed_intervals, integrity_mode=integrity_mode, integrity_sample_bps=integrity_sample_bps,
             sparse_chunk_bytes=sparse_chunk_bytes, sparse_index_max_bps=sparse_index_max_bps)
+        if request_index_format not in ("compact", "json"):
+            raise ValueError("invalid request_index_format")
+        if native_read_prebind not in ("lazy", "prefetch", "all"):
+            raise ValueError("invalid native_read_prebind")
+        if type(native_read_prebind_bytes) is not int or not 0 <= native_read_prebind_bytes <= _MAX_CHUNK_BYTES:
+            raise ValueError("invalid native_read_prebind_bytes")
+        if native_read_prebind == "prefetch" and not native_read_prebind_bytes:
+            raise ValueError("prefetch requires a positive grant budget")
+        if native_read_prebind != "lazy" and native_read_mode == "off":
+            raise ValueError("physical grants require native READ")
+        if type(native_commit_bind) is not bool or (native_commit_bind and native_read_mode != "client"):
+            raise ValueError("native_commit_bind requires trusted client READ")
+        if native_commit_bind and mode == "strict":
+            raise ValueError("native_commit_bind requires standard or sample data3 objects")
+        self.native_read_prebind = native_read_prebind
+        self.native_read_prebind_bytes = native_read_prebind_bytes
+        self.native_commit_bind = native_commit_bind
+        self.request_index_format = request_index_format
         self.integrity_mode = mode
         self._writer = client if owner_client is None else owner_client
         self._native_read_mode = native_read_mode
@@ -1327,6 +1347,20 @@ class HiSparseStore:
             supports = getattr(self._native_reader, "supports_native_reads", None)
             if not callable(supports) or supports() is not True:
                 raise RuntimeError("Native READ requires matching DataSystem SDK and bindings")
+        required = []
+        if native_read_prebind != "lazy":
+            required.append("prepare_native_reads")
+        if native_commit_bind:
+            required.append("set_immutable_and_bind")
+        supports = getattr(self._native_reader, "supports_native_grants", None)
+        if required and callable(supports) and not supports():
+            raise RuntimeError("grant bindings are not installed")
+        if native_commit_bind and getattr(self._writer, "supports_commit_and_bind", True) is not True:
+            raise RuntimeError("commit-and-bind bindings are not installed")
+        if required:
+            required.append("release_native_grants")
+            if any(not callable(getattr(self._native_reader, name, None)) for name in required):
+                raise RuntimeError("native READ requires matching grant bindings")
         reorder = os.getenv("HISPARSE_PACKED_REORDER", "1")
         if reorder not in ("0", "1"):
             raise ValueError("HISPARSE_PACKED_REORDER must be 0 or 1")
@@ -1528,6 +1562,12 @@ class HiSparseStore:
                         sizes[key] = len(value)
         return [records.get(key) for key in keys]
 
+    def _drop_native_keys(self, keys):
+        drop = getattr(self._native_reader, "release_native_keys", None)
+        if callable(drop):
+            for start in range(0, len(keys), _NATIVE_GET_LIMIT):
+                drop(keys[start:start + _NATIVE_GET_LIMIT])
+
     def _delete_existing(self, keys):
         present = self._present(self._writer, keys)
         if len(present) != len(keys):
@@ -1625,7 +1665,7 @@ class HiSparseStore:
                 self._scope_write_profile.add(**sample)
 
     def _commit_bytes(self, op_id, data):
-        if self._profile or self.integrity_mode != "strict":
+        if self._profile or self.integrity_mode != "strict" or self.native_commit_bind:
             return self._commit_group({op_id: data}, None, batch=False)[0]
         ref = self._payload_ref(op_id, data)
         record = _encode({"type": "object", "ref": ref.to_dict()})
@@ -1773,9 +1813,13 @@ class HiSparseStore:
         try:
             self._write_group(intents, executor, "intent", samples)
             sending = perf_counter_ns() if profile else 0
-            self._write_group([(ref.key, pending[ref.op_id]) for ref in refs], executor, "data", samples)
-            if self.integrity_mode != "strict":
-                self._verify_memory_commit(refs)
+            verify = refs
+            if self.native_commit_bind and isinstance(self, _PrivateStore):
+                verify = self._commit_with_grants(refs, pending, samples)
+            else:
+                self._write_group([(ref.key, pending[ref.op_id]) for ref in refs], executor, "data", samples)
+            if self.integrity_mode != "strict" and verify:
+                self._verify_memory_commit(verify)
             received = perf_counter_ns() if profile else 0
             if not self._data_receipt:
                 self._write_group(receipts, executor, "receipt", samples)
@@ -2688,6 +2732,9 @@ class _PrivateStore(HiSparseStore):
         self._device_gather_fault = parent._device_gather_fault
         self._profile = parent._profile
         self._data_receipt = data_receipt
+        self.native_commit_bind = parent.native_commit_bind
+        self._write_grants = None
+        self._grant_members = {}
         self._native_nx_batch = parent._native_nx_batch
         self._packed_reorder = parent._packed_reorder
         self._parent = parent
@@ -2735,6 +2782,7 @@ class _PrivateStore(HiSparseStore):
             self._require_mutable()
             if self._active:
                 raise BufferError("private request still has active accesses")
+            self._release_all_grants()
             super().purge_offline(op_ids)
             self._delete_existing([self._fence_key])
 
@@ -2912,6 +2960,49 @@ class _PrivateStore(HiSparseStore):
             if self._data_receipt and not self._confirm_payloads(chunk):
                 raise ValueError("handoff contains an unconfirmed private payload")
 
+    def _commit_with_grants(self, refs, pending, samples):
+        # Keep the group discoverable after an ambiguous write or a lost reply.
+        with self._lock:
+            if self._write_grants is None:
+                self._write_grants = uuid.uuid4().hex
+            group = self._write_grants
+            self._grant_members.update((ref.op_id, ref.key) for ref in refs)
+        writer = self._writer
+        entries = [(ref.key, pending[ref.op_id]) for ref in refs]
+        started = perf_counter_ns() if samples is not None else 0
+        batch = len(entries) > 1 and callable(getattr(writer, "set_immutable_batch_and_bind", None))
+        if batch:
+            flags = writer.set_immutable_batch_and_bind(entries, grant_set=group, trusted=True)
+        else:
+            flags = [writer.set_immutable_and_bind(key, value, grant_set=group, trusted=True)
+                     for key, value in entries]
+        if len(flags) != len(refs) or any(type(flag) is not bool for flag in flags):
+            raise RuntimeError("invalid commit-and-bind reply")
+        if samples is not None:
+            samples.update(write_commit_bind_keys=sum(flags), write_commit_bind_misses=len(flags) - sum(flags),
+                           write_data_set_ns=perf_counter_ns() - started,
+                           write_data_set_calls=1 if batch else len(flags), write_data_set_keys=len(flags))
+        return [ref for ref, bound in zip(refs, flags) if not bound]
+
+    def _release_ops(self, ops):
+        targets = [op for op in ops if op in self._grant_members]
+        if not targets:
+            return
+        if len(targets) == len(self._grant_members):
+            self._release_all_grants()
+            return
+        for start in range(0, len(targets), _NATIVE_GET_LIMIT):
+            batch = targets[start:start + _NATIVE_GET_LIMIT]
+            self._native_reader.release_native_grants(self._write_grants, [self._grant_members[x] for x in batch])
+            for op in batch:
+                del self._grant_members[op]
+
+    def _release_all_grants(self):
+        if self._write_grants is not None:
+            self._native_reader.release_native_grants(self._write_grants)
+            self._grant_members.clear()
+            self._write_grants = None
+
     def _discard(self, op_id, expected=None):
         if op_id in self._active:
             raise BufferError("private object still has active accesses")
@@ -2923,8 +3014,12 @@ class _PrivateStore(HiSparseStore):
             ref = self._private_intent_ref(op_id, record)
             if expected is not None and ref != expected:
                 raise CommitConflict("ref does not match the private operation")
+            self._release_ops([op_id])
+            self._drop_native_keys([ref.key])
             self._delete_existing(self._payload_keys(op_id, ref.key))
             self._delete_known([intent])
+        else:
+            self._release_ops([op_id])
         self._ops.discard(op_id)
 
     def discard(self, ref):
@@ -2943,6 +3038,8 @@ class _PrivateStore(HiSparseStore):
             ref = self._private_intent_ref(op_id, record)
             targets.extend(self._payload_keys(op_id, ref.key))
             live_intents.append(intent)
+        self._release_ops(op_ids)
+        self._drop_native_keys([k for k in targets if ".receipt." not in k])
         # Keep intents available to a retry until every payload and receipt has been removed.
         if targets:
             self._delete_existing(targets)
@@ -2961,6 +3058,7 @@ class _PrivateStore(HiSparseStore):
             if self._active:
                 raise BufferError("private request still has active accesses")
             self._closed = True
+            self._release_all_grants()
             ops = tuple(self._ops)
             if batch_size == 1:
                 for op_id in ops:
@@ -3018,6 +3116,8 @@ class PrivateRequest:
                 raise CommitConflict("ticket already reserved for different snapshot bytes")
             unique = list(dict.fromkeys(shards.values()))
             store._confirm_handoff(unique)
+            store._release_all_grants()
+            store._drop_native_keys([ref.key for ref in unique])
             previous = store._sealed_ticket
             store._sealed_ticket = ticket_hash
             fence = {"state": "sealed", "ticket": ticket_hash, "ops": sorted(store._ops),
@@ -3324,13 +3424,16 @@ class _Adoption(_SnapshotReader):
 
     def __init__(self, parent, ticket, shards, private, *, request=False):
         self._release_record = parent._key("pd-released", ticket) if request else None
-        self._shards = dict(shards)
+        self._shards = shards
+        self._grant_set = self._prepared_keys = None
+        self._prepare_failed = False
         self._private = private
         self._holds = []
         self._guard = threading.Lock()
         self._state = "prepared"
         self._parent = parent
-        super().__init__(_GrantedStore(parent, ticket, shards.values()), shards.values())
+        store = _GrantedStore(parent, ticket, shards.values())
+        super().__init__(store, store._allowed)
         keys = list(dict.fromkeys(ref.key for ref in shards.values()))
         try:
             for start in range(0, len(keys), 500):
@@ -3355,6 +3458,58 @@ class _Adoption(_SnapshotReader):
     def acquire_scoped_sparse_reads(self, items):
         return self._store.acquire_scoped_sparse_reads(items)
 
+    def prepare_native_reads(self, roles=None):
+        """Reserve source grants in priority order. A strict set must fit before ACK."""
+        p = self._parent
+        if p.native_read_prebind == "lazy":
+            return 0
+        with self._guard:
+            if self._state != "prepared" or self._prepare_failed:
+                raise RuntimeError("prepare grants before ACK or abort the failed claim")
+            refs = dict.fromkeys(self._shards[r] for r in (self._shards if roles is None else roles))
+            keys, size = [], 0
+            limit = p.native_read_prebind_bytes
+            for ref in refs:
+                if limit and size + ref.size > limit:
+                    if p.native_read_prebind == "all":
+                        raise BufferError("request exceeds physical read budget")
+                    continue
+                keys.append(ref.key)
+                size += ref.size
+            if self._prepared_keys is not None:
+                if self._prepared_keys != keys:
+                    raise ValueError("cannot change a prepared grant set")
+                return len(keys)
+            if keys:
+                started = perf_counter_ns() if p._profile else 0
+                group = self._grant_set = uuid.uuid4().hex
+                try:
+                    for start in range(0, len(keys), _NATIVE_GET_LIMIT):
+                        p._native_reader.prepare_native_reads(
+                            p.native_read_mode, group, keys[start:start + _NATIVE_GET_LIMIT],
+                            trusted=p._native_read_trusted)
+                except BaseException:
+                    self._prepare_failed = True
+                    self._release_group()
+                    raise
+                if p._profile:
+                    p._profile.add(read_prebind_keys=len(keys), read_prebind_bytes=size,
+                                   read_prebind_ns=perf_counter_ns() - started)
+            self._prepared_keys = keys
+            return len(keys)
+
+    def _release_group(self):
+        if self._grant_set is not None:
+            self._parent._native_reader.release_native_grants(self._grant_set)
+            self._grant_set = None
+
+    def _check_prepared(self):
+        with self._guard:
+            if self._prepare_failed or (self._parent.native_read_prebind == "all" and self._prepared_keys is None):
+                raise BufferError("physical grants not ready for ACK")
+            if self._state == "prepared":
+                self._state = "confirming"
+
     def _drop_holds(self):
         while self._holds:
             self._holds[-1].release()
@@ -3376,6 +3531,8 @@ class _Adoption(_SnapshotReader):
             if self._store._active:
                 raise BufferError("drain adopted reads and cache guards first")
             self._store._closed = True
+        self._release_group()
+        self._parent._drop_native_keys([r.key for refs in self._private.values() for r in refs])
 
     def close(self):
         with self._guard:
@@ -3414,6 +3571,88 @@ def _checked_group(parent, entries):
                 parent._writer.set_immutable(key, data, durable=parent.durable)
         if list(parent._writer.get([key for key, _ in group])) != [data for _, data in group]:
             raise CommitConflict("request metadata changed or incomplete")
+
+
+class _RequestIndex:
+    """Portable logical index. Source scopes and object keys are reconstructed locally."""
+
+    _header = struct.Struct(">4sIII")
+    _source = struct.Struct(">B32s")
+    _entry = struct.Struct(">IBQQII32s")
+    _kinds = ("data", "data2", "data3")
+
+    @classmethod
+    def encode(cls, roles, metadata):
+        meta = _encode(metadata)
+        sources = sorted({src for src, _ in roles.values() if src is not None})
+        out = bytearray(cls._header.pack(b"HSP2", len(meta), len(sources), len(roles)))
+        out.extend(meta)
+        ids = {None: 0}
+        for i, src in enumerate(sources, 1):
+            ids[src] = i
+            out.extend(cls._source.pack(int(".private-d1." in src), bytes.fromhex(src.rsplit(".", 1)[1])))
+        for role in sorted(roles):
+            source, ref = roles[role]
+            name, op = role.encode(), ref.op_id.encode()
+            kind = 1 if ref.chunk_bytes else 2 if ".m.data3." in ref.key else 0
+            out.extend(cls._entry.pack(ids[source], kind, ref.size, ref.chunk_bytes, len(name), len(op),
+                                       bytes.fromhex(ref.digest)))
+            out.extend(name)
+            out.extend(op)
+            out.extend(ref.chunk_digests)
+        return out
+
+    @classmethod
+    def decode(cls, parent, payload):
+        if not payload.startswith(b"HSP2"):
+            record = json.loads(payload)
+            if record["format"] != 1 or not isinstance(record["metadata"], dict) or not record["roles"]:
+                raise ValueError("unsupported request format")
+            return record["metadata"], ((role, src, ObjectRef.from_dict(data))
+                                        for role, (src, data) in record["roles"].items())
+
+        pos = 0
+
+        def take(size):
+            nonlocal pos
+            if size > len(payload) - pos:
+                raise ValueError("truncated request index")
+            pos += size
+            return payload[pos - size:pos]
+
+        _, length, scopes, count = cls._header.unpack(take(cls._header.size))
+        metadata = json.loads(take(length))
+        if not isinstance(metadata, dict) or not count or scopes > count:
+            raise ValueError("invalid request header")
+        sources = [(None, parent._scope)]
+        for _ in range(scopes):
+            receipt, digest = cls._source.unpack(take(cls._source.size))
+            if receipt > 1 or (receipt and parent.durable):
+                raise ValueError("invalid private scope")
+            source = parent._scope + (".private-d1." if receipt else ".private.") + digest.hex()
+            prefix = "hs1." + _identifier(source) + (".p" if parent.durable else ".m")
+            sources.append((source, prefix))
+
+        def entries():
+            for _ in range(count):
+                i, kind, size, chunk, names, ops, digest = cls._entry.unpack(take(cls._entry.size))
+                if i > scopes or kind >= len(cls._kinds) or bool(chunk) != (kind == 1):
+                    raise ValueError("invalid page entry")
+                role, op = take(names).decode(), take(ops).decode()
+                source, prefix = sources[i]
+                n = (size + chunk - 1) // chunk if chunk else 0
+                if n > _MAX_CHUNKS:
+                    raise ValueError("invalid checksum table")
+                table = take(n * _DIGEST_BYTES)
+                digest = digest.hex()
+                identity = _chunk_identity(size, digest, chunk, table) if chunk else digest
+                key = f"{prefix}.{cls._kinds[kind]}.{_identifier(op)}.{size}.{identity}"
+                yield role, source, ObjectRef(key, size, digest, parent.durable, op, chunk, table)
+            if pos != len(payload):
+                raise ValueError("trailing request index data")
+
+        return metadata, entries()
+
 
 
 class _RequestOffer:
@@ -3460,11 +3699,19 @@ class _RequestOffer:
                     raise ValueError("ambiguous source handle")
                 kind = "intent" if store._data_receipt else "receipt"
                 checks[store._key(kind, ref.op_id)] = {"type": "object", "ref": ref.to_dict()}
-            roles[role] = [source, ref.to_dict()]
-        payload = _encode({"format": 1, "roles": roles, "metadata": metadata})
-        parts = [(self._part(i // self._PART_BYTES), payload[i:i + self._PART_BYTES])
-                 for i in range(0, len(payload), self._PART_BYTES)]
+            roles[role] = source, ref
+        if p.request_index_format == "compact":
+            payload = _RequestIndex.encode(roles, metadata)
+        else:
+            records = {r: [s, ref.to_dict()] for r, (s, ref) in roles.items()}
+            payload = _encode({"format": 1, "roles": records, "metadata": metadata})
+        if p._profile:
+            p._profile.add(pd_index_objects=len(roles), pd_index_bytes=len(payload))
         keys_by_ref = sorted({ref.key for _, ref in entries.values()})
+        part_count = (len(keys_by_ref) + _NATIVE_GET_LIMIT - 1) // _NATIVE_GET_LIMIT
+        stride = min(self._PART_BYTES, (len(payload) + part_count - 1) // part_count)
+        parts = [(self._part(i // stride), bytes(payload[i:i + stride]))
+                 for i in range(0, len(payload), stride)]
         if len(keys_by_ref) > _NATIVE_GET_LIMIT * len(parts) or len(parts) > _NATIVE_GET_LIMIT:
             raise ValueError("request exceeds the supported dependency fanout")
         root = {"digest": _digest(payload), "parts": len(parts)}
@@ -3492,6 +3739,9 @@ class _RequestOffer:
                     raise CommitConflict("unconfirmed request page")
             p._validate_retained(self.ticket, keys_by_ref)
             for store in scopes.values():
+                store._release_all_grants()
+            p._drop_native_keys([ref.key for source, ref in roles.values() if source is not None])
+            for store in scopes.values():
                 store._sealed_ticket = self.identity
                 store._delegated = True
             _checked_group(p, fences)
@@ -3507,13 +3757,12 @@ class _RequestOffer:
                 raise CommitConflict("different request root")
         return self
 
-
     def load(self):
         p = self.parent
         root, reservation = p._owner_records(self.root, self.intent)
         if root is None:
             raise KeyError("request was not published or has retired")
-        if root != reservation or type(root["parts"]) is not int or root["parts"] <= 0:
+        if root != reservation or type(root["parts"]) is not int or not 0 < root["parts"] <= _NATIVE_GET_LIMIT:
             raise CommitConflict("invalid request root")
         pieces = []
         for i in range(0, root["parts"], 32):
@@ -3525,13 +3774,11 @@ class _RequestOffer:
         payload = b"".join(pieces)
         if _digest(payload) != root["digest"]:
             raise CommitConflict("request page index digest differs")
-        record = json.loads(payload)
-        if record["format"] != 1 or not isinstance(record["metadata"], dict):
-            raise ValueError("unsupported request format")
+        metadata, entries = _RequestIndex.decode(p, payload)
         private, shards = {}, {}
-        for role, (source, data) in record["roles"].items():
-            _identifier(role)
-            ref = ObjectRef.from_dict(data)
+        for role, source, ref in entries:
+            if not isinstance(role, str) or not role or role in shards:
+                raise ValueError("duplicate or invalid role")
             if source is None:
                 p._check_ref(ref)
             else:
@@ -3541,7 +3788,7 @@ class _RequestOffer:
             scope = _PrivateStore(p, source)
             for ref in refs:
                 scope._check_ref(ref)
-        return record["metadata"], shards, private
+        return metadata, shards, private
 
     def cancel(self):
         if self.status() == "missing":
@@ -3640,8 +3887,10 @@ class _RequestClaim:
         with self._lock:
             if self._verdict not in (None, verdict):
                 raise CommitConflict("different request outcome")
-            if verdict == "acked" and self._adoption is None:
-                raise ValueError("adopt before acknowledging")
+            if verdict == "acked":
+                if self._adoption is None:
+                    raise ValueError("adopt before acknowledging")
+                self._adoption._check_prepared()
             if verdict == "aborted" and self._adoption:
                 self._adoption._resolve(False)
             self._verdict = verdict
