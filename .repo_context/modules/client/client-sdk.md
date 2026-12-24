@@ -1384,6 +1384,10 @@ vector+set per failover call.
   cleanup. The source's `finish_handoff` cannot delete these objects. The receiver drains all
   leases and DMA, then retries `held.release()` until the retirement is confirmed. Do not purge
   a live session or reassign a ticket on timeout. There is no general cross-request CAS.
+  When `parent_ticket` is supplied, the SDK checks the immutable parent hash and live root
+  claimant in the same client session before writing the child gate. Upgrade both endpoints
+  together. Retrying cancellation on the original source reconciles an uncertain freeze
+  using its exact in-memory fence and owner reservation. Never repair a conflicting fence.
   See `AdoptedHandoffTest` and `TestKVClientMethods.test_hisparse_adopted_handoff_keeps_original_payload`.
 - `resolve_snapshot(...).retain_independent(keys)` batches acquisition and validation and returns
   independent logical owners per distinct manifest. Cross-page dependency aliases fall back to

@@ -2732,23 +2732,33 @@ class HiSparseStore:
         exists, = self._present(self._writer, [self._key("handoff-offer", ticket)])
         return "offered" if exists else "missing"
 
-    def claim_handoff(self, ticket, claimant):
-        """Claim one snapshot for this live client session. Retry with the same nonce."""
+    def claim_handoff(self, ticket, claimant, *, parent_ticket=None):
+        """Claim one snapshot in this session. Bound children require a matching live root."""
         _identifier(claimant)
+        parent_id = _identifier(parent_ticket) if parent_ticket is not None else None
         with self._window.lock:
             if self._claim_registry is None:
                 self._claim_registry = _Claims()
             registry = self._claim_registry
         registry.check_process()
         with registry.lock:
+            root = registry.claims.get(parent_ticket) if parent_id is not None else None
+            if parent_id is not None and (root is None or root.claimant != claimant or root._parent_id is not None
+                                          or ticket == parent_ticket):
+                raise CommitConflict("claim the matching request root first")
             claim = registry.claims.get(ticket)
             if claim is None:
-                claim = ClaimedHandoff(self, ticket, claimant, registry)
+                claim = ClaimedHandoff(self, ticket, claimant, registry, parent_id)
                 registry.claims[ticket] = claim
-            if claim.claimant != claimant:
-                raise CommitConflict("ticket belongs to another claimant")
+            if claim.claimant != claimant or claim._parent_id != parent_id:
+                raise CommitConflict("ticket belongs to another claimant or request")
         try:
-            return claim._open()
+            if root is None:
+                return claim._open()
+            with root._lock:
+                if root.store is None or root._verdict is not None:
+                    raise CommitConflict("request root is not open for child admission")
+                return claim._open()
         except (KeyError, ValueError, CommitConflict):
             if claim.store is None:
                 registry.remove(claim)
@@ -2981,6 +2991,7 @@ class _PrivateStore(HiSparseStore):
         self._source_scope = scope
         self._bound_scope = self._scope.split(".")[1]
         self._sealed_ticket = None
+        self._pending_fence = None
         self._cached_versions = None
         self._retired = False
         self._ops = set()
@@ -3531,7 +3542,7 @@ class PrivateRequest:
         self.store.close(batch_size=batch_size)
 
 
-    def seal_handoff(self, ticket, shards, metadata):
+    def seal_handoff(self, ticket, shards, metadata, *, parent_ticket=None):
         """Freeze the source owner and publish an immutable private snapshot."""
         ticket_hash = _identifier(ticket)
         store = self.store
@@ -3544,6 +3555,10 @@ class PrivateRequest:
             store._check_ref(ref)
             refs[role] = ref.to_dict()
         record = {"source": store._source_scope, "shards": refs, "metadata": metadata}
+        if parent_ticket is not None:
+            if parent_ticket == ticket:
+                raise ValueError("request root cannot be its own child")
+            record["parent_ticket"] = _identifier(parent_ticket)
         payload = _encode(record)
         reservation = {"source": store._source_scope, "digest": _digest(payload)}
         with store._lock:
@@ -3556,16 +3571,19 @@ class PrivateRequest:
                 raise CommitConflict("ticket already reserved for different snapshot bytes")
             unique = list(dict.fromkeys(shards.values()))
             store._confirm_handoff(unique)
-            previous = store._sealed_ticket
-            store._sealed_ticket = ticket_hash
+            previous = store._sealed_ticket, store._pending_fence
             fence = {"state": "sealed", "ticket": ticket_hash, "ops": sorted(store._ops),
                      "offer_digest": reservation["digest"]}
+            if store._pending_fence is not None and store._pending_fence != fence:
+                raise CommitConflict("retry the original handoff bytes")
+            store._sealed_ticket, store._pending_fence = ticket_hash, fence
             try:
                 store._checked_record(store._fence_key, fence)
             except CommitConflict:
-                store._sealed_ticket = previous
+                store._sealed_ticket, store._pending_fence = previous
                 raise
             parent._checked_record(parent._key("handoff-owner", ticket), reservation)
+            store._pending_fence = None
             status = parent.handoff_status(ticket)
             if status in ("acked", "aborted", "adopted", "released"):
                 return
@@ -3584,9 +3602,31 @@ class PrivateRequest:
             parent = self.store._parent
             owner_key = parent._key("handoff-owner", ticket)
             fence, reservation = parent._owner_records(self.store._fence_key, owner_key)
-            if reservation is None and fence and fence.get("ticket") == _identifier(ticket):
-                reservation = {"source": self.store._source_scope, "digest": fence["offer_digest"]}
-                parent._checked_record(owner_key, reservation)
+            pending = self.store._pending_fence
+            if pending is not None:
+                expected = {"source": self.store._source_scope, "digest": pending["offer_digest"]}
+                if (fence is not None and fence != pending) or (reservation is not None and reservation != expected):
+                    raise CommitConflict("source ownership changed during sealing")
+                if fence is None:
+                    retired, = parent._owner_records(self.store._retired_key)
+                    if retired is not None:
+                        if retired != {"ticket": self.store._sealed_ticket} or reservation != expected:
+                            raise CommitConflict("source already retired under another handoff")
+                        self.store._pending_fence = None
+                        self.store._closed = self.store._retired = True
+                        return parent.handoff_status(ticket) == "cancelled"
+                    self.store._checked_record(self.store._fence_key, pending)
+                fence = pending
+            if fence is not None:
+                if fence.get("state") != "sealed" or fence.get("ticket") != self.store._sealed_ticket:
+                    raise CommitConflict("conflicting handoff fence")
+                expected = {"source": self.store._source_scope, "digest": fence["offer_digest"]}
+                if reservation is None:
+                    parent._checked_record(owner_key, expected)
+                    reservation = expected
+                elif reservation != expected:
+                    raise CommitConflict("ticket reserved for a different source or snapshot")
+                self.store._pending_fence = None
             if reservation is None or reservation["source"] != self.store._source_scope:
                 raise CommitConflict("ticket belongs to another source")
             key = parent._key("handoff-gate", ticket)
@@ -3608,6 +3648,8 @@ class PrivateRequest:
             self._check_ticket(ticket)
             if store._retired:
                 return
+            if store._pending_fence is not None:
+                raise BufferError("retry seal or cancel before retiring an uncertain handoff")
             reservation, = parent._owner_records(parent._key("handoff-owner", ticket))
             owns_ticket = reservation is not None and reservation["source"] == store._source_scope
             status = parent.handoff_status(ticket) if owns_ticket else None
@@ -3781,8 +3823,9 @@ class _SnapshotReader:
 
 
 class ClaimedHandoff:
-    def __init__(self, parent, ticket, claimant, registry):
+    def __init__(self, parent, ticket, claimant, registry, parent_id=None):
         self._parent = parent
+        self._parent_id = parent_id
         self._registry = registry
         self.ticket = ticket
         self.claimant = claimant
@@ -3804,6 +3847,8 @@ class ClaimedHandoff:
                 raise CommitConflict("handoff already concluded")
             if offer is None:
                 raise KeyError("handoff has no live offer")
+            if offer.get("parent_ticket") != self._parent_id:
+                raise CommitConflict("handoff belongs to a different request root")
             source = offer["source"]
             self._source = _PrivateStore(p, source)
             if reservation != {"source": source, "digest": _digest(_encode(offer))}:
