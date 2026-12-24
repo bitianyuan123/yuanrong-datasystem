@@ -3649,6 +3649,120 @@ class HiSparseTest(unittest.TestCase):
             private.store.begin_write("stale", 1)
 
 
+    def test_pd_cancel_replays_exact_unconfirmed_fence_and_reservation(self):
+        for fault in ("fail_before_write", "fail_write"):
+            for record in (".handoff.", "handoff-owner"):
+                with self.subTest(fault=fault, record=record):
+                    source = self.store.private_request()
+                    ref = source.put("row", b"abc")
+                    ticket = fault + record
+                    setattr(self.kv, fault, record)
+                    with self.assertRaises(TimeoutError):
+                        source.seal_handoff(ticket, {"r": ref}, {"n": 1})
+                    with self.assertRaises(CommitConflict):
+                        source.seal_handoff(ticket, {"r": ref}, {"n": 2})
+                    with self.assertRaises(ValueError):
+                        source.cancel_handoff("other")
+                    with self.assertRaises(BufferError):
+                        source.finish_handoff(ticket)
+                    self.kv.fail_write = "handoff-gate"
+                    with self.assertRaises(TimeoutError):
+                        source.cancel_handoff(ticket)
+                    self.assertTrue(source.cancel_handoff(ticket))
+                    self.assertEqual(self.store.handoff_status(ticket), "cancelled")
+                    source.finish_handoff(ticket)
+                    self.store.purge_handoffs_offline([ticket])
+                    self.assertFalse(self.kv.values)
+
+    def test_pd_uncertain_fence_cannot_replace_reopened_writer(self):
+        source = self.store.private_request()
+        ref = source.put("row", b"abc")
+        self.kv.fail_before_write = ".handoff."
+        with self.assertRaises(TimeoutError):
+            source.seal_handoff("old", {"r": ref}, {})
+        reopened = self.store.private_request(source.secret)
+        with self.assertRaises(CommitConflict):
+            source.cancel_handoff("old")
+        with self.assertRaises(BufferError):
+            source.finish_handoff("old")
+        self.assertEqual(self.store.handoff_status("old"), "missing")
+        self.assertEqual(reopened.store.query_commit("row"), ref)
+        self.assertEqual(json.loads(self.kv.values[source.store._fence_key]), {"state": "reopened"})
+        reopened.store.purge_offline(["row"])
+
+    def test_pd_cancel_does_not_revive_fence_after_recovered_cleanup(self):
+        source = self.store.private_request()
+        ref = source.put("row", b"abc")
+        self.kv.fail_write = "handoff-owner"
+        with self.assertRaises(TimeoutError):
+            source.seal_handoff("old", {"row": ref}, {})
+        resumed = self.store.private_request(source.secret)
+        self.assertTrue(resumed.cancel_handoff("old"))
+        resumed.finish_handoff("old")
+        self.assertTrue(source.cancel_handoff("old"))
+        source.finish_handoff("old")
+        self.assertNotIn(source.store._fence_key, self.kv.values)
+        self.store.purge_handoffs_offline(["old"])
+        self.assertFalse(self.kv.values)
+
+    def test_pd_child_requires_same_session_open_root_before_gate(self):
+        root = self.store.private_request()
+        child = self.store.private_request()
+        ref = child.put("row", b"abc")
+        with self.assertRaises(ValueError):
+            child.seal_handoff("child", {"row": ref}, {}, parent_ticket="child")
+        child.seal_handoff("child", {"row": ref}, {}, parent_ticket="request")
+        root.seal_handoff("request", {}, {"child": "child"})
+        reader = HiSparseStore(self.kv, 8)
+        other = HiSparseStore(self.kv, 8)
+        with self.assertRaises(CommitConflict):
+            reader.claim_handoff("child", "D")
+        with self.assertRaises(CommitConflict):
+            reader.claim_handoff("child", "D", parent_ticket="request")
+        request = reader.claim_handoff("request", "D")
+        for session, nonce in ((other, "D"), (reader, "different")):
+            with self.assertRaises(CommitConflict):
+                session.claim_handoff("child", nonce, parent_ticket="request")
+        self.assertEqual(self.store.handoff_status("child"), "offered")
+        with patch.object(reader, "_owner_records", wraps=reader._owner_records) as calls:
+            claim = reader.claim_handoff("child", "D", parent_ticket="request")
+            self.assertEqual(calls.call_count, 1)
+        self.assertIs(claim, reader.claim_handoff("child", "D", parent_ticket="request"))
+        with self.assertRaises(CommitConflict):
+            reader.claim_handoff("child", "D")
+        held = claim.adopt()
+        request.ack()
+        root.finish_handoff("request")
+        child.finish_handoff("child")
+        with held.store.acquire_read(ref) as lease:
+            self.assertEqual(bytes(lease.view), b"abc")
+        held.release()
+        self.store.purge_handoffs_offline(["child", "request"])
+        self.assertFalse(self.kv.values)
+
+    def test_pd_foreign_root_or_closed_root_cannot_claim_child(self):
+        reader = HiSparseStore(self.kv, 8)
+        roots = {}
+        for name in ("real", "foreign"):
+            roots[name] = self.store.private_request()
+            roots[name].seal_handoff(name, {}, {})
+        child = self.store.private_request()
+        child.seal_handoff("child", {}, {}, parent_ticket="real")
+        foreign = reader.claim_handoff("foreign", "D")
+        with self.assertRaises(CommitConflict):
+            reader.claim_handoff("child", "D", parent_ticket="foreign")
+        reader.claim_handoff("real", "D").abort()
+        with self.assertRaises(CommitConflict):
+            reader.claim_handoff("child", "D", parent_ticket="real")
+        self.assertEqual(self.store.handoff_status("child"), "offered")
+        foreign.abort()
+        for name, owner in roots.items():
+            owner.finish_handoff(name)
+        child.cancel_handoff("child")
+        child.finish_handoff("child")
+        self.store.purge_handoffs_offline(["real", "foreign", "child"])
+        self.assertFalse(self.kv.values)
+
     def test_pd_snapshot_is_private_and_claimed_once(self):
         source = self.store.private_request()
         ref = source.put("last", b"1234")
