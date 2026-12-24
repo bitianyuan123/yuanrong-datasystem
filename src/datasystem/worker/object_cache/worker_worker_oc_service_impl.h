@@ -32,6 +32,9 @@
 
 namespace datasystem {
 namespace object_cache {
+namespace packed {
+struct ReadOwner;
+}
 class WorkerOCServiceImpl;
 
 class WorkerWorkerOCServiceImpl : public WorkerWorkerOCService, public IWorkerWorkerOCService {
@@ -123,6 +126,9 @@ public:
     Status NotifyRemoteGet(const NotifyRemoteGetReqPb &req, NotifyRemoteGetRspPb &rsp) override;
 
 private:
+    std::shared_ptr<packed::ReadOwner> readOwner_;
+    Status ManagePackedLeases(const BatchGetObjectRemoteReqPb &req, BatchGetObjectRemoteRspPb &rsp);
+
     Status ReadPackedSources(const BatchGetObjectRemoteReqPb &req, BatchGetObjectRemoteRspPb &rsp,
                              std::vector<RpcMessage> &payload, bool &pending);
 

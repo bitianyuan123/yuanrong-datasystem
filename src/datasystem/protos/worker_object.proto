@@ -69,6 +69,12 @@ message BatchGetObjectRemoteReqPb {
   repeated uint64 interval_offsets = 41;
   repeated uint64 interval_sizes = 42;
   uint32 packed_rail_count = 43;
+  // Worker-private, signed. Zero-count spans force older peers to fail closed.
+  uint32 packed_lease_mode = 44;
+  string packed_lease_peer = 45;
+  repeated string packed_lease_tokens = 46;
+  string packed_owner_epoch = 47;
+  repeated uint64 packed_lease_serials = 48;
 
   // put to the end, the previous data is used to generate AK and SK signatures.
   uint64 timestamp = 100;
@@ -84,6 +90,10 @@ message BatchGetObjectRemoteRspPb {
   uint32 read_interval_version = 40;
   // One byte count per negotiated rail, including idle rails. Omitted on the legacy path.
   repeated uint64 packed_rail_bytes = 41;
+  uint32 packed_lease_mode = 44;
+  repeated string packed_lease_tokens = 45;
+  repeated UrmaRemoteAddrPb packed_lease_sources = 46;
+  string packed_owner_epoch = 47;
 }
 
 message CheckCoordinatorStateReqPb {

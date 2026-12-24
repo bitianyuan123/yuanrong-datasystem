@@ -293,11 +293,31 @@
   explicit owner arbitrates via NX and cleanup waits for a drained-consumer acknowledgement.
 - HiSparse memory-only packed v1 accepts indexed `data2` and exact `data3` keys. The
   `KVClient.supports_exact_packed_intervals()` check is local. A probe with two ranges of one
-  `data3` key must reach both upgraded workers. All-singleton requests use ordinary ReadIntervals.
+  `data3` key must reach both upgraded workers. By default singleton batches use ordinary ReadIntervals.
   Worker bounds, versions and source pins stay mandatory. Python verifies the data3 NX result
   before committing and applies the configured integrity policy when reading. See
   `src/datasystem/worker/object_cache/{interval_owner_hints,packed_intervals}.h` and
   `TestKVClientMethods.test_hisparse_exact_packed_memory`.
+- Opt in to staged Worker READ on volatile `data2` or `data3` objects with
+  `HiSparseStore(local, window_bytes, owner_client=remote, sparse_chunk_bytes=4096,
+  worker_read={"max_entries": 4096, "max_bytes": 256 << 20})`. Strict validation requires
+  chunk metadata. External providers and durable storage cannot share this mode. The SDK
+  charges the full source object size against its limits, even for a short read. The workers
+  enforce their own physical pin limits and must enable authenticated READ explicitly.
+- Set `worker_read={"preauthorize": True}` to allow `HiSparseStore.prepare_worker_reads(refs)`
+  at admission. It uses only remaining inventory capacity and returns the number attempted
+  successfully. `KVClient.prepare_worker_intervals(keys)` sends mode 3 with zero counts and
+  accepts an empty, explicitly tagged response. Budget misses can acquire grants on first read.
+- `KVClient.read_worker_intervals(intervals)` uses native authenticated packed Get, including
+  singleton ranges. The local worker initiates remote READ. Its payload still reaches the SDK
+  by local RPC. This path does not deliver directly to a GPU. Require a v1 reply echoing mode 1
+  and the exact requested byte count. An old worker or a different route must fail.
+- After reads drain, call `HiSparseStore.release_worker_reads()` or, at the lower level,
+  `KVClient.release_worker_intervals(keys)` on the same client, tenant and worker for all attempted
+  keys, including failed reads. Mode 2 sends one zero interval count per key and requires an
+  empty mode 2 acknowledgement. Retry an ambiguous retirement with the same keys before
+  reusing them. Retirement does not delete the object,
+  release logical references or invalidate already returned payload buffers.
 - `ReadLease.shm_region()` borrows a complete SDK SHM payload for a trusted local registration
   cache. Hold the lease until DMA drains and access ends, and the independent mapping guard until
   deregistration. See `TestKVClientMethods.test_hisparse_shm_region`.

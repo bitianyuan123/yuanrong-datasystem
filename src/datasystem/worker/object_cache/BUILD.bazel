@@ -180,6 +180,7 @@ ds_cc_library(
         "worker_oc_service_impl.h",
     ],
     deps = [
+        ":packed_read_cleanup",
         "//src/datasystem/common/ak_sk:ak_sk_manager",
         "//src/datasystem/common/eventloop:common_event_loop",
         "//src/datasystem/common/flags:ds_flags",
@@ -653,6 +654,7 @@ ds_cc_library(
     hdrs = [
         "packed_gather.h",
         "packed_intervals.h",
+        "packed_read_lease.h",
         "packed_multirail.h",
     ],
     deps = [
@@ -662,4 +664,10 @@ ds_cc_library(
         ":object_kv",
         "//src/datasystem/common/object_cache:shm_guard",
     ],
+)
+
+
+ds_cc_library(
+    name = "packed_read_cleanup",
+    hdrs = ["packed_read_cleanup.h"],
 )

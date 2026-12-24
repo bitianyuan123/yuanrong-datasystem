@@ -281,7 +281,7 @@ int64_t StateValueBuffer::GetSize() const
 namespace {
 using ByteInterval = std::tuple<std::string, uint64_t, uint64_t>;
 
-template <bool packed>
+template <bool packed, bool workerRead = false>
 std::pair<Status, std::vector<std::shared_ptr<StateValueBuffer>>> ReadIntervals(
     ObjectClientImpl &client, const std::vector<ByteInterval> &intervals)
 {
@@ -300,7 +300,14 @@ std::pair<Status, std::vector<std::shared_ptr<StateValueBuffer>>> ReadIntervals(
     std::vector<std::shared_ptr<StateValueBuffer>> result;
     uint64_t totalSize = 0;
     auto access = AccessRecorder::Object(AccessRecorderKey::DS_KV_CLIENT_GET);
-    auto rc = packed ? client.ReadPackedIntervals(params, buffers) : client.Read(params, buffers);
+    Status rc;
+    if constexpr (workerRead) {
+        rc = client.ReadWorkerIntervals(params, buffers);
+    } else if constexpr (packed) {
+        rc = client.ReadPackedIntervals(params, buffers);
+    } else {
+        rc = client.Read(params, buffers);
+    }
     if (rc.IsOk()) {
         result.reserve(buffers.size());
         for (auto &buffer : buffers) {
@@ -579,6 +586,11 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
              })
         .def("ReadIntervals", &ReadIntervals<false>, py::call_guard<py::gil_scoped_release>())
         .def("ReadPackedIntervals", &ReadIntervals<true>, py::call_guard<py::gil_scoped_release>())
+        .def("ReadWorkerIntervals", &ReadIntervals<true, true>, py::call_guard<py::gil_scoped_release>())
+        .def("PrepareWorkerIntervals", &ObjectClientImpl::PrepareWorkerIntervals,
+             py::call_guard<py::gil_scoped_release>())
+        .def("ReleaseWorkerIntervals", &ObjectClientImpl::ReleaseWorkerIntervals,
+             py::call_guard<py::gil_scoped_release>())
         .def("GetReadOnlyBuffers",
              [](ObjectClientImpl &client, const std::vector<std::string> &keys, uint32_t timeout_ms) {
                 TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();

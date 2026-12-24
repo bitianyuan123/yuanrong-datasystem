@@ -53,3 +53,11 @@ ds_cc_test(
         "//tests/ut:ut_common",
     ],
 )
+
+ds_cc_test(
+    name = "packed_read_mode_test",
+    srcs = ["packed_read_mode_test.cpp"],
+    deps = [
+        "//src/datasystem/client/object_cache/client_worker_api:iclient_worker_api",
+    ],
+)

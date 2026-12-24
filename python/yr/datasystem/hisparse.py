@@ -14,7 +14,7 @@ import tempfile
 import threading
 import uuid
 import weakref
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Mapping
 from concurrent.futures import CancelledError, Future
 from contextlib import ExitStack, contextmanager
@@ -1234,13 +1234,168 @@ class PrefixCandidate:
         self.close()
 
 
+class _WorkerReads:
+    """One native client's pin inventory, shared across its private scopes."""
+
+    def __init__(self, client, limits):
+        if not isinstance(limits, dict) or set(limits) - {"max_entries", "max_bytes", "preauthorize"}:
+            raise ValueError("expected worker_read bounds max_entries and max_bytes")
+        self.preauthorize = limits.get("preauthorize", False)
+        if type(self.preauthorize) is not bool:
+            raise TypeError("preauthorize must be a bool")
+        if self.preauthorize and not callable(getattr(client, "prepare_worker_intervals", None)):
+            raise RuntimeError("Worker READ preauthorization unavailable")
+        self._entries = limits.get("max_entries", 4096)
+        self._budget = limits.get("max_bytes", 256 << 20)
+        if any(type(n) is not int or n <= 0 for n in (self._entries, self._budget)):
+            raise ValueError("worker_read bounds must be positive integers")
+        if not callable(getattr(client, "supports_worker_read", None)) or client.supports_worker_read() is not True:
+            raise RuntimeError("Worker READ requires a compatible DataSystem SDK")
+        self._client = client
+        self._lock = threading.Lock()
+        self._retire_lock = threading.Lock()
+        self._sizes = OrderedDict()
+        self._active = Counter()
+        self._retiring = set()
+        self._bytes = 0
+        self._stats = Counter()
+
+    def snapshot(self):
+        with self._lock:
+            return dict(self._stats, live_keys=len(self._sizes), live_bytes=self._bytes,
+                        retiring=len(self._retiring), inflight=sum(self._active.values()))
+
+    def batches(self, items, *, full):
+        limit = min(self._budget, _PACKED_BYTES) if full else self._budget
+        entries = min(self._entries, _NATIVE_GET_LIMIT)
+        start = used = 0
+        for i, item in enumerate(items):
+            size = item.size if full else item.ref.size
+            if size > limit:
+                raise BufferError("worker READ object exceeds pin or transfer limit")
+            if i - start == entries or used + size > limit:
+                yield items[start:i]
+                start, used = i, 0
+            used += size
+        if start < len(items):
+            yield items[start:] if start else items
+
+    def prepare(self, refs):
+        sizes = {}
+        with self._lock:
+            free = self._budget - self._bytes
+            count = self._entries - len(self._sizes)
+            for ref in refs:
+                if not count or not free:
+                    break
+                if ref.key in self._sizes or ref.key in sizes or ref.size > free:
+                    continue
+                if ".m.data3." not in ref.key and ".m.data2." not in ref.key:
+                    raise ValueError("worker READ requires indexed or exact objects")
+                sizes[ref.key] = ref.size
+                count -= 1
+                free -= ref.size
+            if not sizes:
+                return 0
+            self._track(sizes, self._budget - free - self._bytes, len(sizes))
+            self._stats.update(prepare_batches=1)
+        start = perf_counter_ns()
+        try:
+            self._client.prepare_worker_intervals(list(sizes))
+            with self._lock:
+                self._stats.update(prepared_keys=len(sizes), prepare_ns=perf_counter_ns() - start)
+            return len(sizes)
+        finally:
+            self._finish(sizes)
+
+    def _track(self, sizes, growth, added):
+        for key, size in sizes.items():
+            self._sizes[key] = size
+            self._sizes.move_to_end(key)
+            self._active[key] += 1
+        self._bytes += growth
+        self._stats.update(first_touches=added)
+        self._stats["peak_bytes"] = max(self._stats["peak_bytes"], self._bytes)
+
+    def _finish(self, sizes):
+        with self._lock:
+            for key in sizes:
+                self._active[key] -= 1
+                if not self._active[key]:
+                    del self._active[key]
+
+    def _reserve(self, sizes):
+        with self._lock:
+            if self._retiring.intersection(sizes):
+                raise RuntimeError("worker key pending retirement")
+            new = [k for k in sizes if k not in self._sizes]
+            growth = sum(sizes[k] for k in new)
+            missing = len(self._sizes) + len(new) - self._entries
+            excess = self._bytes + growth - self._budget
+            if missing > 0 or excess > 0:
+                victims = []
+                for key, size in self._sizes.items():
+                    if key in sizes or key in self._active or key in self._retiring:
+                        continue
+                    victims.append(key)
+                    missing -= 1
+                    excess -= size
+                    if missing <= 0 and excess <= 0:
+                        return victims
+                raise BufferError("worker READ pin budget exhausted")
+            self._track(sizes, growth, len(new))
+            self._stats.update(calls=1, keys=len(sizes))
+            return None
+
+    def read(self, refs, requests):
+        sizes = {ref.key: ref.size for ref in refs}
+        if any(".m.data3." not in k and ".m.data2." not in k for k in sizes):
+            raise ValueError("worker READ only accepts volatile indexed or exact objects")
+        victims = self._reserve(sizes)
+        if victims:
+            with self._retire_lock:
+                victims = self._reserve(sizes)
+                if victims:
+                    self._release(victims, evict=True)
+                    if self._reserve(sizes):
+                        raise BufferError("worker READ pin capacity changed during eviction")
+        try:
+            buffers = self._client.read_worker_intervals(requests)
+            if getattr(buffers, "worker_read", None) is not True or len(buffers) != len(requests):
+                raise RuntimeError("missing worker READ confirmation")
+            with self._lock:
+                self._stats.update(confirmed=1, ranges=len(requests), data_bytes=sum(r[2] for r in requests))
+            return buffers
+        finally:
+            self._finish(sizes)
+
+    def release(self, keys=None):
+        with self._retire_lock:
+            self._release(keys, evict=False)
+
+    def _release(self, keys, *, evict):
+        with self._lock:
+            selected = list(self._sizes) if keys is None else [k for k in dict.fromkeys(keys) if k in self._sizes]
+            if not selected:
+                return
+            if self._active.keys() & set(selected):
+                raise RuntimeError("worker READ still in flight")
+            self._retiring.update(selected)
+        self._client.release_worker_intervals(selected)
+        with self._lock:
+            for key in selected:
+                self._bytes -= self._sizes.pop(key)
+            self._retiring.difference_update(selected)
+            self._stats.update(releases=1, released_keys=len(selected), evictions=len(selected) if evict else 0)
+
+
 class HiSparseStore:
     """One fixed write owner and one local reader, using the same authenticated tenant."""
 
     def __init__(self, client, window_bytes, *, owner_client=None, namespace="hisparse", durable=False, profile=False,
                  candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None, host_cache_provider=None,
                  expected_owner_id=None, sparse_chunk_bytes=None, sparse_index_max_bps=None, live_manifest_bytes=None,
-                 packed_intervals=None, integrity_mode=None, integrity_sample_bps=None):
+                 packed_intervals=None, integrity_mode=None, integrity_sample_bps=None, worker_read=None):
         if integrity_mode is None:
             integrity_mode = os.getenv("HISPARSE_INTEGRITY_MODE", "strict")
         mode = {"0": "strict", "1": "standard", "2": "sample"}.get(integrity_mode, integrity_mode)
@@ -1264,12 +1419,19 @@ class HiSparseStore:
             raise ValueError("standard/sample require volatile memory without a chunk index or index budget")
         self.sparse_chunk_bytes = sparse_chunk_bytes
         self.sparse_index_max_bps = sparse_index_max_bps
+        if worker_read is not None:
+            if (durable or rh2d_mode != "staged" or device_read_provider is not None or host_cache_provider is not None
+                    or packed_intervals is False or (mode == "strict" and not sparse_chunk_bytes)):
+                raise ValueError("worker_read requires staged volatile packed data2/data3 without an external provider")
+            packed_intervals = True
         self._reader = _interval_reader(client, packed_intervals, durable)
+        self._worker_reads = None if worker_read is None else _WorkerReads(self._reader, worker_read)
         reorder = os.getenv("HISPARSE_PACKED_REORDER", "1")
         if reorder not in ("0", "1"):
             raise ValueError("HISPARSE_PACKED_REORDER must be 0 or 1")
         self._packed_reorder = reorder == "1"
-        self._packed_singletons = getattr(self._reader, "packed_singletons", False) is True
+        self._packed_singletons = (self._worker_reads is not None
+                                   or getattr(self._reader, "packed_singletons", False) is True)
         self._ds_packed = self.packed_intervals and callable(getattr(type(self._reader), "set_packed_intervals", None))
         if self._ds_packed and mode != "strict":
             supports = getattr(self._reader, "supports_exact_packed_intervals", None)
@@ -1326,8 +1488,40 @@ class HiSparseStore:
         with self._window.lock:
             return self._window.peak
 
+    @property
+    def worker_read_enabled(self):
+        return self._worker_reads is not None
+
+    def worker_read_stats(self):
+        """Client inventory only. Physical pin hits and completed DMA belong to worker telemetry."""
+        return self._worker_reads.snapshot() if self._worker_reads is not None else {}
+
+    @property
+    def worker_preauthorize(self):
+        return self._worker_reads is not None and self._worker_reads.preauthorize
+
+    def _worker_refs(self, refs):
+        for ref in refs:
+            self._check_ref(ref)
+            yield ref
+
+    def prepare_worker_reads(self, refs):
+        """Pin an admission subset within the free budget, without transferring KV or evicting live grants."""
+        if not self.worker_preauthorize:
+            raise RuntimeError("Worker READ preauthorization not enabled")
+        return self._worker_reads.prepare(self._worker_refs(refs))
+
+    def release_worker_reads(self, refs=None):
+        """Retire selected physical pins, or the full session after draining all shared scopes."""
+        if self._worker_reads is not None:
+            keys = None if refs is None else [ref.key for ref in self._worker_refs(refs)]
+            self._worker_reads.release(keys)
+
     def profile_snapshot(self):
-        return self._profile.snapshot() if self._profile is not None else {}
+        snapshot = self._profile.snapshot() if self._profile is not None else {}
+        if self._worker_reads is not None:
+            snapshot.update({"worker_read_" + k: n for k, n in self.worker_read_stats().items()})
+        return snapshot
 
     def register_host_cache(self, slab):
         """Register an exclusively owned host allocation. Close the returned handle after all consumers drain."""
@@ -1443,6 +1637,8 @@ class HiSparseStore:
         self._delete_known(found)
 
     def _delete_known(self, keys):
+        if self._worker_reads is not None:
+            self._worker_reads.release(keys)
         if keys and self._writer.delete(keys):
             raise RuntimeError("partial object cleanup")
 
@@ -2021,7 +2217,14 @@ class HiSparseStore:
             raise
         return buffer, view
 
-    def _get_read_buffers(self, keys):
+    def _get_read_buffers(self, refs):
+        if self._worker_reads is not None:
+            start = perf_counter_ns() if self._profile else 0
+            buffers = self._worker_reads.read(refs, [(ref.key, 0, ref.size) for ref in refs])
+            if self._profile:
+                self._profile.add(read_native_calls=1, read_native_keys=len(refs), read_native_ns=perf_counter_ns() - start)
+            return buffers
+        keys = [ref.key for ref in refs]
         if not self._profile:
             return self._reader.get_read_only_buffers(keys)
         start = perf_counter_ns()
@@ -2032,7 +2235,7 @@ class HiSparseStore:
 
     def _load_read(self, ref):
         profile = self._profile
-        buffer, = self._get_read_buffers([ref.key])
+        buffer, = self._get_read_buffers([ref])
         fetched = perf_counter_ns() if profile else 0
         result = self._verified_buffer(ref, buffer)
         if profile:
@@ -2041,9 +2244,17 @@ class HiSparseStore:
         return result
 
     def _load_read_batch(self, refs, *, stats=None):
+        if self._worker_reads is None:
+            return self._load_full_batch(refs, stats)
+        results = []
+        for batch in self._worker_reads.batches(refs, full=True):
+            results.extend(self._load_full_batch(batch, stats))
+        return results
+
+    def _load_full_batch(self, refs, stats):
         profile = self._profile
         start = perf_counter_ns() if stats is not None else 0
-        buffers = self._get_read_buffers([ref.key for ref in refs])
+        buffers = self._get_read_buffers(refs)
         fetched = perf_counter_ns() if profile or stats is not None else 0
         if len(buffers) != len(refs):
             raise RuntimeError("incomplete batch read response")
@@ -2269,9 +2480,20 @@ class HiSparseStore:
         return packed, memoryview(packed).toreadonly()
 
     def _read_interval_batch(self, plans, stats, packed):
+        if self._worker_reads is None:
+            return self._load_intervals(plans, stats, packed)
+        results = []
+        for batch in self._worker_reads.batches(plans, full=False):
+            results.extend(self._load_intervals(batch, stats, packed))
+        return results
+
+    def _load_intervals(self, plans, stats, packed):
         requests = [(p.ref.key, start, length) for p in plans for start, length in p.ranges]
         start = perf_counter_ns()
-        buffers = self._reader.read_intervals(requests)
+        if self._worker_reads is not None:
+            buffers = self._worker_reads.read((p.ref for p in plans), requests)
+        else:
+            buffers = self._reader.read_intervals(requests)
         fetched = perf_counter_ns()
         if packed and not callable(getattr(buffers, "compact_view", None)):
             raise RuntimeError("missing packed interval view")
@@ -2710,6 +2932,8 @@ class _PrivateStore(HiSparseStore):
                          sparse_index_max_bps=parent.sparse_index_max_bps, live_manifest_bytes=0,
                          packed_intervals=parent.packed_intervals, integrity_mode=parent.integrity_mode,
                          integrity_sample_bps=parent.integrity_sample_bps)
+        self._worker_reads = parent._worker_reads
+        self._packed_singletons = parent._packed_singletons
         self._window = parent._window
         self._reads = parent._reads
         self._device_gather_fault = parent._device_gather_fault

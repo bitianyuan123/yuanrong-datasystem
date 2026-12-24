@@ -102,6 +102,7 @@ ds_cc_library(
     name = "iclient_worker_api",
     hdrs = [
         "iclient_worker_api.h",
+        "packed_read_mode.h",
     ],
     deps = [
         "//include/datasystem/hetero:hetero_headers",

@@ -377,6 +377,13 @@ public:
     Status ReadPackedIntervals(const std::vector<ReadParam> &intervals,
                                std::vector<Optional<Buffer>> &buffers);
 
+    Status ReadWorkerIntervals(const std::vector<ReadParam> &intervals,
+                               std::vector<Optional<Buffer>> &buffers);
+
+    Status PrepareWorkerIntervals(const std::vector<std::string> &keys);
+
+    Status ReleaseWorkerIntervals(const std::vector<std::string> &keys);
+
     /**
      * @brief Delete the given objects.
      * @param[in] objectKeys The vector of the object key.
@@ -745,6 +752,9 @@ public:
     std::string GetTransportType() const;
 
 private:
+    Status ReadPackedBatch(const std::vector<ReadParam> &intervals, std::vector<Optional<Buffer>> &buffers,
+                           PackedReadMode mode, const std::vector<std::string> &controlKeys = {});
+
     friend Buffer;
     friend DeviceBuffer;
     friend ClientDeviceObjectManager;

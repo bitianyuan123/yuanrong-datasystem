@@ -164,6 +164,24 @@
   - `src/datasystem/worker/hash_ring/*`
   - `src/datasystem/worker/cluster_manager/*`
 
+## Worker-to-worker physical read leases
+
+- Keep `hisparse_worker_read_lease_bytes=0` unless both workers run the same extension, have
+  system authentication configured and use registered URMA arenas. Each worker enforces its
+  own byte and entry limits. Only trusted workers may consume raw arena descriptors.
+- The Get service keeps the ordinary packed path for mode 0. Mode 3 preauthorizes eligible
+  immutable, volatile data2/data3 keys. Mode 1 reads disjoint spans into worker-owned DRAM.
+  Mode 2 retires pins. Neither control operation carries payloads or changes the object directory.
+- A reader identifies a grant by client and tenant-qualified key, validates the peer generation
+  on submission and returns bytes only after completion. The owner validates membership, version,
+  physical bounds and request identity. Source storage must survive retries and all DMA.
+- `RefreshMeta` schedules disconnected client cleanup. Never reuse a region on timeout alone.
+  If the reader worker dies, stop traffic and prove transport quiescence before disposing of
+  orphaned pins. A TTL or a directory miss does not establish that proof.
+- Verify `packed_read_mode_test`, `packed_read_cleanup_test` and `packed_read_lease_test`.
+  On hardware exercise two keys, preauthorization without data, wrong generations,
+  response loss, repeated release and exact bytes without adding a client replica.
+
 ## Fast Verification
 
 - Build worker and tests:

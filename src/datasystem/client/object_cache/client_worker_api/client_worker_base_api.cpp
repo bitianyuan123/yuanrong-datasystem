@@ -372,11 +372,16 @@ Status ClientWorkerBaseApi::PreGet(const GetParam &getParam, int64_t subTimeoutM
         Validator::IsInNonNegativeInt32(subTimeoutMs), K_INVALID,
         FormatString("subTimeoutMs %lld is out of range, which should be between[%d, %d]", subTimeoutMs, 0, INT32_MAX));
     const bool packed = getParam.packedIntervals || readParams.size() > objectKeys.size();
+    const bool control = PackedReadControl(getParam.packedReadMode);
+    CHECK_FAIL_RETURN_STATUS(PackedReadRequestAllowed(getParam.packedReadMode, getParam.packedIntervals,
+                                                      !readParams.empty()),
+                             K_INVALID, "Invalid Worker READ operation");
     CHECK_FAIL_RETURN_STATUS(readParams.empty() || readParams.size() >= objectKeys.size(), K_INVALID,
                              "Missing interval for object");
     if (packed) {
         CHECK_FAIL_RETURN_STATUS(!getParam.isRH2DSupported && !getParam.ubPreAllocHandle && subTimeoutMs == 0,
                                  K_INVALID, "Packed intervals require an immediate payload Get");
+        req.set_packed_read_mode(static_cast<uint32_t>(getParam.packedReadMode));
         req.mutable_read_interval_counts()->Reserve(static_cast<int>(objectKeys.size()));
     }
     req.mutable_object_keys()->Reserve(static_cast<int>(objectKeys.size()));
@@ -392,7 +397,7 @@ Status ClientWorkerBaseApi::PreGet(const GetParam &getParam, int64_t subTimeoutM
             while (index < readParams.size() && readParams[index].key == key) {
                 ++index;
             }
-            CHECK_FAIL_RETURN_STATUS(index > start, K_INVALID, "Missing packed intervals for object");
+            CHECK_FAIL_RETURN_STATUS(control || index > start, K_INVALID, "Missing packed intervals for object");
             req.add_read_interval_counts(static_cast<uint32_t>(index - start));
         }
     }

@@ -99,6 +99,9 @@ public:
      */
     void SetHardFreeMemory();
 
+    // A distributed slice retains its entire parent allocation.
+    const ShmUnit &GetBackingAllocation() const;
+
 private:
     friend class ShmOwner;
 
@@ -133,6 +136,11 @@ private:
 
     std::atomic<uint64_t> cursor_{ 0 };
 };
+
+inline const ShmUnit &ShmUnit::GetBackingAllocation() const
+{
+    return shmOwner_ ? static_cast<const ShmUnit &>(*shmOwner_) : *this;
+}
 
 /**
  * @brief Helper function to align size to 4 bits ceiling.

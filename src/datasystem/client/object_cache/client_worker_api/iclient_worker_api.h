@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "datasystem/client/object_cache/client_worker_api/packed_read_mode.h"
 #include "datasystem/client/client_worker_common_api.h"
 #include "datasystem/client/listen_worker.h"
 #include "datasystem/client/mmap_manager.h"
@@ -98,6 +99,7 @@ struct GetParam {
     AccessTransportKind *actualTransportKind = nullptr;  // Actual request transport after UB/TCP resolution.
     const void *ubPreAllocHandle = nullptr;  // Pre-allocated UB handle (type-erased, non-owning).
     bool packedIntervals = false;
+    PackedReadMode packedReadMode = PackedReadMode::ORDINARY;
 };
 
 struct PiplnRh2dParam {

@@ -180,6 +180,8 @@ message GetReqPb {
 
   // One entry per unique key. Offsets and sizes are flat and grouped by key.
   repeated uint32 read_interval_counts = 40;
+  // 0 = ordinary packed Get, 1 = strict Worker READ, 2 = retire, 3 = preauthorize without payload.
+  uint32 packed_read_mode = 44;
 
   // put to the end, the previous data is used to generate AK and SK signatures.
   uint64 timestamp = 100;
@@ -224,6 +226,8 @@ message GetRspPb {
   repeated uint32 latency_phase_us = 20;
   uint32 latency_tick_dropped_count = 21; // Stores total dropped tick+phase count. See FormatLatencySummary for breakdown.
   uint32 read_interval_version = 40;
+  uint32 packed_read_mode = 44;
+  uint64 packed_read_bytes = 45;
 }
 
 message DecreaseReferenceRequest {

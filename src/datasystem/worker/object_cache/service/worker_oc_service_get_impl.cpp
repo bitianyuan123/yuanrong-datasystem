@@ -18,6 +18,8 @@
  * Description: Defines the worker service Get process.
  */
 #include "datasystem/worker/object_cache/packed_intervals.h"
+#include "datasystem/worker/object_cache/service/worker_oc_service_read_lease.h"
+#include "datasystem/worker/client_manager/client_manager.h"
 #include "datasystem/worker/object_cache/service/worker_oc_service_get_impl.h"
 #include "datasystem/worker/object_cache/interval_owner_hints.h"
 
@@ -87,6 +89,8 @@ DS_DECLARE_bool(oc_io_from_l2cache_need_metadata);
 DS_DECLARE_bool(authorization_enable);
 DS_DECLARE_bool(enable_data_replication);
 DS_DECLARE_uint32(data_migrate_rate_limit_mb);
+DS_DEFINE_uint64(hisparse_worker_read_lease_bytes, 0, "Per Worker physical READ lease budget per role, 0 disables.");
+DS_DEFINE_uint32(hisparse_worker_read_lease_entries, 4096, "Maximum retained READ leases per Worker role.");
 DS_DEFINE_uint32(hisparse_owner_hint_entries, 0, "Indexed memory object owner slots per Get service, 0 disables.");
 DS_DEFINE_uint32(hisparse_owner_hint_ways, 4, "Owner hints per set (1..4), 1 restores direct mapping.");
 DS_DEFINE_uint32(hisparse_owner_hint_ttl_ms, 10000, "Fixed lifetime of owner hints, at most 60000 ms.");
@@ -123,6 +127,9 @@ WorkerOcServiceGetImpl::WorkerOcServiceGetImpl(WorkerOcServiceCrudParam &initPar
       localAddress_(std::move(localAddress)),
       rateController_(std::move(rateController))
 {
+    if (FLAGS_hisparse_worker_read_lease_bytes) {
+        readConsumer_ = std::make_shared<packed::ReadConsumer>();
+    }
     if (FLAGS_hisparse_owner_hint_entries && FLAGS_hisparse_owner_hint_ttl_ms) {
         ownerHints_ = std::make_shared<IntervalOwnerTable>(FLAGS_hisparse_owner_hint_entries,
                                                           FLAGS_hisparse_owner_hint_ttl_ms,
@@ -239,6 +246,49 @@ Status WorkerOcServiceGetImpl::GetPacked(const GetReqPb &req, const std::string 
                                  && Validator::IsBatchSizeUnderLimit(req.object_keys_size()),
                              K_NOT_SUPPORTED, "Packed reads require an immediate memory-only Get");
     auto keys = TenantAuthManager::ConstructNamespaceUriWithTenantId(tenantId, req.object_keys());
+    const bool leased = req.packed_read_mode() != 0;
+    if (leased) {
+        CHECK_FAIL_RETURN_STATUS(req.packed_read_mode() <= packed::PREPARE_READ && !req.client_id().empty()
+                                     && readConsumer_ && IsUrmaEnabled() && IsRegisterWholeArenaEnabled(),
+                                 K_NOT_SUPPORTED, "Worker read leases require registered Worker arenas");
+        CHECK_FAIL_RETURN_STATUS(readConsumer_->Enter(req.client_id(), keys), K_TRY_AGAIN, "Worker read lease busy");
+    }
+    Raii leave([&] {
+        if (leased) {
+            readConsumer_->Leave(req.client_id(), keys);
+        }
+    });
+    if (leased) {
+        auto client = worker::ClientManager::Instance().GetClientInfo(ClientKey::Intern(req.client_id()));
+        CHECK_FAIL_RETURN_STATUS(client, K_NOT_AUTHORIZED, "Worker READ session disconnected");
+    }
+    if (req.packed_read_mode() == packed::RELEASE_READ || req.packed_read_mode() == packed::PREPARE_READ) {
+        if (req.packed_read_mode() == packed::RELEASE_READ) {
+            RETURN_IF_NOT_OK(RetirePacked(req, keys));
+        } else {
+            CHECK_FAIL_RETURN_STATUS(!req.read_offset_list_size() && !req.read_size_list_size() && !keys.empty()
+                                         && req.read_interval_counts_size() == req.object_keys_size(),
+                                     K_INVALID, "Invalid Worker READ preparation");
+            std::vector<packed::Group> plans;
+            std::unordered_set<std::string_view> names;
+            for (int i = 0; i < req.object_keys_size(); ++i) {
+                const uint64_t bytes = IndexedMemorySize(keys[i]);
+                CHECK_FAIL_RETURN_STATUS(!req.read_interval_counts(i) && bytes && names.insert(keys[i]).second,
+                                         K_INVALID, "Invalid Worker READ preparation key");
+                plans.push_back({ 0, 0, 0, bytes });
+            }
+            std::vector<RpcMessage> ignored(keys.size());
+            RETURN_IF_NOT_OK(LoadPacked(req, keys, plans, ignored, true));
+        }
+        GetRspPb rsp;
+        rsp.set_read_interval_version(packed::VERSION);
+        rsp.set_packed_read_mode(req.packed_read_mode());
+        std::vector<RpcMessage> empty;
+        RETURN_IF_NOT_OK(api->Write(rsp));
+        RETURN_IF_NOT_OK(api->SendPayload(empty));
+        api->SetRequestComplete();
+        return Status::OK();
+    }
     std::vector<packed::Group> groups;
     RETURN_IF_NOT_OK(packed::Validate(req.object_keys_size(), req.read_interval_counts(), req.read_offset_list(),
                                       req.read_size_list(), [&](int i) -> const std::string & { return keys[i]; },
@@ -247,6 +297,14 @@ Status WorkerOcServiceGetImpl::GetPacked(const GetReqPb &req, const std::string 
     RETURN_IF_NOT_OK(LoadPacked(req, keys, groups, output, true));
     GetRspPb rsp;
     rsp.set_read_interval_version(packed::VERSION);
+    if (leased) {
+        uint64_t bytes = 0;
+        for (const auto &group : groups) {
+            bytes += group.bytes;
+        }
+        rsp.set_packed_read_mode(packed::ACQUIRE_READ);
+        rsp.set_packed_read_bytes(bytes);
+    }
     rsp.mutable_payload_info()->Reserve(req.object_keys_size());
     for (int i = 0; i < req.object_keys_size(); ++i) {
         auto *item = rsp.add_payload_info();
@@ -288,10 +346,21 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
             continue;
         }
         const auto started = timestamp();
+        if (req.packed_read_mode()) {
+            auto grant = readConsumer_->Find({ req.client_id(), keys[i] });
+            if (grant) {
+                CHECK_FAIL_RETURN_STATUS(grant->state == packed::ReadState::READY, K_TRY_AGAIN,
+                                         "Worker read lease requires explicit release");
+                directory[i].info = grant->snapshot;
+                ++hits;
+                continue;
+            }
+        }
         if (auto entry = objectTable_->FindIfPresent(keys[i])) {
             packed::Source src;
             auto rc = packed::Pin(entry, groups[i], 0, ShmEnable(), src);
             if (rc.IsOk()) {
+                CHECK_FAIL_RETURN_STATUS(!req.packed_read_mode(), K_NOT_SUPPORTED, "Worker READ requires remote data");
                 RETURN_IF_NOT_OK(packed::Copy(src, groups[i], req.read_offset_list(), req.read_size_list(), output[i]));
                 localNs += timestamp() - started;
                 continue;
@@ -339,7 +408,8 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
     const auto local = (hits || !cold.empty()) ? localAddress_.ToString() : std::string{};
     for (int i = 0; i < req.object_keys_size(); ++i) {
         if (!directory[i].info) {
-            CHECK_FAIL_RETURN_STATUS(output[i].Size() == groups[i].bytes, K_NOT_FOUND, "Packed source unavailable");
+            CHECK_FAIL_RETURN_STATUS(groups[i].bytes && output[i].Size() == groups[i].bytes,
+                                     K_NOT_FOUND, "Packed source unavailable");
             continue;
         }
         const auto &info = *directory[i].info;
@@ -391,7 +461,17 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
         std::vector<RpcMessage> payload;
         bool rejected = false;
         const auto started = timestamp();
-        auto rc = FetchPacked(address, batch, payload, rejected);
+        Status rc;
+        if (req.packed_read_mode()) {
+            std::vector<packed::Snapshot> metadata;
+            metadata.reserve(indices.size());
+            for (int i : indices) {
+                metadata.emplace_back(directory[i].info);
+            }
+            rc = FetchLeased(req.client_id(), address, batch, metadata, payload, rejected);
+        } else {
+            rc = FetchPacked(address, batch, payload, rejected);
+        }
         if (trace) {
             const auto elapsed = timestamp() - started;
             LOG(INFO) << "HiSparse packed fetch keys=" << indices.size() << " ranges=" << ranges
@@ -415,7 +495,9 @@ Status WorkerOcServiceGetImpl::LoadPacked(const GetReqPb &req, const std::vector
         }
         size_t part = 0;
         for (int i : indices) {
-            output[i] = std::move(payload[part++]);
+            if (req.packed_read_mode() != packed::PREPARE_READ) {
+                output[i] = std::move(payload[part++]);
+            }
             if (ownerHints_ && !directory[i].hinted) {
                 ownerHints_->Remember(directory[i].info);
             }
@@ -493,7 +575,7 @@ Status WorkerOcServiceGetImpl::Get(std::shared_ptr<ServerUnaryWriterReader<GetRs
     CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(Validator::IsInNonNegativeInt32(subTimeout), K_RUNTIME_ERROR,
                                          "SubTimeout is out of range.");
 
-    if (req.read_interval_counts_size()) {
+    if (req.read_interval_counts_size() || req.packed_read_mode()) {
         if (!serverApi->EnableMsgQ()) {
             auto rc = GetPacked(req, tenantId, serverApi);
             request->RecordPackedAccess(req, rc);

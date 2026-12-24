@@ -12,6 +12,12 @@ ds_cc_test(
 )
 
 ds_cc_test(
+    name = "packed_read_lease_test",
+    srcs = ["object_cache/packed_read_lease_test.cpp"],
+    deps = ["//src/datasystem/worker/object_cache:packed_intervals"],
+)
+
+ds_cc_test(
     name = "packed_intervals_test",
     srcs = ["object_cache/packed_intervals_test.cpp"],
     deps = [
@@ -417,5 +423,14 @@ test_suite(
         "worker_oc_spill_eviction_test",
         "worker_oc_spill_test",
         "worker_worker_oc_api_test",
+    ],
+)
+
+ds_cc_test(
+    name = "packed_read_cleanup_test",
+    srcs = ["object_cache/packed_read_cleanup_test.cpp"],
+    deps = [
+        "//src/datasystem/worker/object_cache:packed_intervals",
+        "//src/datasystem/worker/object_cache:packed_read_cleanup",
     ],
 )
