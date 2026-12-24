@@ -36,6 +36,7 @@ ds_cc_library(
     ],
     deps=[
         ":fast_transport_base_header",
+        ":packed_rails",
         ":urma_send_lane",
         "//src/datasystem/common/log:common_log",
         "//src/datasystem/common/shared_memory:common_shared_memory",

@@ -40,11 +40,12 @@
 
 namespace datasystem {
 
+// Borrowed from a locked Session. Build and submit synchronously before releasing the lock.
 struct NativeReadSpan {
-    UrmaRemoteAddrPb remote;
+    const UrmaRemoteAddrPb &remote;
     uint64_t offset;
     uint64_t length;
-    std::string instanceId;
+    const std::string &instanceId;
 };
 
 // The caller owns both leases. On error, retain both if stats.drained is false.

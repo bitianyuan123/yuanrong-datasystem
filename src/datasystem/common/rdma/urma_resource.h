@@ -43,6 +43,7 @@
 #include <ub/umdk/urma/urma_ubagg.h>
 #endif
 
+#include "datasystem/common/rdma/native_read_plan.h"
 #include "datasystem/common/rdma/rdma_util.h"
 #include "datasystem/common/rdma/urma_info.h"
 #include "datasystem/common/rdma/urma_send_lane.h"
@@ -100,6 +101,19 @@ class UrmaEvent : public Event {
 public:
     static constexpr int FAILURE_LOG_RATE = 100;
     enum class OperationType : uint8_t { UNKNOWN = 0, READ = 1, WRITE = 2 };
+
+    void AttachReadGroup(const std::shared_ptr<urma_read::CompletionGroup<Event>> &group, size_t index)
+    {
+        readGroup_ = group;
+        readIndex_ = index;
+    }
+
+    void CompleteReadGroup()
+    {
+        if (readGroup_) {
+            readGroup_->Complete(readIndex_, IsFailed());
+        }
+    }
     enum class CompletionDisposition : uint8_t {
         WAKE_WAITER,
         RETAINED_TIMEOUT,
@@ -386,6 +400,9 @@ public:
     }
 
 private:
+    std::shared_ptr<urma_read::CompletionGroup<Event>> readGroup_;
+    size_t readIndex_ = 0;
+
     enum class Lifecycle : uint8_t { WAITING, TIMED_OUT_RETAINED, TIMED_OUT_DISCARD, COMPLETED };
 
     void MarkTimedOutLocked(const std::function<void()> &onRetainedTimeout)

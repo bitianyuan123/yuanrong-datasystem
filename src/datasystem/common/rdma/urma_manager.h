@@ -908,7 +908,8 @@ private:
                        std::atomic<int> *srcChipInflightCounter = nullptr,
                        std::shared_ptr<EventWaiter> waiter = nullptr, std::shared_ptr<UrmaEvent> *event = nullptr,
                        std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt,
-                       bool observeGatherInflightDrain = false);
+                       bool observeGatherInflightDrain = false, const urma_read::Submitted *batch = nullptr,
+                       size_t index = 0);
     struct UrmaWriteArgs {
         std::shared_ptr<UrmaConnection> connection;
         std::shared_ptr<EventWaiter> waiter;

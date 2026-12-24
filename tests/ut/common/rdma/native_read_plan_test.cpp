@@ -12,6 +12,8 @@
  */
 
 #include <gtest/gtest.h>
+#include <future>
+#include <thread>
 #include "datasystem/common/rdma/native_read_plan.h"
 
 namespace datasystem::urma_read {
@@ -101,6 +103,7 @@ TEST(NativeReadPlan, TwoRailsOutOfOrderManyChains)
         ++stats.posts;
         out.count = n;
         for (size_t j = 0; j < n; ++j) {
+            out.bytes += list[j].size;
             out.keys[j] = list[j].destination;
             EXPECT_EQ(list[j].source - 1044, list[j].destination - 2048);
             for (size_t k = 0; k < list[j].size; ++k) {
@@ -138,6 +141,7 @@ TEST(NativeReadPlan, RejectSuffixDrainAllSubmittedAndQuarantineTimeout)
         auto post = [&](size_t rail, const Piece *, size_t n, Submitted &out) {
             ++stats.posts;
             out.count = rail == 1 ? 2u : n;
+            out.bytes = out.count;
             return Result{ rail == 0 };
         };
         size_t waits = 0;
@@ -166,9 +170,12 @@ TEST(NativeReadPlan, SplitSmallBatchAndVaryDoorbellSize)
     EXPECT_EQ(plan.rails[0].front().destination, 5050u);
     for (size_t depth : { 1, 7, 32 }) {
         NativeReadStats stats;
-        auto post = [&](size_t, const Piece *, size_t n, Submitted &out) {
+        auto post = [&](size_t, const Piece *list, size_t n, Submitted &out) {
             ++stats.posts;
             out.count = n;
+            for (size_t i = 0; i < n; ++i) {
+                out.bytes += list[i].size;
+            }
             return Result{};
         };
         auto wait = [](size_t, const Submitted &out, uint64_t &completed) {
@@ -179,6 +186,107 @@ TEST(NativeReadPlan, SplitSmallBatchAndVaryDoorbellSize)
         EXPECT_EQ(stats.wrs, 26u);
         EXPECT_EQ(stats.bytes, 100u);
         EXPECT_EQ(stats.posts, 2 * ((13 + depth - 1) / depth));
+    }
+}
+
+struct MockSignal {
+    explicit MockSignal(int) {}
+    static inline int notifications = 0;
+    void NotifyAll() { ++notifications; }
+    Result WaitFor(std::chrono::milliseconds) { return { false }; }
+};
+
+TEST(NativeReadPlan, CqeMaskToleratesReorderingButRejectsLossAndFailedWr)
+{
+    MockSignal::notifications = 0;
+    CompletionGroup<MockSignal> group(CHAIN);
+    for (size_t i = CHAIN; i > 1; --i) {
+        group.Complete(i - 1, false);
+    }
+    group.Complete(31, false);
+    EXPECT_FALSE(group.Success(CHAIN, 0));
+    EXPECT_EQ(MockSignal::notifications, 0);
+    group.Complete(0, false);
+    EXPECT_TRUE(group.Success(CHAIN, 0));
+    EXPECT_FALSE(group.Success(CHAIN - 1, 0));
+    EXPECT_EQ(MockSignal::notifications, 1);
+    CompletionGroup<MockSignal> errors(CHAIN);
+    for (size_t i = 0; i < CHAIN; ++i) {
+        errors.Complete(i, i == CHAIN - 1);
+    }
+    EXPECT_FALSE(errors.Success(CHAIN, 1));
+    EXPECT_EQ(MockSignal::notifications, 2);
+}
+
+struct AsyncSignal {
+    explicit AsyncSignal(int) {}
+    void NotifyAll() { ready.set_value(); }
+    Result WaitFor(std::chrono::milliseconds timeout)
+    {
+        return { ready.get_future().wait_for(timeout) == std::future_status::ready };
+    }
+    std::promise<void> ready;
+};
+
+TEST(NativeReadPlan, WaitOnceForConcurrentCompletions)
+{
+    CompletionGroup<AsyncSignal> group(CHAIN);
+    auto poll = [&](size_t first) {
+        for (size_t i = first; i < CHAIN; i += 2) {
+            group.Complete(i, false);
+        }
+    };
+    std::thread even(poll, 0);
+    std::thread odd(poll, 1);
+    EXPECT_TRUE(group.Success(CHAIN, 5000));
+    even.join();
+    odd.join();
+    EXPECT_TRUE(group.Success(CHAIN, 0));
+}
+
+TEST(NativeReadPlan, ReadScatterOnlyFoldsContiguousSourceWithinRegisteredSegment)
+{
+    Piece items[] = { { 100, 200, 9000, 8 }, { 100, 208, 7300, 12 }, { 100, 220, 7500, 4 },
+                      { 100, 225, 9980, 8 } };
+    EXPECT_EQ(ScatterCount(items, 4, 6, 32), 3u);
+    EXPECT_EQ(ScatterCount(items, 4, 2, 32), 2u);
+    EXPECT_EQ(ScatterCount(items, 4, 6, 20), 2u);
+    EXPECT_EQ(ScatterCount(items, 4, 1, 20), 1u);
+    items[1].segment = 208;
+    EXPECT_EQ(ScatterCount(items, 4, 6, 32), 1u);
+}
+
+TEST(NativeReadPlan, PipelineDrainsPreviousChainsAfterPartialPost)
+{
+    Plan plan;
+    for (size_t rail = 0; rail < 2; ++rail) {
+        ASSERT_TRUE(plan.Add(rail, 100, 100, 900 + rail * 100, 80, 1));
+    }
+    for (bool failed : { false, true }) {
+        NativeReadStats stats;
+        size_t waits = 0;
+        auto post = [&](size_t rail, const Piece *, size_t n, Submitted &out) {
+            ++stats.posts;
+            EXPECT_EQ(rail, (stats.posts - 1) % 2);
+            bool reject = failed && stats.posts == 4;
+            out.count = reject ? 3u : n;
+            out.bytes = out.count;
+            out.dstSges = out.count;
+            return Result{ !reject };
+        };
+        auto wait = [&](size_t rail, const Submitted &out, uint64_t &completed) {
+            EXPECT_EQ(rail, waits % 2);
+            EXPECT_GE(stats.posts, 4u);
+            ++waits;
+            completed += out.count;
+            return Result{};
+        };
+        EXPECT_EQ(Execute<Result>(plan, stats, post, wait, 16, 3).IsError(), failed);
+        EXPECT_EQ(waits, failed ? 4u : 10u);
+        EXPECT_EQ(stats.bytes, failed ? 51u : 160u);
+        EXPECT_EQ(stats.dstSges, stats.bytes);
+        EXPECT_EQ(stats.completed, stats.wrs);
+        EXPECT_TRUE(stats.drained);
     }
 }
 

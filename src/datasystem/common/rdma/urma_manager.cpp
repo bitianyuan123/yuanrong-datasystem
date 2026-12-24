@@ -1387,6 +1387,7 @@ Status UrmaManager::CheckAndNotify(const UrmaWriteTrace &pollTrace)
             // Business completion is independent from lane/WR accounting, which was already
             // settled by local_id while classifying this CQE.
             const auto disposition = event->NotifyAllAndGetDisposition();
+            event->CompleteReadGroup();
             const bool retainedTimeout = disposition == UrmaEvent::CompletionDisposition::RETAINED_TIMEOUT;
             const bool retained = retainedTimeout && ConsumeRetainedTimeoutEvent(requestId);
             if (retainedTimeout || disposition == UrmaEvent::CompletionDisposition::DISCARDED_TIMEOUT) {
@@ -1572,7 +1573,7 @@ Status UrmaManager::CreateEvent(uint64_t requestId, const std::shared_ptr<UrmaCo
                                 std::atomic<int> *srcChipInflightCounter,
                                 std::shared_ptr<EventWaiter> waiter, std::shared_ptr<UrmaEvent> *event,
                                 std::optional<UrmaLateCompletionContext> lateCompletionContext,
-                                bool observeGatherInflightDrain)
+                                bool observeGatherInflightDrain, const urma_read::Submitted *batch, size_t index)
 {
     CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(laneLease != nullptr, K_RUNTIME_ERROR, "URMA send lane lease is null");
     auto jetty = laneLease->GetJetty();
@@ -1598,6 +1599,9 @@ Status UrmaManager::CreateEvent(uint64_t requestId, const std::shared_ptr<UrmaCo
                                                           operationType, srcChipInflightCounter, std::move(waiter),
                                                           std::move(lateCompletionContext),
                                                           observeGatherInflightDrain);
+        if (batch && batch->group) {
+            mapAccessor->second->AttachReadGroup(batch->group, index);
+        }
         if (event != nullptr) {
             *event = mapAccessor->second;
         }
@@ -3195,10 +3199,19 @@ struct ReadWork {
     std::array<urma_sge_t, urma_read::CHAIN> sources{};
     std::array<urma_sge_t, urma_read::CHAIN> destinations{};
     std::array<urma_jfs_wr_t, urma_read::CHAIN> wrs{};
+    size_t numWr = 0;
 
     Status Prepare(const urma_read::Piece *pieces, size_t count, const UrmaConnection &connection,
-                   urma_target_seg_t *local)
+                   urma_target_seg_t *local, size_t dstSgeLimit, uint64_t maxBytes)
     {
+        std::array<urma_read::Piece, urma_read::CHAIN> sorted;
+        if (dstSgeLimit > 1 && count > 1) {
+            std::copy_n(pieces, count, sorted.begin());
+            std::sort(sorted.begin(), sorted.begin() + count, [](const auto &a, const auto &b) {
+                return a.segment == b.segment ? a.source < b.source : a.segment < b.segment;
+            });
+            pieces = sorted.data();
+        }
         UrmaRemoteSegmentMap::const_accessor current;
         urma_target_seg_t *remote = nullptr;
         for (size_t i = 0; i < count; ++i) {
@@ -3223,12 +3236,19 @@ struct ReadWork {
             destinations[i].addr = piece.destination;
             destinations[i].len = piece.size;
             destinations[i].tseg = local;
-            auto &wr = wrs[i];
+        }
+        for (size_t i = 0; i < count;) {
+            const auto n = urma_read::ScatterCount(pieces + i, count - i, dstSgeLimit, maxBytes);
+            for (size_t j = 1; j < n; ++j) {
+                sources[i].len += pieces[i + j].size;
+            }
+            auto &wr = wrs[numWr++];
             wr.opcode = URMA_OPC_READ;
             wr.flag.bs.complete_enable = 1;
             wr.rw.src = { .sge = &sources[i], .num_sge = 1 };
-            wr.rw.dst = { .sge = &destinations[i], .num_sge = 1 };
-            wr.next = i + 1 == count ? nullptr : &wrs[i + 1];
+            wr.rw.dst = { .sge = &destinations[i], .num_sge = static_cast<uint32_t>(n) };
+            i += n;
+            wr.next = i == count ? nullptr : &wrs[numWr];
         }
         return Status::OK();
     }
@@ -3271,12 +3291,23 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     found.release();
     lock.unlock();
     UrmaLocalSegmentMap::const_accessor segment;
-    RETURN_IF_NOT_OK(GetOrRegisterSegment(peer.localBase, peer.localSize, segment));
+    if (peer.requireRegistered) {
+        std::shared_lock<std::shared_timed_mutex> localLock(localMapMutex_);
+        CHECK_FAIL_RETURN_STATUS(localSegmentMap_->find(segment, peer.localBase), K_NOT_SUPPORTED,
+                                 "Native READ destination is not pre-registered on this rail");
+    } else {
+        RETURN_IF_NOT_OK(GetOrRegisterSegment(peer.localBase, peer.localSize, segment));
+    }
     CHECK_FAIL_RETURN_STATUS(segment->second && segment->second->Raw()
                                  && segment->second->Raw()->seg.ubva.va == peer.localBase,
                              K_INVALID, "Missing native READ destination");
     ReadWork work;
-    RETURN_IF_NOT_OK(work.Prepare(pieces, count, *connection, segment->second->Raw()));
+    RETURN_IF_NOT_OK(work.Prepare(pieces, count, *connection, segment->second->Raw(), peer.dstSgeLimit,
+                                  std::min<uint64_t>(MaxNativeReadBytes(), UINT32_MAX)));
+    count = work.numWr;
+    if (peer.groupWait && count > 1) {
+        out.group = std::make_shared<urma_read::CompletionGroup<Event>>(count);
+    }
     std::shared_ptr<UrmaJetty> jetty;
     urma_target_jetty_t *target = nullptr;
     RETURN_IF_NOT_OK(AcquireSendLaneFromConnection(connection, jetty, target));
@@ -3294,6 +3325,12 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     auto *raw = permit.Raw();
     CHECK_FAIL_RETURN_STATUS(target && raw,
                              K_URMA_ERROR, "Missing native READ endpoint");
+#ifndef USE_URMA_MOCK
+    CHECK_FAIL_RETURN_STATUS(peer.dstSgeLimit == 1 || peer.dstSgeLimit <= raw->jetty_cfg.jfs_cfg.max_sge,
+                             K_NOT_SUPPORTED, "Native READ scatter exceeds the jetty SGE limit");
+#else
+    CHECK_FAIL_RETURN_STATUS(peer.dstSgeLimit == 1, K_NOT_SUPPORTED, "Mock READ does not support scatter");
+#endif
     size_t created = 0;
     Raii cancel([&] {
         for (size_t i = out.count; i < created; ++i) {
@@ -3305,8 +3342,9 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
         auto &wr = work.wrs[created];
         wr.tjetty = target;
         wr.user_ctx = GenerateReqId();
-        RETURN_IF_NOT_OK(CreateEvent(wr.user_ctx, connection, lease, peer.address, pieces[created].size,
-                                     UrmaEvent::OperationType::READ));
+        RETURN_IF_NOT_OK(CreateEvent(wr.user_ctx, connection, lease, peer.address, wr.rw.src.sge->len,
+                                     UrmaEvent::OperationType::READ, nullptr, nullptr, nullptr, std::nullopt,
+                                     false, &out, created));
         lease->AddWr();
         out.keys[created] = wr.user_ctx;
     }
@@ -3314,6 +3352,10 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     ++posts;
     const auto code = ds_urma_post_jetty_send_wr(raw, work.wrs.data(), &bad);
     out.count = urma_read::Accepted(work.wrs.data(), count, bad, code == URMA_SUCCESS);
+    for (size_t i = 0; i < out.count; ++i) {
+        out.bytes += work.wrs[i].rw.src.sge->len;
+        out.dstSges += work.wrs[i].rw.dst.num_sge;
+    }
     CHECK_FAIL_RETURN_STATUS(code == URMA_SUCCESS && !bad, K_URMA_ERROR, "Native READ chain post failed");
     return Status::OK();
 }
@@ -3321,6 +3363,14 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
 Status UrmaManager::WaitNativeReads(const urma_read::Submitted &submitted, const std::function<int64_t()> &remainingMs,
                                     uint64_t &completed)
 {
+    if (submitted.group && submitted.group->Success(submitted.count, remainingMs())) {
+        for (size_t i = 0; i < submitted.count; ++i) {
+            DeleteEvent(submitted.keys[i]);
+        }
+        completed += submitted.count;
+        return Status::OK();
+    }
+    // Partial posts, failed CQEs and timeouts must retain the per-WR cleanup and diagnostics.
     Status result;
     UrmaSequentialWaitContext context;
     for (size_t i = 0; i < submitted.count; ++i) {

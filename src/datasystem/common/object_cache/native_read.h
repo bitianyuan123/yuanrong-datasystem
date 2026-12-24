@@ -122,6 +122,11 @@ struct Session {
         counters["rails"] = std::max(counters["rails"], stats.rails());
         counters["bind_ns"] += stats.bind_ns();
         counters["read_ns"] += stats.read_ns();
+        counters["intervals"] += stats.intervals();
+        counters["completion_groups"] += stats.completion_groups();
+        counters["dst_sges"] += stats.dst_sges();
+        counters["post_ns"] += stats.post_ns();
+        counters["wait_ns"] += stats.wait_ns();
         ++counters["batches"];
     }
 };
@@ -145,9 +150,13 @@ Status Execute(Session &state, const Ranges &ranges, Key key, Offset offset, Len
     std::vector<NativeReadSpan> spans;
     spans.reserve(ranges.size());
     uint64_t total = 0;
+    auto it = state.bindings.end();
     for (const auto &row : ranges) {
-        auto it = state.bindings.find(key(row));
-        CHECK_FAIL_RETURN_STATUS(it != state.bindings.end(), K_NOT_FOUND, "Missing native read grant");
+        const auto &name = key(row);
+        if (it == state.bindings.end() || it->first != name) {
+            it = state.bindings.find(name);
+            CHECK_FAIL_RETURN_STATUS(it != state.bindings.end(), K_NOT_FOUND, "Missing native read grant");
+        }
         const auto &grant = it->second;
         const auto off = offset(row);
         const auto len = length(row);
@@ -168,6 +177,11 @@ Status Execute(Session &state, const Ranges &ranges, Key key, Offset offset, Len
     CHECK_FAIL_RETURN_STATUS(stats.drained && stats.bytes == total && stats.wrs && stats.completed == stats.wrs,
                              K_RUNTIME_ERROR, "Missing native READ completion");
     reply.set_read_ns(Elapsed(start));
+    reply.set_intervals(ranges.size());
+    reply.set_completion_groups(stats.completionGroups);
+    reply.set_dst_sges(stats.dstSges);
+    reply.set_post_ns(stats.postNs);
+    reply.set_wait_ns(stats.waitNs);
     reply.set_bytes(total);
     reply.set_wrs(stats.wrs);
     reply.set_posts(stats.posts);
