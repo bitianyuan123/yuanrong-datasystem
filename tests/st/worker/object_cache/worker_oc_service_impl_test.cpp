@@ -348,6 +348,45 @@ public:
     HostPort localAddress_;
 };
 
+TEST_F(WorkerOCServiceImplTest, PublishCreatedIsPerAttempt)
+{
+    auto clientId = ClientKey::Intern("nx-writer");
+    uint32_t lockId;
+    DS_ASSERT_OK(worker::ClientManager::Instance().AddClient(clientId, false, 1, "", "", "", "", lockId));
+    const std::string value = "memory-payload";
+    PublishReqPb req;
+    req.set_client_id("nx-writer");
+    req.set_object_key("fresh-key");
+    req.set_data_size(value.size());
+    req.set_write_mode(static_cast<uint32_t>(WriteMode::NONE_L2_CACHE));
+    req.set_consistency_type(static_cast<uint32_t>(ConsistencyType::CAUSAL));
+    req.set_existence(ExistenceOptPb::NX);
+    req.set_want_created(true);
+    PublishRspPb rsp;
+    auto publish = [&]() {
+        RETURN_IF_NOT_OK(akSkManager_->GenerateSignature(req));
+        return workerOcServiceImpl->Publish(req, rsp, GetPayloads(value));
+    };
+    req.set_data_size(value.size() + 1);
+    EXPECT_EQ(publish().GetCode(), K_INVALID);
+    EXPECT_FALSE(rsp.created());
+    req.set_data_size(value.size() - 1);
+    EXPECT_EQ(publish().GetCode(), K_INVALID);
+    EXPECT_FALSE(rsp.created());
+    req.set_data_size(value.size());
+    DS_ASSERT_OK(akSkManager_->GenerateSignature(req));
+    EXPECT_EQ(workerOcServiceImpl->Publish(req, rsp, {}).GetCode(), K_INVALID);
+    EXPECT_FALSE(rsp.created());
+    DS_ASSERT_OK(publish());
+    ASSERT_TRUE(rsp.created());
+    DS_ASSERT_OK(publish());
+    EXPECT_FALSE(rsp.created());
+    req.set_object_key("new-key-on-retry");
+    req.set_is_retry(true);
+    DS_ASSERT_OK(publish());
+    EXPECT_FALSE(rsp.created());
+}
+
 // Non shared memory case: Publish -> Get.
 TEST_F(WorkerOCServiceImplTest, TestPublish)
 {

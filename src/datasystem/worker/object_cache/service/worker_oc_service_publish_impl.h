@@ -70,6 +70,10 @@ public:
 
 private:
     std::shared_ptr<native_read::Exports> nativeExports_;
+    struct CreatedObject {
+        uint64_t version = 0;
+        std::shared_ptr<ShmUnit> unit;
+    };
     struct PublishParams {
         const ObjectLifeState lifeState;
         const std::vector<std::string> &nestedObjectKeys;
@@ -77,6 +81,7 @@ private:
         uint32_t ttlSecond;
         int existence;
         CacheType cacheType;
+        uint64_t *createdVersion = nullptr;
     };
 
     /**
@@ -96,12 +101,13 @@ private:
      * @param[in] shmUnitId Shm id used by client.
      * @param[in] nestedObjectKeys Objects that depend on objectKey.
      * @param[in] payloads The object data to be saved.
+     * @param[out] created Evidence from this publish attempt for an opted-in NX request.
      * @param[out] future Async send future if write back to L2 cache, can't get during entry locked.
      * @return Status of the call.
      */
     Status PublishObjectWithLock(const std::string &objectKey, const PublishReqPb &req, const ClientKey &clientId,
                                  const ShmKey &shmUnitId, const std::vector<std::string> &nestedObjectKey,
-                                 std::vector<RpcMessage> &payloads, std::future<Status> &future);
+                                 std::vector<RpcMessage> &payloads, CreatedObject &created, std::future<Status> &future);
 
     /**
      * @brief Verify the validity of the object release.

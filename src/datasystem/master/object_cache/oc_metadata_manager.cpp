@@ -1003,6 +1003,7 @@ void OCMetadataManager::RollBackMultiMetaWhenCreateFailed(const std::vector<std:
 
 Status OCMetadataManager::CreateMeta(const CreateMetaReqPb &request, CreateMetaRspPb &response)
 {
+    response.clear_created();
     const std::set<ImmutableString> nestedObjectKeys = { request.nested_keys().begin(), request.nested_keys().end() };
     const std::string &objectKey = request.meta().object_key();
     const std::string address = request.address();
@@ -1015,6 +1016,9 @@ Status OCMetadataManager::CreateMeta(const CreateMetaReqPb &request, CreateMetaR
     bool firstOne = false;
     auto status = CreateMeta(request.meta(), request.address(), nestedObjectKeys, version, firstOne);
     if (status.GetCode() == K_OC_KEY_ALREADY_EXIST && request.meta().existence() == ExistenceOptPb::NX) {
+        if (request.want_created()) {
+            return status;
+        }
         status = AddLocationForExistingKeyOnNx(objectKey, address);
         if (status.IsOk()) {
         size_t shardIdx = GetShardIndex(objectKey);
@@ -1029,6 +1033,7 @@ Status OCMetadataManager::CreateMeta(const CreateMetaReqPb &request, CreateMetaR
         }
     }
     RETURN_IF_NOT_OK(status);
+    response.set_created(request.want_created() && firstOne && request.meta().existence() == ExistenceOptPb::NX);
     response.set_version(version);
     return Status::OK();
 }

@@ -213,6 +213,16 @@ TEST(IntervalOwnerHintsTest, OnlyVerifiedData3CanAcknowledgeCommitAndBind)
     EXPECT_FALSE(MatchesData3Digest(key, PAGE_BYTES, nullptr, digest.size()));
 }
 
+TEST(IntervalOwnerHintsTest, DecodeNonceIsNeverAContentDigest)
+{
+    auto key = IndexedKey();
+    key.replace(key.find("data2"), 5, "data4");
+    EXPECT_TRUE(object_cache::IsIndexedData4("tenant$" + key, PAGE_BYTES));
+    EXPECT_FALSE(object_cache::IsIndexedData4(key, PAGE_BYTES + 1));
+    EXPECT_FALSE(object_cache::IsIndexedData4(key + "0", PAGE_BYTES));
+    EXPECT_FALSE(object_cache::IsIndexedData3(key, PAGE_BYTES));
+}
+
 TEST(IntervalOwnerHintsTest, AcceptsOnlyIndexedMemoryKeysWithExactCanonicalSize)
 {
     const auto key = IndexedKey();

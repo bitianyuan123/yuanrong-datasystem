@@ -100,7 +100,7 @@ public:
                    int existence = 0) override;
     Status PublishWithGrant(const std::shared_ptr<ObjectBufferInfo> &bufferInfo, bool isShm, bool isSeal,
                             const std::unordered_set<std::string> &nestedKeys, uint32_t ttlSecond, int existence,
-                            const NativeReadRequestPb *request, NativeReadReplyPb *reply) override;
+                            const NativeReadRequestPb *request, NativeReadReplyPb *reply, bool *created = nullptr) override;
     Status MultiPublish(const std::vector<std::shared_ptr<ObjectBufferInfo>> &bufferInfo, const PublishParam &param,
                         MultiPublishRspPb &rsp, const std::vector<std::vector<uint64_t>> &blobSizes = {}) override;
     Status DecreaseWorkerRef(const std::vector<ShmKey> &objectKeys) override;

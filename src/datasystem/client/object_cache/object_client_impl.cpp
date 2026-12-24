@@ -2617,10 +2617,11 @@ Status ObjectClientImpl::ProcessShmPut(const std::string &objectKey, const uint8
     }
     const bool sent = !urmaDataInfo || objInfo->ubDataSentByMemoryCopy;
     auto publish = [&](const NativeReadRequestPb *request, NativeReadReplyPb *reply) {
-        return workerApi->PublishWithGrant(objInfo, sent, false, nestedObjectKeys, ttlSecond, existence, request, reply);
+        return workerApi->PublishWithGrant(objInfo, sent, false, nestedObjectKeys, ttlSecond, existence,
+                                           request, reply, param.created);
     };
-    auto rc = param.commitGrant ? PublishAndBind(objectKey, size, workerApi, *param.commitGrant, publish)
-                                : workerApi->Publish(objInfo, sent, false, nestedObjectKeys, ttlSecond, existence);
+    auto rc = param.commitGrant ? PublishAndBind(objectKey, size, workerApi, param, publish)
+                                : publish(nullptr, nullptr);
     RETURN_IF_NOT_OK_PRINT_ERROR_MSG(rc, FormatString("Put object %s", objectKey));
     if (traceEnabled) {
         Trace::Instance().AddLatencyTick(LatencyTickKey::CLIENT_PUBLISH_RPC_END);
@@ -2734,10 +2735,10 @@ Status ObjectClientImpl::PutToWorker(const std::string &objectKey, const uint8_t
         auto objInfo = MakeObjectBufferInfo(objectKey, const_cast<uint8_t *>(data), size, 0, param, false, 0);
         auto publish = [&](const NativeReadRequestPb *request, NativeReadReplyPb *reply) {
             return workerApi->PublishWithGrant(objInfo, isShm, false, nestedObjectKeys, ttlSecond,
-                                               existence, request, reply);
+                                               existence, request, reply, param.created);
         };
-        rc = param.commitGrant ? PublishAndBind(objectKey, size, workerApi, *param.commitGrant, publish)
-                               : workerApi->Publish(objInfo, isShm, false, nestedObjectKeys, ttlSecond, existence);
+        rc = param.commitGrant ? PublishAndBind(objectKey, size, workerApi, param, publish)
+                               : publish(nullptr, nullptr);
         if (traceEnabled) {
             Trace::Instance().AddLatencyTick(LatencyTickKey::CLIENT_PUBLISH_RPC_END);
         }
@@ -4650,8 +4651,9 @@ Status ObjectClientImpl::MSet(const std::vector<std::shared_ptr<Buffer>> &buffer
 
 Status ObjectClientImpl::PublishAndBind(const std::string &key, uint64_t size,
                                         const std::shared_ptr<IClientWorkerApi> &worker,
-                                        CommitGrantTarget &target, const PublishCall &publish)
+                                        const FullParam &param, const PublishCall &publish)
 {
+    auto &target = *param.commitGrant;
     std::lock_guard<std::mutex> guard(nativeReader_.mutex);
     RETURN_IF_NOT_OK(IsClientReady());
     const auto &scope = g_ContextTenantId;
@@ -4691,15 +4693,18 @@ Status ObjectClientImpl::PublishAndBind(const std::string &key, uint64_t size,
     }
     target.installed = true;
     ++counts["commit_bind_installed"];
-    counts["commit_bind_verified_bytes"] += size;
+    counts[param.created && *param.created ? "commit_bind_created_bytes" : "commit_bind_verified_bytes"] += size;
     return Status::OK();
 }
 
 Status ObjectClientImpl::SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
                                               const HostPort &owner,
                                               const std::unordered_set<std::string> &dependencies,
-                                              CommitGrantTarget *grant)
+                                              CommitGrantTarget *grant, bool *created)
 {
+    if (created) {
+        *created = false;
+    }
     CHECK_FAIL_RETURN_STATUS(!owner.Empty() && !value.empty(), K_INVALID, "Immutable writes require owner and bytes");
     CHECK_FAIL_RETURN_STATUS(mode == WriteMode::NONE_L2_CACHE || mode == WriteMode::WRITE_THROUGH_L2_CACHE,
                              K_INVALID, "Invalid immutable write mode");
@@ -4718,6 +4723,7 @@ Status ObjectClientImpl::SetImmutableOnWorker(const std::string &key, const Stri
     AccessTransportTracker::Reset();
     FullParam param;
     param.commitGrant = grant;
+    param.created = created;
     param.writeMode = mode;
     param.consistencyType = ConsistencyType::CAUSAL;
     return PutToWorker(key, reinterpret_cast<const uint8_t *>(value.data()), value.size(), param, dependencies, 0,

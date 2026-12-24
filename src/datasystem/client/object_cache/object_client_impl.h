@@ -94,6 +94,7 @@ struct CommitGrantTarget {
 
 struct FullParam : public CreateParam {
     CommitGrantTarget *commitGrant = nullptr;
+    bool *created = nullptr;
     WriteMode writeMode = WriteMode::NONE_L2_CACHE;
     uint32_t ttlSecond = 0;
     ExistenceOpt existence = ExistenceOpt::NONE;
@@ -416,7 +417,7 @@ public:
     Status Set(const std::string &key, const StringView &val, const SetParam &setParam);
     Status SetImmutableOnWorker(const std::string &key, const StringView &value, WriteMode mode,
                                 const HostPort &owner, const std::unordered_set<std::string> &dependencies,
-                                CommitGrantTarget *grant = nullptr);
+                                CommitGrantTarget *grant = nullptr, bool *created = nullptr);
 
 
     /**
@@ -766,7 +767,7 @@ public:
 private:
     using PublishCall = std::function<Status(const NativeReadRequestPb *, NativeReadReplyPb *)>;
     Status PublishAndBind(const std::string &key, uint64_t size, const std::shared_ptr<IClientWorkerApi> &worker,
-                          CommitGrantTarget &target, const PublishCall &publish);
+                          const FullParam &param, const PublishCall &publish);
     native_read::Session nativeReader_;
     Status CloseNativeSession();
     Status ReserveNativeGrants(const std::string &mode, const std::string &group, const std::vector<std::string> &keys,

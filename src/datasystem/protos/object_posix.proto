@@ -115,16 +115,18 @@ message PublishReqPb {
 
   NativeReadRequestPb commit_grant = 40;
 
-  // put to the end, the previous data is used to generate AK and SK signatures.
+  // Preserve the field order used by legacy AK/SK verifiers.
   uint64 timestamp = 100;
   string signature = 101;
   string access_key = 102;
+  bool want_created = 103; // Keep new request fields after the signed legacy fields.
 }
 
 message PublishRspPb {
   repeated uint32 latency_phase_us = 20;
   uint32 latency_tick_dropped_count = 21; // Stores total dropped tick+phase count. See FormatLatencySummary for breakdown.
   NativeReadReplyPb commit_grant = 40;
+  bool created = 41; // False or absent cannot distinguish an existing key from a legacy peer.
 }
 
 message MultiPublishReqPb {

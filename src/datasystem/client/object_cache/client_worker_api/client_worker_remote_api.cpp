@@ -628,13 +628,14 @@ Status ClientWorkerRemoteApi::Publish(const std::shared_ptr<ObjectBufferInfo> &b
 Status ClientWorkerRemoteApi::PublishWithGrant(const std::shared_ptr<ObjectBufferInfo> &bufferInfo, bool isShm,
                                                bool isSeal, const std::unordered_set<std::string> &nestedKeys,
                                                uint32_t ttlSecond, int existence,
-                                               const NativeReadRequestPb *request, NativeReadReplyPb *reply)
+                                               const NativeReadRequestPb *request, NativeReadReplyPb *reply, bool *created)
 {
     METRIC_TIMER(metrics::KvMetricId::CLIENT_RPC_PUBLISH_LATENCY);
     auto config = GetClientLatencyTraceConfig();
     const bool traceEnabled = ShouldCollectLatencyTrace(config);
     PublishReqPb req;
     RETURN_IF_NOT_OK(PreparePublishReq(bufferInfo, isSeal, nestedKeys, ttlSecond, existence, req));
+    req.set_want_created(created != nullptr);
     if (request) {
         *req.mutable_commit_grant() = *request;
     }
@@ -652,6 +653,9 @@ Status ClientWorkerRemoteApi::PublishWithGrant(const std::shared_ptr<ObjectBuffe
             static_cast<int32_t>(std::min<int64_t>(
             TimeoutDuration::CeilUsToMs(ApiDeadline::Instance().ApiRemainingUs()), MAX_RPC_TIMEOUT_MS)),
             [this, &req, &rsp, &payloads, &isRetry](int32_t realRpcTimeout) {
+                if (isRetry) {
+                    rsp.Clear();
+                }
                 req.set_is_retry(isRetry);
                 RpcOptions opts;
                 opts.SetTimeout(realRpcTimeout);
@@ -679,6 +683,9 @@ Status ClientWorkerRemoteApi::PublishWithGrant(const std::shared_ptr<ObjectBuffe
         MergeDecodedPhasesToTrace(phases, rsp.latency_tick_dropped_count());
     }
     RETURN_IF_NOT_OK_PRINT_ERROR_MSG(status, "Send Publish request error");
+    if (created) {
+        *created = !req.is_retry() && rsp.created();
+    }
     if (reply && rsp.has_commit_grant()) {
         reply->Swap(rsp.mutable_commit_grant());
     }

@@ -189,6 +189,12 @@
 
 ## HiSparse immutable pages
 
+- Private standard writes may use `KVClient.set_immutable_batch_confirmed` with frozen buffers.
+  Only a positive per-key creation result or a verified grant skips the payload check. Setting
+  `HISPARSE_CONFIRM_CREATED=0` restores legacy confirmation. Terminal identity-only decode pages
+  require upgraded native workers and explicit `HISPARSE_DECODE_IDENTITY=1`. Never put them in
+  a prefix or P/D manifest. Exercise `tests/python/test_hisparse_creation.py` before release.
+
 - Use `resolve_snapshot(...).retain_group(keys)` for a common release boundary. Distinct immutable
   dependencies are held once and validated with all manifests in bounded groups. Independent eviction
   still requires `retain(key)`. Packed range reads interleave distinct keys only if this reduces
