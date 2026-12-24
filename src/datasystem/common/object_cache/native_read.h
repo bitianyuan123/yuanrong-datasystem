@@ -18,7 +18,9 @@
 #define DATASYSTEM_COMMON_OBJECT_CACHE_NATIVE_READ_H
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -185,8 +187,25 @@ inline bool ParseRecovery(const std::string &ticket, std::string &key, NativeRea
     return true;
 }
 
+constexpr size_t MAX_CONCURRENT_READS = 8;
+
+inline size_t ReadConcurrency(uint64_t requested)
+{
+    return requested == 2 || requested == 4 || requested == MAX_CONCURRENT_READS ? requested : 1;
+}
+
 struct Session {
     std::mutex mutex;
+    std::condition_variable ready;
+    size_t inflight = 0;
+    size_t waiters = 0;
+    size_t draining = 0;
+    size_t concurrencyLimit = 1;
+    size_t peakInflight = 0;
+    uint64_t hotBatches = 0;
+    uint64_t queueWaits = 0;
+    uint64_t queueWaitNs = 0;
+    uint64_t proxyFloor = 0;
     std::unordered_map<std::string, NativeReadGrantPb> bindings;
     std::unordered_map<std::string, std::string> peers;
     std::unordered_set<std::string> proxyKeys;
@@ -236,6 +255,33 @@ struct Session {
     bool closed = false;
     uint64_t residentKeys = 0;
     std::shared_ptr<void> quarantine;
+    std::array<std::shared_ptr<void>, MAX_CONCURRENT_READS - 1> additionalHolds;
+    size_t additionalCount = 0;
+    void Quarantine(const std::shared_ptr<void> &destination)
+    {
+        if (!quarantine) {
+            quarantine = destination;
+        } else {
+            additionalHolds.at(additionalCount++) = destination;
+        }
+    }
+
+    // Only immutable reads after the latest control or cold bind can overtake each other.
+    bool AdvanceProxy(uint64_t next, Op::Operation op, bool resident)
+    {
+        if (resident && op == Op::READ && !inbound.detached && inbound.last == Op::READ
+            && next > proxyFloor && next < inbound.sequence) {
+            return true;
+        }
+        if (!inbound.Advance(next, op)) {
+            return false;
+        }
+        if (!resident || op != Op::READ) {
+            proxyFloor = next;
+        }
+        return true;
+    }
+
     std::unordered_map<std::string, uint64_t> counters;
 
     ~Session()
@@ -246,6 +292,9 @@ struct Session {
             static std::mutex guard;
             std::lock_guard<std::mutex> lock(guard);
             held->emplace_back(std::move(quarantine));
+            for (size_t i = 0; i < additionalCount; ++i) {
+                held->emplace_back(std::move(additionalHolds[i]));
+            }
         }
     }
 
@@ -298,6 +347,7 @@ struct Session {
     {
         ClearBindings();
         inbound = {};
+        proxyFloor = 0;
         peers.clear();
         id.clear();
         firstKey.clear();
@@ -329,6 +379,98 @@ struct Session {
     }
 };
 
+// An admission pins the grant table while the mutex is released for I/O. Pending control
+// operations stop new admissions and wait for every borrower, including failed submissions.
+class SessionAccess {
+public:
+    explicit SessionAccess(Session &state, const std::vector<std::string> *keys = nullptr, size_t limit = 1)
+        : state_(state), lock_(state.mutex, std::defer_lock), read_(keys != nullptr)
+    {
+        Clock::time_point start{};
+        if (!lock_.try_lock()) {
+            start = Clock::now();
+            lock_.lock();
+        }
+        if (read_) {
+            state_.concurrencyLimit = ReadConcurrency(limit);
+            while (state_.concurrencyLimit > 1 && !state_.closed && !state_.quarantine
+                   && std::all_of(keys->begin(), keys->end(), [&](const auto &key) { return state_.Has(key); })) {
+                if (!state_.draining && state_.inflight < state_.concurrencyLimit) {
+                    concurrent_ = true;
+                    ++state_.hotBatches;
+                    break;
+                }
+                Wait(start);
+            }
+        }
+        if (!concurrent_ && state_.inflight) {
+            ++state_.draining;
+            do {
+                Wait(start);
+            } while (state_.inflight);
+            --state_.draining;
+        }
+        if (read_) {
+            if (start != Clock::time_point{}) {
+                ++state_.queueWaits;
+                state_.queueWaitNs += Elapsed(start);
+            }
+            state_.peakInflight = std::max(state_.peakInflight, ++state_.inflight);
+        }
+    }
+
+    ~SessionAccess()
+    {
+        if (read_) {
+            --state_.inflight;
+        }
+        if (state_.waiters && !state_.inflight) {
+            state_.ready.notify_all();
+        } else if (state_.waiters && !state_.draining) {
+            state_.ready.notify_one();
+        }
+    }
+
+    bool Concurrent() const { return concurrent_; }
+
+    class Io {
+    public:
+        explicit Io(SessionAccess *access) : access_(access && access->concurrent_ ? access : nullptr)
+        {
+            if (access_) {
+                access_->lock_.unlock();
+            }
+        }
+        Io(const Io &) = delete;
+        Io &operator=(const Io &) = delete;
+        ~Io()
+        {
+            if (access_) {
+                access_->lock_.lock();
+            }
+        }
+
+    private:
+        SessionAccess *access_;
+    };
+
+private:
+    void Wait(Clock::time_point &start)
+    {
+        if (start == Clock::time_point{}) {
+            start = Clock::now();
+        }
+        ++state_.waiters;
+        state_.ready.wait(lock_);
+        --state_.waiters;
+    }
+
+    Session &state_;
+    std::unique_lock<std::mutex> lock_;
+    bool read_;
+    bool concurrent_ = false;
+};
+
 inline Status CheckGrant(const NativeReadGrantPb &grant)
 {
     CHECK_FAIL_RETURN_STATUS(grant.version() && grant.size() && grant.has_urma_info()
@@ -341,7 +483,8 @@ inline Status CheckGrant(const NativeReadGrantPb &grant)
 
 template <typename Ranges, typename Key, typename Offset, typename Length, typename Submit>
 Status Execute(Session &state, const Ranges &ranges, Key key, Offset offset, Length length, uint64_t capacity,
-               const std::shared_ptr<void> &destination, NativeReadReplyPb &reply, Submit submit)
+               const std::shared_ptr<void> &destination, NativeReadReplyPb &reply, Submit submit,
+               SessionAccess *access = nullptr)
 {
     CHECK_FAIL_RETURN_STATUS(!state.closed && !state.quarantine && destination && !ranges.empty(),
                              K_INVALID, "Unavailable native read session");
@@ -365,14 +508,21 @@ Status Execute(Session &state, const Ranges &ranges, Key key, Offset offset, Len
     }
     CHECK_FAIL_RETURN_STATUS(total == capacity, K_INVALID, "Incomplete native read window");
     auto start = Clock::now();
-    state.quarantine = destination;
     NativeReadStats stats;
-    auto rc = submit(spans, stats);
-    if (stats.drained) {
-        state.quarantine.reset();
+    Status rc;
+    try {
+        SessionAccess::Io io(access);
+        rc = submit(spans, stats);
+    } catch (...) {
+        state.Quarantine(destination);
+        throw;
+    }
+    if (!stats.drained) {
+        state.Quarantine(destination);
     }
     RETURN_IF_NOT_OK(rc);
-    CHECK_FAIL_RETURN_STATUS(stats.drained && stats.bytes == total && stats.wrs && stats.completed == stats.wrs,
+    CHECK_FAIL_RETURN_STATUS(!state.quarantine && stats.drained && stats.bytes == total && stats.wrs
+                                 && stats.completed == stats.wrs,
                              K_RUNTIME_ERROR, "Missing native READ completion");
     reply.set_read_ns(Elapsed(start));
     reply.set_intervals(ranges.size());

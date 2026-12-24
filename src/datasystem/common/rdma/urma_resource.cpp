@@ -55,6 +55,7 @@ std::atomic<uint32_t> UrmaJfr::counter_{ 0 };
 std::atomic<uint32_t> UrmaJetty::counter_{ 0 };
 
 const uint32_t JETTY_SIZE = 256;
+static_assert(urma_read::ReadCredits::LIMIT + urma_read::CHAIN <= JETTY_SIZE, "leave room for other WRs");
 const uint32_t SHARED_JFR_DEPTH = 32;
 const uint32_t RECV_JETTY_JFS_DEPTH = 32;
 

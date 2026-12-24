@@ -344,14 +344,15 @@ Status WorkerOcServiceGetImpl::BindNativeSources(const std::vector<std::string> 
 
 Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::vector<std::string> &keys,
                                                const std::vector<packed::Group> &groups, native_read::Session &state,
-                                               GetRspPb &rsp)
+                                               GetRspPb &rsp, native_read::SessionAccess &access,
+                                               const worker::ClientInfo &client)
 {
     auto *summary = rsp.mutable_native_read();
     auto start = native_read::Clock::now();
     uint64_t total = 0;
     std::vector<std::string> cold;
     for (size_t i = 0; i < keys.size(); ++i) {
-        if (!state.bindings.count(keys[i])) {
+        if (!access.Concurrent() && !state.bindings.count(keys[i])) {
             cold.emplace_back(keys[i]);
         }
         total += groups[i].bytes;
@@ -364,7 +365,10 @@ Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::
     summary->set_hits(keys.size() - cold.size());
     auto dest = std::make_shared<ShmUnit>();
     const auto meta = GetMetadataSize();
-    RETURN_IF_NOT_OK(AllocateMemoryForObject(keys.front(), total, meta, false, evictionManager_, *dest));
+    {
+        native_read::SessionAccess::Io io(&access);
+        RETURN_IF_NOT_OK(AllocateMemoryForObject(keys.front(), total, meta, false, evictionManager_, *dest));
+    }
     auto pointer = reinterpret_cast<uintptr_t>(dest->GetPointer());
     uint64_t base, size;
     GetSegmentInfoFromShmUnit(dest, pointer, base, size);
@@ -403,7 +407,7 @@ Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::
         RETURN_IF_NOT_OK(native_read::Execute(
             state, rows, [&](Range row) -> const std::string & { return keys[row.key]; },
             [&](Range row) { return req.read_offset_list(row.index); },
-            [&](Range row) { return req.read_size_list(row.index); }, bytes, dest, part, submit));
+            [&](Range row) { return req.read_size_list(row.index); }, bytes, dest, part, submit, &access));
         summary->set_bytes(summary->bytes() + part.bytes());
         summary->set_posts(summary->posts() + part.posts());
         summary->set_wrs(summary->wrs() + part.wrs());
@@ -418,6 +422,7 @@ Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::
         pointer += bytes;
         begin = end;
     }
+    CHECK_FAIL_RETURN_STATUS(client.AcceptsNativeReads(), K_NOT_READY, "Native read client detached during READ");
     dest->id = ShmKey::Intern(GetStringUuid());
     memoryRefTable_->AddShmUnit(ClientKey::Intern(req.client_id()), dest, req.request_timeout());
     auto *view = rsp.add_objects();
@@ -517,12 +522,13 @@ Status WorkerOcServiceGetImpl::HandleNativeRead(const GetReqPb &req, const std::
         }
         state = sessions.at(id);
     }
-    std::lock_guard<std::mutex> guard(state->mutex);
+    static const auto concurrency = GetUint64FromEnv("DS_NATIVE_READ_CONCURRENCY", 1);
+    native_read::SessionAccess guard(*state, request.operation() == Op::READ ? &keys : nullptr, concurrency);
     CHECK_FAIL_RETURN_STATUS(client->AcceptsNativeReads() && !state->quarantine
                                  && (!state->closed || request.operation() == Op::CLOSE
                                      || request.operation() == Op::CLEAR_PROXY),
                              K_NOT_READY, "Native DMA quarantined or session closing");
-    CHECK_FAIL_RETURN_STATUS(state->inbound.Advance(request.sequence(), request.operation()), K_INVALID,
+    CHECK_FAIL_RETURN_STATUS(state->AdvanceProxy(request.sequence(), request.operation(), guard.Concurrent()), K_INVALID,
                              "Stale native proxy control");
     if (request.operation() == Op::CLEAR_PROXY) {
         return DrainNativeProxy(id, state, true);
@@ -564,7 +570,7 @@ Status WorkerOcServiceGetImpl::HandleNativeRead(const GetReqPb &req, const std::
     }
     if (request.operation() == Op::READ) {
         CHECK_FAIL_RETURN_STATUS(!state->closed, K_INVALID, "Closing native session");
-        return ReadNativeWindow(req, keys, groups, *state, rsp);
+        return ReadNativeWindow(req, keys, groups, *state, rsp, guard, *client);
     }
     return DrainNativeProxy(id, state, false);
 }
@@ -591,7 +597,7 @@ void WorkerOcServiceGetImpl::DisconnectNativeReads(const std::string &registrati
     constexpr int64_t cleanupMs = 2000;
     timeout.Init(cleanupMs);
     for (auto &[id, state] : lost) {
-        std::lock_guard<std::mutex> guard(state->mutex);
+        native_read::SessionAccess guard(*state);
         state->inbound.detached = true;
         if (state->quarantine) {
             LOG(ERROR) << "Native proxy DMA not drained, holding destination and " << state->bindings.size()

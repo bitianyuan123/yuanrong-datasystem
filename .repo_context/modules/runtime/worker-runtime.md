@@ -201,3 +201,14 @@
   client teardown can retain memory. The trusted arena is not an object-scoped hardware permission.
 - Proxy results use the normal SHM metadata header and reference table. Test short reads as well as
   refresh with zero WRs, per-rail completion failure and shutdown. See `NativeReadSessionTest`.
+
+### Same-session proxy READ
+
+- `native_read::SessionAccess` owns the per-session mutex. Set `DS_NATIVE_READ_CONCURRENCY`
+  identically on the A proxy and its clients before enabling concurrent hot READs. The default
+  is one. A hot call releases the mutex during I/O, retaining its admission and its own window.
+  Mutations wait for admitted reads to return. Do not bypass this guard on detach or eviction.
+- `AdvanceProxy` allows reordered resident READs within the current control epoch. A cold bind,
+  control operation or detach fences older reads. Unknown DMA completion quarantines every
+  affected destination and prevents grant retirement. Use NativeReadSessionTest for ordering,
+  pressure, failed completion and control-plane drain regression.

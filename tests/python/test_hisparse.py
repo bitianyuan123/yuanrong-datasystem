@@ -417,6 +417,110 @@ class NativeReadKV(PackedKV):
         return {"batches": len(self.requests)}
 
 
+class NativeParallelTest(unittest.TestCase):
+    def setup_batch(self, mode, minimum=4, lanes=2):
+        reader = NativeReadKV()
+        with patch.dict("os.environ", DS_NATIVE_READ_CONCURRENCY=str(lanes),
+                        HISPARSE_NATIVE_READ_SHARD_BYTES=str(minimum)):
+            store = HiSparseStore(reader, 512, native_read_mode=mode, native_read_trusted=mode == "client",
+                                  integrity_mode="standard", profile=True, extent_pages=2)
+        self.addCleanup(store.release_native_reads)
+        items = []
+        for i in range(4):
+            req = store.private_request()
+            self.addCleanup(req.close)
+            refs = req.put_extent("part", [bytes([i]) * 8, bytes([i + 10]) * 8])
+            items.extend((req.store, ref, ((0, 1), (6, 1))) for ref in refs)
+        return store, reader, items
+
+    def test_shared_session_out_of_order_and_window(self):
+        for mode in ("worker", "client"):
+            store, reader, items = self.setup_batch(mode)
+            first, last = threading.Event(), threading.Event()
+            read = reader.native_read_intervals
+
+            def reorder(*args, **kwargs):
+                if args[1][0][0] == items[0][1].parent.key:
+                    first.set()
+                    self.assertTrue(last.wait(3))
+                    return read(*args, **kwargs)
+                self.assertTrue(first.wait(3))
+                with self.assertRaises(BufferError):
+                    store.release_native_reads()
+                data = read(*args, **kwargs)
+                last.set()
+                return data
+
+            with patch.object(reader, "native_read_intervals", reorder):
+                leases, stats = store.acquire_scoped_sparse_reads(items + [items[0]])
+            try:
+                self.assertEqual([bytes(x.view) for x in leases], [bytes([i]) * 2 for i in
+                                 (0, 10, 1, 11, 2, 12, 3, 13, 0)])
+                self.assertEqual(stats["native_calls"], 2)
+                self.assertEqual(stats["sparse_parallel_batches"], 2)
+                self.assertEqual(stats["exact_bytes"], 16)
+                self.assertEqual(store.window_used, 16)
+                self.assertEqual([len(call) for call in reader.requests], [8, 8])
+            finally:
+                for lease in leases:
+                    lease.release()
+            store.release_native_reads()
+            self.assertIsNone(store._reads.parallel._pool)
+            self.assertEqual(store.window_used, 0)
+
+    def test_failed_shard_drains_every_other_shard_before_release(self):
+        store, reader, items = self.setup_batch("client", 4, 4)
+        barrier = threading.Barrier(4, timeout=4)
+        failed, finish = threading.Event(), threading.Event()
+        read = reader.native_read_intervals
+
+        def submit(*args, **kwargs):
+            barrier.wait()
+            if args[1][0][0] == items[-1][1].parent.key:
+                failed.set()
+                raise RuntimeError("shard lost")
+            self.assertTrue(finish.wait(5))
+            return read(*args, **kwargs)
+
+        with patch.object(reader, "native_read_intervals", submit), ThreadPoolExecutor(1) as pool:
+            job = pool.submit(store.acquire_scoped_sparse_reads, items)
+            try:
+                self.assertTrue(failed.wait(5))
+                self.assertFalse(job.done())
+                self.assertEqual(store.window_used, 16)
+                with self.assertRaises(BufferError):
+                    store.release_native_reads()
+            finally:
+                finish.set()
+            with self.assertRaisesRegex(RuntimeError, "shard lost"):
+                job.result(timeout=5)
+        self.assertEqual(store.window_used, 0)
+        self.assertEqual(len(reader.requests), 3)
+        leases, stats = store.acquire_scoped_sparse_reads(items)
+        for lease in leases:
+            lease.release()
+        self.assertEqual(stats["sparse_parallel_batches"], 4)
+
+    def test_small_and_contended_batches_keep_one_call(self):
+        for threshold in (4, 32):
+            store, reader, items = self.setup_batch("worker", threshold)
+            with store._reads.parallel._busy:
+                leases, stats = store.acquire_scoped_sparse_reads(items)
+            for lease in leases:
+                lease.release()
+            self.assertEqual(stats["native_calls"], 1)
+            leases, stats = store.acquire_scoped_sparse_reads(items[:2] if threshold == 4 else items)
+            for lease in leases:
+                lease.release()
+            self.assertEqual(stats["native_calls"], 1)
+            self.assertIsNone(store._reads.parallel._pool)
+
+    def test_invalid_parallel_configuration(self):
+        for mode, minimum in ((1, 1), (3, 1), (8, -1), (8, 1 << 27)):
+            with self.assertRaises(ValueError):
+                self.setup_batch("client", minimum, mode)
+
+
 class NativeReadTest(unittest.TestCase):
     def test_native_exact_groups_share_window_and_release_only_after_last_consumer(self):
         for mode in ("worker", "client"):

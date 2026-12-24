@@ -228,10 +228,11 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                                     localBase, localSize };
     static const auto chain = GetUint32FromEnv("DS_NATIVE_READ_CHAIN", urma_read::CHAIN);
     static const auto depth = GetUint32FromEnv("DS_NATIVE_READ_PIPELINE", 1);
+    static const auto refill = GetUint32FromEnv("DS_NATIVE_READ_REFILL", 1);
     static const auto groupWait = GetUint32FromEnv("DS_NATIVE_READ_GROUP_WAIT", 1);
     static const auto dstSge = GetUint32FromEnv("DS_NATIVE_READ_DST_SGE", 1);
     static const auto requireRegistered = GetUint32FromEnv("DS_NATIVE_READ_REQUIRE_REGISTERED", 0);
-    CHECK_FAIL_RETURN_STATUS(depth && depth <= urma_read::MAX_PIPELINE && groupWait <= 1 && dstSge
+    CHECK_FAIL_RETURN_STATUS(depth && depth <= urma_read::MAX_PIPELINE && groupWait <= 1 && refill <= 1 && dstSge
                                  && dstSge <= urma_read::MAX_DST_SGE && requireRegistered <= 1,
                              K_INVALID, "Invalid native READ configuration");
     endpoint.groupWait = groupWait != 0;
@@ -239,10 +240,10 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     endpoint.dstSgeLimit = dstSge;
     static const auto threshold = GetUint64FromEnv("DS_NATIVE_READ_STRIPE_BYTES", urma_read::STRIPE_THRESHOLD);
     CHECK_FAIL_RETURN_STATUS(chain && chain <= urma_read::CHAIN, K_INVALID, "DS_NATIVE_READ_CHAIN must be in [1,32]");
-    static thread_local uint32_t nextRail = 0;
+    static urma_read::RailCursor nextRail;
     urma_read::Plan plan;
     CHECK_FAIL_RETURN_STATUS(urma_read::Build(spans, destination, capacity, static_cast<uint32_t>(limit), count,
-                                               nextRail++ % count, plan, threshold),
+                                               nextRail.Next(count), plan, threshold),
                              K_INVALID, "Invalid native READ ranges or mixed peer instances");
     // A missing import must be detected before posting any other chain. Only zero-WR failures can refresh.
     if ((plan.multipleSegments && plan.longest > chain) || (count > 1 && capacity >= threshold)) {
@@ -259,10 +260,21 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
             }
         }
     }
+    uint64_t creditWaitNs = 0;
     auto post = [&](size_t rail, const urma_read::Piece *pieces, size_t size, urma_read::Submitted &submitted) {
         CHECK_FAIL_RETURN_STATUS(remainingMs() > 0, K_URMA_WAIT_TIMEOUT, "Native READ deadline before post");
         const auto start = std::chrono::steady_clock::now();
         auto rc = manager.PackedRail(rail).PostNativeReads(endpoint, pieces, size, submitted, stats.posts);
+        if (submitted.blockedCredits && !submitted.canDrain) {
+            const auto blocked = std::chrono::steady_clock::now();
+            if (!submitted.credits->WaitForRetry(submitted.blockedCredits, remainingMs())) {
+                ++stats.creditStalls;
+                submitted.blockedCredits = 0;
+                rc = Status(K_URMA_WAIT_TIMEOUT, "Native READ send queue admission timed out");
+            }
+            creditWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - blocked).count();
+        }
         stats.postNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - start).count();
         return rc;
@@ -274,7 +286,13 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
             std::chrono::steady_clock::now() - start).count();
         return rc;
     };
-    auto rc = urma_read::Execute<Status>(plan, stats, post, wait, chain, depth);
+    auto rc = urma_read::Execute<Status>(plan, stats, post, wait, chain, depth, refill != 0);
+    if (stats.creditStalls) {
+        LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_PRESSURE] stalls=" << stats.creditStalls
+                               << ", posts=" << stats.posts << ", wrs=" << stats.wrs
+                               << ", credit_wait_ns=" << creditWaitNs << ", post_ns=" << stats.postNs
+                               << ", wait_ns=" << stats.waitNs;
+    }
     RETURN_IF_NOT_OK(rc);
     CHECK_FAIL_RETURN_STATUS(stats.wrs && stats.drained, K_URMA_ERROR, "Native READ completion mismatch");
 #ifdef __aarch64__

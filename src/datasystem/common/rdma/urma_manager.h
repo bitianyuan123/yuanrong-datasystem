@@ -569,13 +569,10 @@ private:
     /**
      * @brief Polls the Jfc(s) for maxTryCount times
      * @param[in] maxTryCount number of times to try polling
-     * @param[out] successCompletedReqs set of successful request ids
-     * @param[out] failedCompletedReqs map of failed request ids to status codes
      * @param[in] numPollCRS number of jfcs to poll
      * @return Status of the call.
      */
-    Status PollJfcWait(urma_jfc_t *jfc, const uint64_t maxTryCount, std::unordered_set<uint64_t> &successCompletedReqs,
-                       std::unordered_map<uint64_t, int> &failedCompletedReqs, const uint64_t numPollCRS = 1);
+    Status PollJfcWait(urma_jfc_t *jfc, const uint64_t maxTryCount, const uint64_t numPollCRS = 1);
 
     /**
      * @brief Given list of CRs, fills successful req and failed req lists

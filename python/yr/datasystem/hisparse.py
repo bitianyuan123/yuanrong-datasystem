@@ -18,7 +18,7 @@ import weakref
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Mapping
-from concurrent.futures import CancelledError, Future
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from copy import copy
 from dataclasses import dataclass, field
@@ -665,14 +665,15 @@ def _slice_reads(store, entries, scoped):
         spans = _requested_intervals(ref, ranges)
         bucket = groups.setdefault((scope, parent), [])
         for index, offsets in bucket:
-            if ref.offset not in offsets:
+            if ref.offset not in offsets or offsets[ref.offset] == (ref.size, spans):
                 break
         else:
-            index, offsets = len(plans), set()
+            index, offsets = len(plans), {}
             plans.append((scope, parent, []))
             bucket.append((index, offsets))
-        offsets.add(ref.offset)
-        plans[index][2].extend((ref.offset + a, b - a) for a, b in spans)
+        if ref.offset not in offsets:
+            offsets[ref.offset] = (ref.size, spans)
+            plans[index][2].extend((ref.offset + a, b - a) for a, b in spans)
         order.append((index, ref.offset, ref.size))
     leases, stats = store._acquire_sparse_reads(plans, scoped=True, physical=True)
     result = []
@@ -955,8 +956,92 @@ class _Fetch:
     view: memoryview = None
 
 
+class _NativeReadBatches:
+    """Use spare lanes of a shared session for independent packed reads."""
+
+    def __init__(self, minimum):
+        self.limit = int(os.getenv("DS_NATIVE_READ_CONCURRENCY", "1"))
+        if self.limit not in (2, 4, 8) or not 0 < minimum <= _PACKED_BYTES:
+            raise ValueError("native sharding requires 2, 4 or 8 lanes and a positive threshold <= 64 MiB")
+        self.minimum = minimum
+        self._busy = threading.Lock()
+        self._pool = None
+
+    def close(self):
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
+
+    def _split(self, batch):
+        total = sum(p.size for p in batch)
+        lanes = min(self.limit, len(batch), total // self.minimum)
+        if lanes <= 1:
+            return [batch]
+        parts = []
+        begin = size = 0
+        for pos, plan in enumerate(batch):
+            size += plan.size
+            if lanes > 1 and size * lanes >= total and total - size >= self.minimum:
+                parts.append(batch[begin:pos + 1])
+                begin = pos + 1
+                total -= size
+                lanes = min(lanes - 1, total // self.minimum)
+                size = 0
+        parts.append(batch[begin:])
+        return parts
+
+    def _run(self, store, batches, stats):
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(self.limit - 1, thread_name_prefix="ds-read")
+        started = perf_counter_ns()
+        counters = [store._sparse_stats() for _ in batches]
+        pending = []
+        try:
+            for batch, local in zip(batches[:-1], counters):
+                pending.append(self._pool.submit(store._read_interval_batch, batch, local, True))
+            last = store._read_interval_batch(batches[-1], counters[-1], True)
+            results = [item for future in pending for item in future.result()]
+            results.extend(last)
+        except BaseException:
+            # The caller owns all window reservations and private read guards.
+            for future in pending:
+                while not future.done():
+                    try:
+                        future.exception()
+                    except BaseException:
+                        continue
+            raise
+        for local in counters:
+            for name, value in local.items():
+                stats[name] += value
+        stats["sparse_parallel_groups"] = stats.get("sparse_parallel_groups", 0) + 1
+        stats["sparse_parallel_batches"] = stats.get("sparse_parallel_batches", 0) + len(batches)
+        stats["sparse_parallel_wall_ns"] = stats.get("sparse_parallel_wall_ns", 0) + perf_counter_ns() - started
+        return results
+
+    def read(self, store, batches, stats):
+        if not self._busy.acquire(blocking=False):
+            return None
+        try:
+            if len(batches) == 1:
+                batches = self._split(batches[0])
+                if len(batches) == 1:
+                    return None
+            results = []
+            for start in range(0, len(batches), self.limit):
+                group = batches[start:start + self.limit]
+                if len(group) == 1:
+                    results.extend(store._read_interval_batch(group[0], stats, True))
+                else:
+                    results.extend(self._run(store, group, stats))
+            return results
+        finally:
+            self._busy.release()
+
+
 class _ReadPool:
-    def __init__(self, window, profile):
+    def __init__(self, window, profile, *, shard_bytes=0):
+        self.parallel = _NativeReadBatches(shard_bytes) if shard_bytes else None
         self._window = window
         self._profile = profile
         self._pending = {}
@@ -978,6 +1063,8 @@ class _ReadPool:
                 raise BufferError("read session is busy")
             self._draining = True
         try:
+            if self.parallel is not None:
+                self.parallel.close()
             if self._mapping_cache is not None:
                 self._mapping_cache.close()
                 self._mapping_cache = None
@@ -1718,7 +1805,8 @@ class HiSparseStore:
         if type(live_manifest_bytes) is not int or not 0 <= live_manifest_bytes <= (1 << 63) - 1:
             raise ValueError("live_manifest_bytes must be an integer in [0, 2**63 - 1]")
         self._live_manifests = _LiveManifests(live_manifest_bytes, self._profile) if live_manifest_bytes else None
-        self._reads = _ReadPool(self._window, self._profile)
+        shard_bytes = int(os.getenv("HISPARSE_NATIVE_READ_SHARD_BYTES", "0")) if self._native_reader is not None else 0
+        self._reads = _ReadPool(self._window, self._profile, shard_bytes=shard_bytes)
         self._device_gather_fault = threading.Event()
         self._cached_read_epoch = 0
         if type(durable) is not bool:
@@ -2773,17 +2861,20 @@ class HiSparseStore:
                 results.extend(self._read_intervals(pending, stats, packed))
             return results
         batches = list(_packed_batches(plans, self._packed_singletons))
-        if len(batches) == 1:
+        parallel = self._reads.parallel
+        if len(batches) == 1 and (parallel is None or len(plans) == 1):
             return self._read_interval_batch(plans, stats, packed)
         order = None
-        if self._packed_reorder:
+        if self._packed_reorder and len(batches) > 1:
             original = len(batches)
             batches, order = _packed_rounds(plans, batches, self._packed_singletons)
             if order is not None and self._profile:
                 self._profile.add(read_reordered_batches=1, read_reordered_calls_saved=original - len(batches))
-        results = []
-        for batch in batches:
-            results.extend(self._read_interval_batch(batch, stats, packed))
+        results = parallel.read(self, batches, stats) if parallel is not None else None
+        if results is None:
+            results = []
+            for batch in batches:
+                results.extend(self._read_interval_batch(batch, stats, packed))
         if order is not None:
             restored = [None] * len(plans)
             for index, value in zip(order, results, strict=True):

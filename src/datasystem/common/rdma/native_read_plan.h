@@ -18,9 +18,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -37,6 +39,7 @@ struct NativeReadStats {
     uint64_t bytes = 0;
     uint64_t rails = 0;
     uint64_t completionGroups = 0;
+    uint64_t creditStalls = 0;
     uint64_t dstSges = 0;
     uint64_t postNs = 0;
     uint64_t waitNs = 0;
@@ -51,6 +54,17 @@ constexpr size_t MAX_DST_SGE = 6;
 static_assert(CHAIN <= 32, "completion mask has 32 slots");
 constexpr size_t MAX_WR = 65536;
 constexpr uint64_t STRIPE_THRESHOLD = 16384;
+
+class RailCursor {
+public:
+    size_t Next(size_t rails)
+    {
+        return rails > 1 ? next_.fetch_add(1, std::memory_order_relaxed) % rails : 0;
+    }
+
+private:
+    alignas(64) std::atomic<uint32_t> next_{ 0 };
+};
 
 struct Endpoint {
     std::string address;
@@ -104,7 +118,62 @@ private:
     Signal signal_;
 };
 
+// One B089 send Jetty is shared by all users of a peer. Reserve headroom for non-native operations.
+class ReadCredits {
+public:
+    static constexpr size_t LIMIT = 192;
+
+    bool TryTake(size_t count)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_ || count > LIMIT - used_) {
+            return false;
+        }
+        used_ += count;
+        return true;
+    }
+
+    bool WaitForRetry(size_t count, int64_t ms)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++waiters_;
+        bool ok = ms > 0 && cv_.wait_for(lock, std::chrono::milliseconds(ms),
+                                        [&] { return closed_ || count <= LIMIT - used_; });
+        --waiters_;
+        return ok;
+    }
+
+    void Close()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    void Release(size_t count)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        used_ -= count;
+        if (waiters_) {
+            lock.unlock();
+            cv_.notify_all();
+        }
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    size_t used_ = 0;
+    size_t waiters_ = 0;
+    bool closed_ = false;
+};
+
 struct Submitted {
+    size_t blockedCredits = 0;
+    bool canDrain = false;
+    std::shared_ptr<ReadCredits> credits;
     std::shared_ptr<UrmaConnection> owner;
     std::shared_ptr<CompletionGroup<Event>> group;
     std::array<uint64_t, CHAIN> keys;
@@ -219,57 +288,80 @@ size_t Accepted(const Wr *first, size_t count, const Wr *bad, bool success)
     return count;
 }
 
-// Submit to every participating rail before waiting. A failed post can still own a prefix of its chain.
+// Keep at most depth chains per rail. A failed post can still own a prefix of its chain.
 template <typename Result, typename Post, typename Wait>
-Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, size_t chain = CHAIN, size_t depth = 1)
+Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, size_t chain = CHAIN,
+               size_t depth = 1, bool refill = true)
 {
     Result result;
     chain = std::clamp(chain, size_t{ 1 }, CHAIN);
     depth = std::clamp(depth, size_t{ 1 }, MAX_PIPELINE);
-    for (size_t begin = 0; begin < plan.longest; begin += chain * depth) {
-        std::array<Submitted, MAX_PACKED_RAILS * MAX_PIPELINE> submitted;
-        stats.drained = false;
-        size_t issued = 0;
-        for (size_t round = 0; round < depth && result.IsOk(); ++round) {
-            const size_t pos = begin + round * chain;
-            if (pos >= plan.longest) {
-                break;
-            }
-            for (size_t rail = 0; rail < plan.rails.size(); ++rail) {
-                const auto &list = plan.rails[rail];
-                auto &out = submitted[issued++];
-                if (pos >= list.size()) {
-                    continue;
-                }
-                result = post(rail, list.data() + pos, std::min(chain, list.size() - pos), out);
-                if (pos == 0 && out.count) {
-                    ++stats.rails;
-                }
-                stats.wrs += out.count;
-                stats.completionGroups += out.count && static_cast<bool>(out.group);
-                stats.dstSges += out.dstSges;
-                stats.railBytes[rail] += out.bytes;
-                stats.bytes += out.bytes;
-                if (result.IsError()) {
-                    break;
-                }
+    struct Flight {
+        size_t rail;
+        Submitted work;
+    };
+    std::array<Flight, MAX_PACKED_RAILS * MAX_PIPELINE> pending;
+    std::array<size_t, MAX_PACKED_RAILS> active{};
+    size_t first = 0;
+    size_t size = 0;
+    auto drain = [&] {
+        auto &item = pending[first];
+        auto rc = wait(item.rail, item.work, stats.completed);
+        if (result.IsOk() && rc.IsError()) {
+            result = rc;
+        }
+        --active[item.rail];
+        --size;
+        first = (first + 1) % pending.size();
+    };
+    stats.drained = false;
+    for (size_t pos = 0; pos < plan.longest && result.IsOk(); pos += chain) {
+        if ((!refill || depth == 1) && pos % (chain * depth) == 0) {
+            while (size) {
+                drain();
             }
         }
-        for (size_t i = 0; i < issued; ++i) {
-            auto &out = submitted[i];
-            if (!out.count) {
+        for (size_t rail = 0; rail < plan.rails.size() && result.IsOk(); ++rail) {
+            const auto &list = plan.rails[rail];
+            if (pos >= list.size()) {
                 continue;
             }
-            auto rc = wait(i % MAX_PACKED_RAILS, out, stats.completed);
-            if (result.IsOk() && rc.IsError()) {
+            while (active[rail] >= depth && result.IsOk()) {
+                drain();
+            }
+            while (result.IsOk()) {
+                auto &item = pending[(first + size) % pending.size()];
+                item.rail = rail;
+                auto &out = item.work;
+                out = Submitted{};
+                out.canDrain = size != 0;
+                auto rc = post(rail, list.data() + pos, std::min(chain, list.size() - pos), out);
+                if (out.blockedCredits && !out.count) {
+                    ++stats.creditStalls;
+                    if (size) {
+                        drain();
+                    }
+                    continue;
+                }
                 result = rc;
+                if (out.count) {
+                    ++active[rail];
+                    ++size;
+                    stats.rails += pos == 0;
+                    stats.wrs += out.count;
+                    stats.completionGroups += static_cast<bool>(out.group);
+                    stats.dstSges += out.dstSges;
+                    stats.railBytes[rail] += out.bytes;
+                    stats.bytes += out.bytes;
+                }
+                break;
             }
         }
-        stats.drained = stats.completed == stats.wrs;
-        if (result.IsError()) {
-            break;
-        }
     }
+    while (size) {
+        drain();
+    }
+    stats.drained = stats.completed == stats.wrs;
     return result;
 }
 }  // namespace urma_read

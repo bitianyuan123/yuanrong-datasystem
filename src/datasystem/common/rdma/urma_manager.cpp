@@ -813,27 +813,12 @@ Status UrmaManager::ServerEventHandleThreadMain()
     }
     // Run this method until serverStop is called.
     while (!serverStop_.load()) {
-        std::unordered_set<uint64_t> successCompletedReqs;
-        std::unordered_map<uint64_t, int> failedCompletedReqs;
-        Status rc = PollJfcWait(urmaResource_->GetJfc(), MAX_POLL_JFC_TRY_CNT, successCompletedReqs,
-                                failedCompletedReqs, FLAGS_urma_poll_size);
+        Status rc = PollJfcWait(urmaResource_->GetJfc(), MAX_POLL_JFC_TRY_CNT, FLAGS_urma_poll_size);
         if (rc.IsError() && rc.GetCode() != K_TRY_AGAIN) {
             LOG_FIRST_AND_EVERY_N(ERROR, K_URMA_ERROR_LOG_EVERY_N)
-                << "[URMA_POLL_ERROR] PollJfcWait failed: " << rc.ToString()
-                << ", successCount=" << successCompletedReqs.size() << ", failedCount=" << failedCompletedReqs.size();
+                << "[URMA_POLL_ERROR] PollJfcWait failed: " << rc.ToString();
         }
 
-        // push it into request set
-        // we do not need lock for finishedRequests_ as its accessed only by single thread
-        if (successCompletedReqs.size()) {
-            finishedRequests_.insert(successCompletedReqs.begin(), successCompletedReqs.end());
-        }
-        if (failedCompletedReqs.size()) {
-            failedRequests_.insert(failedCompletedReqs.begin(), failedCompletedReqs.end());
-            for (const auto &kv : failedCompletedReqs) {
-                finishedRequests_.insert(kv.first);
-            }
-        }
         // notify threads waiting on any finishedRequests
         CheckAndNotify();
     }
@@ -842,7 +827,9 @@ Status UrmaManager::ServerEventHandleThreadMain()
 
 Status UrmaManager::CheckAndNotify()
 {
-    // if no finished requests, no need to notify
+    for (const auto &failure : failedRequests_) {
+        finishedRequests_.insert(failure.first);
+    }
     if (finishedRequests_.empty()) {
         return Status::OK();
     }
@@ -1116,9 +1103,7 @@ Status UrmaManager::CheckCompletionRecordStatus(urma_cr_t completeRecords[], int
     return Status::OK();
 }
 
-Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
-                                std::unordered_set<uint64_t> &successCompletedReqs,
-                                std::unordered_map<uint64_t, int> &failedCompletedReqs, const uint64_t numPollCRS)
+Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount, const uint64_t numPollCRS)
 {
     constexpr uint32_t maxBatch = 16;
     CHECK_FAIL_RETURN_STATUS(numPollCRS > 0 && numPollCRS <= maxBatch, K_INVALID,
@@ -1145,7 +1130,9 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
             CHECK_FAIL_RETURN_STATUS(cnt >= 0 && static_cast<uint64_t>(cnt) <= numPollCRS, K_URMA_ERROR,
                                      "Invalid URMA completion count");
             if (cnt > 0) {
-                auto rc = CheckCompletionRecordStatus(completeRecords, cnt, successCompletedReqs, failedCompletedReqs);
+                auto rc = CheckCompletionRecordStatus(completeRecords, cnt, finishedRequests_, failedRequests_);
+                // A busy JFC may never become empty while other requests keep submitting.
+                CheckAndNotify();
                 if (rc.IsError() && status.IsOk()) {
                     status = rc;
                 }
@@ -1186,7 +1173,7 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
                                     FormatString("[URMA_POLL_JFC]: call urma_poll_jfc failed, ret:%d, suggest: %s", cnt,
                                                  URMA_ERROR_SUGGEST));
         } else if (cnt > 0) {
-            return CheckCompletionRecordStatus(completeRecords, cnt, successCompletedReqs, failedCompletedReqs);
+            return CheckCompletionRecordStatus(completeRecords, cnt, finishedRequests_, failedRequests_);
         }
         if (serverStop_.load()) {
             LOG(INFO) << "Worker exiting.";
@@ -1670,16 +1657,25 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
 #else
     CHECK_FAIL_RETURN_STATUS(peer.dstSgeLimit == 1, K_NOT_SUPPORTED, "Mock READ does not support scatter");
 #endif
+    out.credits = std::shared_ptr<urma_read::ReadCredits>(jetty, &jetty->nativeReadCredits_);
+    if (!out.credits->TryTake(count)) {
+        out.blockedCredits = count;
+        return Status(K_TRY_AGAIN, "Native READ send queue full");
+    }
     size_t created = 0;
     Raii cancel([&] {
+        if (out.count < count) {
+            out.credits->Release(count - out.count);
+        }
         for (size_t i = out.count; i < created; ++i) {
             DeleteEvent(out.keys[i]);
         }
     });
+    const auto firstId = requestId_.fetch_add(count, std::memory_order_relaxed);
     for (; created < count; ++created) {
         auto &wr = work.wrs[created];
         wr.tjetty = target;
-        wr.user_ctx = GenerateReqId();
+        wr.user_ctx = firstId + created;
         RETURN_IF_NOT_OK(CreateEvent(wr.user_ctx, connection, jetty, peer.address, wr.rw.src.sge->len,
                                      UrmaEvent::OperationType::READ, nullptr, &out, created));
         out.keys[created] = wr.user_ctx;
@@ -1703,18 +1699,25 @@ Status UrmaManager::WaitNativeReads(const urma_read::Submitted &submitted, const
         for (size_t i = 0; i < submitted.count; ++i) {
             DeleteEvent(submitted.keys[i]);
         }
+        submitted.credits->Release(submitted.count);
         completed += submitted.count;
         return Status::OK();
     }
     // Partial posts, failed CQEs and timeouts must retain the per-WR cleanup and diagnostics.
     Status result;
+    size_t settled = 0;
     for (size_t i = 0; i < submitted.count; ++i) {
         auto rc = WaitToFinish(submitted.keys[i], remainingMs());
+        settled += rc.IsOk() || rc.GetCode() == K_URMA_ERROR;
         if (rc.IsOk()) {
             ++completed;
         } else if (result.IsOk()) {
             result = rc;
         }
+    }
+    // Unknown completions keep their slots quarantined until Jetty replacement.
+    if (settled) {
+        submitted.credits->Release(settled);
     }
     if (result.IsError()) {
         std::lock_guard<std::mutex> lock(retainedDestinationsMutex_);

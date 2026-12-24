@@ -376,7 +376,11 @@ public:
     bool MarkInvalid()
     {
         bool expected = true;
-        return valid_.compare_exchange_strong(expected, false);
+        if (!valid_.compare_exchange_strong(expected, false)) {
+            return false;
+        }
+        nativeReadCredits_.Close();
+        return true;
     }
 
     Status ModifyToError();
@@ -391,6 +395,8 @@ public:
     std::weak_ptr<UrmaConnection> GetConnection() const;
 
 private:
+    friend class UrmaManager;
+    urma_read::ReadCredits nativeReadCredits_;
     static std::atomic<uint32_t> counter_;
     urma_jetty_t *raw_ = nullptr;
     std::shared_ptr<UrmaJfr> sharedJfr_;

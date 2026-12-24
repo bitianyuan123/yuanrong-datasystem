@@ -290,6 +290,158 @@ TEST(NativeReadPlan, PipelineDrainsPreviousChainsAfterPartialPost)
     }
 }
 
+TEST(NativeReadPlan, RefillReusesOneSlotBeforeWaveDrains)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 500, 67, 1));
+    for (bool refill : { false, true }) {
+        NativeReadStats stats;
+        size_t waits = 0;
+        auto post = [&](size_t, const Piece *p, size_t n, Submitted &out) {
+            EXPECT_EQ(n, 1u);
+            EXPECT_LT(stats.posts - waits, 3u);
+            if (++stats.posts == 4) {
+                EXPECT_EQ(waits, refill ? 1u : 3u);
+            }
+            out.count = n;
+            out.keys[0] = p->destination;
+            return Result{};
+        };
+        auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+            EXPECT_EQ(out.keys[0], 500 + waits++);
+            completed += out.count;
+            return Result{};
+        };
+        ASSERT_TRUE(Execute<Result>(plan, stats, post, wait, 1, 3, refill).IsOk());
+        EXPECT_EQ(waits, 67u);
+        EXPECT_TRUE(stats.drained);
+    }
+}
+
+TEST(NativeReadPlan, RefillStopsAfterFirstFailedWaitAndReapsEveryPostedPrefix)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 500, 31, 1));
+    ASSERT_TRUE(plan.Add(1, 100, 100, 600, 9, 1));
+    NativeReadStats stats;
+    size_t waits = 0;
+    auto post = [&](size_t, const Piece *, size_t n, Submitted &out) {
+        ++stats.posts;
+        out.count = n;
+        return Result{};
+    };
+    auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+        ++waits;
+        completed += out.count - size_t(waits == 2);
+        return Result{ waits != 2 };
+    };
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, 4, 2, true).IsError());
+    EXPECT_EQ(stats.posts, 5u);
+    EXPECT_EQ(waits, stats.posts);
+    EXPECT_FALSE(stats.drained);
+    EXPECT_EQ(stats.wrs, 20u);
+    EXPECT_EQ(stats.completed, 19u);
+}
+
+TEST(NativeReadPlan, SaturationDrainsOwnChainsBeforeSleepingAndNeverRepostsAReceivedPrefix)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 500, 8, 1));
+    NativeReadStats stats;
+    size_t waits = 0;
+    auto post = [&](size_t, const Piece *p, size_t n, Submitted &out) {
+        if (stats.posts - waits == 2) {
+            EXPECT_TRUE(out.canDrain);
+            out.blockedCredits = n;
+            return Result{ false };
+        }
+        EXPECT_EQ(p->destination, 500 + stats.posts);
+        ++stats.posts;
+        out.count = n;
+        return Result{};
+    };
+    auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+        ++waits;
+        completed += out.count;
+        return Result{};
+    };
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, 1, 4).IsOk());
+    EXPECT_EQ(stats.posts, 8u);
+    EXPECT_EQ(waits, 8u);
+    EXPECT_EQ(stats.creditStalls, 6u);
+    EXPECT_TRUE(stats.drained);
+}
+
+TEST(NativeReadPlan, InitialSubmissionsAcrossThreadsUseAllRails)
+{
+    RailCursor cursor;
+    std::vector<std::future<size_t>> jobs;
+    for (size_t i = 0; i < 16; ++i) {
+        jobs.emplace_back(std::async(std::launch::async, [&] {
+            EXPECT_EQ(cursor.Next(1), 0u);
+            return cursor.Next(4);
+        }));
+    }
+    std::array<size_t, 4> counts{};
+    for (auto &job : jobs) {
+        ++counts.at(job.get());
+    }
+    for (auto value : counts) {
+        EXPECT_EQ(value, 4u);
+    }
+}
+
+TEST(NativeReadPlan, AdmissionIsBoundedPerJettyAndUnknownCompletionsStayCharged)
+{
+    ReadCredits a;
+    ReadCredits b;
+    ASSERT_TRUE(a.TryTake(ReadCredits::LIMIT));
+    ASSERT_FALSE(a.TryTake(1));
+    ASSERT_TRUE(b.TryTake(CHAIN));
+    EXPECT_FALSE(a.WaitForRetry(1, 1));
+    auto waiter = std::async(std::launch::async, [&] {
+        return a.WaitForRetry(CHAIN, 5000) && a.TryTake(CHAIN);
+    });
+    a.Release(CHAIN);
+    ASSERT_TRUE(waiter.get());
+    a.Release(ReadCredits::LIMIT - 1);
+    EXPECT_FALSE(a.TryTake(ReadCredits::LIMIT));
+    EXPECT_TRUE(a.TryTake(ReadCredits::LIMIT - 1));
+    a.Release(ReadCredits::LIMIT);
+    b.Release(CHAIN);
+    b.Close();
+    EXPECT_FALSE(b.TryTake(1));
+    EXPECT_TRUE(b.WaitForRetry(1, 1));
+}
+
+TEST(NativeReadPlan, ContendingCallersMakeProgressWithinCapacity)
+{
+    ReadCredits credits;
+    std::vector<std::future<bool>> jobs;
+    std::atomic<size_t> live{ 0 };
+    for (size_t i = 0; i < 8; ++i) {
+        jobs.emplace_back(std::async(std::launch::async, [&] {
+            for (size_t j = 0; j < 128; ++j) {
+                while (!credits.TryTake(CHAIN)) {
+                    if (!credits.WaitForRetry(CHAIN, 5000)) {
+                        return false;
+                    }
+                }
+                EXPECT_LE(live.fetch_add(CHAIN) + CHAIN, ReadCredits::LIMIT);
+                std::this_thread::yield();
+                live.fetch_sub(CHAIN);
+                credits.Release(CHAIN);
+            }
+            return true;
+        }));
+    }
+    for (auto &job : jobs) {
+        EXPECT_TRUE(job.get());
+    }
+    EXPECT_EQ(live.load(), 0u);
+    EXPECT_TRUE(credits.TryTake(ReadCredits::LIMIT));
+}
+
 TEST(NativeReadPlan, ProviderBadWrMustBelongToSubmittedList)
 {
     int chain[4]{};

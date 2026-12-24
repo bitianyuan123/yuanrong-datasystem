@@ -109,6 +109,15 @@ Detailed follow-up docs now exist for:
     while `enable_thp=true` leaves the process THP setting enabled and additionally applies `madvise(...,
 MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when the mapping is not using
     `MAP_HUGETLB`.
+  - Native READ uses one CQ poller per rail. In event mode the poller rearms before draining and dispatches each
+    batch immediately. `common/rdma/native_read_plan.h` limits each rail to `DS_NATIVE_READ_PIPELINE` chains.
+    With depth above one, `DS_NATIVE_READ_REFILL=1` (default) replenishes a free slot without a whole-wave
+    barrier. Set it to `0` before process start for comparison. Errors stop new posts and drain accepted prefixes.
+    Multi-rail starts rotate across threads. The single-rail path avoids the shared counter.
+  - B089 has one shared send Jetty per peer. Native READ reserves at most 192 of its 256 WRs after SGE
+    coalescing. On pressure, callers drain their own oldest chain before waiting outside map locks.
+    Unconfirmed completions keep their credits until Jetty replacement. Check sampled
+    `URMA_NATIVE_READ_PRESSURE` logs and `tests/ut/common/rdma/native_read_plan_test.cpp`.
   - `rdma` always builds fast-transport wrapper pieces and conditionally adds URMA and RDMA implementations.
   - URMA write chunking is capped by the smaller of device capability and `urma_max_write_size_mb`; the flag defaults
     to `4` MB and is validated in the range `[1, 2048]` MB.
