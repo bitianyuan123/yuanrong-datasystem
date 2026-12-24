@@ -17,6 +17,7 @@
 #ifndef DATASYSTEM_COMMON_OBJECT_CACHE_NATIVE_READ_H
 #define DATASYSTEM_COMMON_OBJECT_CACHE_NATIVE_READ_H
 
+#include <algorithm>
 #include <chrono>
 #include <mutex>
 #include <unordered_map>
@@ -58,9 +59,10 @@ struct Window {
 struct GrantFence {
     uint64_t sequence = 0;
     Op::Operation last = Op::UNSPECIFIED;
+    bool detached = false;
     bool Advance(uint64_t next, Op::Operation op)
     {
-        if (!next || next < sequence || (next == sequence && op != last)
+        if (detached || !next || next < sequence || (next == sequence && op != last)
             || ((last == Op::RELEASE || last == Op::CLOSE) && last != op)) {
             return false;
         }
@@ -73,12 +75,17 @@ struct GrantFence {
 // Protected by Session::mutex. Shared keys have one physical pin per session.
 class GrantSets {
 public:
+    GrantSets() = default;
+    GrantSets(GrantSets &&) = default;
+    GrantSets &operator=(GrantSets &&) = default;
+
     void Add(const std::string &id, const std::vector<std::string> &keys)
     {
         auto &members = groups_[id];
         for (const auto &key : keys) {
-            if (members.insert(key).second) {
-                ++refs_[key];
+            auto &entry = *refs_.try_emplace(key, 0).first;
+            if (members.insert(&entry).second) {
+                ++entry.second;
             }
         }
     }
@@ -96,9 +103,10 @@ public:
         }
         auto it = groups_.find(id);
         if (it != groups_.end()) {
-            for (const auto &key : it->second) {
-                if (refs_.at(key) == 1) {
-                    keys.push_back(key);
+            keys.reserve(it->second.size());
+            for (auto *entry : it->second) {
+                if (entry->second == 1) {
+                    keys.push_back(entry->first);
                 }
             }
         }
@@ -108,17 +116,19 @@ public:
     bool Contains(const std::string &id, const std::string &key) const
     {
         auto it = groups_.find(id);
-        return it != groups_.end() && it->second.count(key) != 0;
+        auto ref = refs_.find(key);
+        return it != groups_.end() && ref != refs_.end() && it->second.count(&*ref) != 0;
     }
 
     void Remove(const std::string &id, const std::string &key)
     {
         auto it = groups_.find(id);
-        if (it == groups_.end() || !it->second.erase(key)) {
+        auto ref = refs_.find(key);
+        if (it == groups_.end() || ref == refs_.end() || !it->second.erase(&*ref)) {
             return;
         }
-        if (--refs_.at(key) == 0) {
-            refs_.erase(key);
+        if (--ref->second == 0) {
+            refs_.erase(ref);
         }
         if (it->second.empty()) {
             groups_.erase(it);
@@ -131,9 +141,10 @@ public:
         if (it == groups_.end()) {
             return;
         }
-        for (const auto &key : it->second) {
-            if (--refs_.at(key) == 0) {
-                refs_.erase(key);
+        for (auto *ref : it->second) {
+            auto current = refs_.find(ref->first);
+            if (--current->second == 0) {
+                refs_.erase(current);
             }
         }
         groups_.erase(it);
@@ -142,11 +153,37 @@ public:
     bool Held(const std::string &key) const { return refs_.count(key) != 0; }
     size_t Keys() const { return refs_.size(); }
     size_t Count() const { return groups_.size(); }
+    bool Sole(const std::string &id) const { return groups_.size() == 1 && groups_.count(id); }
 
 private:
-    std::unordered_map<std::string, std::unordered_set<std::string>> groups_;
-    std::unordered_map<std::string, size_t> refs_;
+    // unordered_map nodes remain stable across rehash. Erase only after the final group releases its edge.
+    using Refs = std::unordered_map<std::string, size_t>;
+    Refs refs_;
+    std::unordered_map<std::string, std::unordered_set<const Refs::value_type *>> groups_;
 };
+
+inline std::string ClientPrefix(const std::string &registration)
+{
+    return "client/" + std::to_string(registration.size()) + ":" + registration;
+}
+
+inline std::string RecoveryTicket(const std::string &key, const std::string &id, const std::string &registration)
+{
+    return key + '\0' + id + registration;
+}
+
+inline bool ParseRecovery(const std::string &ticket, std::string &key, NativeReadRequestPb &request)
+{
+    const auto split = ticket.find('\0');
+    if (split == std::string::npos || !split || ticket.size() - split <= 1 + UUID_SIZE
+        || ticket.size() - split > 1 + UUID_SIZE + 256) {
+        return false;
+    }
+    key = ticket.substr(0, split);
+    request.set_session(ticket.substr(split + 1, UUID_SIZE));
+    request.set_retired_registration(ticket.substr(split + 1 + UUID_SIZE));
+    return true;
+}
 
 struct Session {
     std::mutex mutex;
@@ -229,7 +266,20 @@ struct Session {
         return residentKeys && (residentKeys >= limit || count > limit - residentKeys);
     }
 
-    void Reset()
+    bool CanClear(const std::string &id) const
+    {
+        if (!grants.Sole(id) || quarantine || !pendingDrops.empty() || grants.Keys() != residentKeys) {
+            return false;
+        }
+        if (mode == "worker") {
+            return std::all_of(proxyKeys.begin(), proxyKeys.end(), [&](const auto &key) { return grants.Held(key); });
+        }
+        return std::all_of(bindings.begin(), bindings.end(), [&](const auto &entry) {
+            return grants.Held(entry.first);
+        });
+    }
+
+    void ClearBindings()
     {
         residentKeys = 0;
         counters["resident_keys"] = 0;
@@ -238,10 +288,16 @@ struct Session {
         pendingPeers.clear();
         bindings.clear();
         grants = {};
-        inbound = {};
         counters["pending_drops"] = 0;
         counters["held_keys"] = 0;
         counters["grant_sets"] = 0;
+        closed = false;
+    }
+
+    void Reset()
+    {
+        ClearBindings();
+        inbound = {};
         peers.clear();
         id.clear();
         firstKey.clear();

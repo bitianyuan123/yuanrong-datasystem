@@ -75,6 +75,7 @@ public:
      */
     Status Get(std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> &serverApi);
 
+    void DisconnectNativeReads(const std::string &registration);
     Status ApplyPeerReadLease(const BatchGetObjectRemoteReqPb &req, NativeReadReplyPb &reply);
 
     /**
@@ -217,9 +218,10 @@ public:
 private:
     std::shared_ptr<native_read::Exports> nativeExports_ = std::make_shared<native_read::Exports>();
     native_read::ProxyTable nativeProxies_;
+    Status DrainNativeProxy(const std::string &id, const std::shared_ptr<native_read::Session> &state, bool clear);
     Status NativePeerRequest(const std::string &address, const std::string &session,
                              BatchGetObjectRemoteReqPb &batch, NativeReadReplyPb &reply, uint64_t sequence,
-                             bool trim = false);
+                             bool trim = false, bool clear = false);
     Status BindNativeSources(const std::vector<std::string> &cold, native_read::Session &state);
     Status PrepareNativeWindow(const std::vector<std::string> &keys, native_read::Session &state,
                                NativeReadReplyPb &reply);

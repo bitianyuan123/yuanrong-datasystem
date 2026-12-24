@@ -658,6 +658,7 @@ ds_cc_library(
         "packed_multirail.h",
     ],
     deps = [
+        "//src/datasystem/worker/client_manager",
         "//src/datasystem/common/ak_sk:hasher",
         "//src/datasystem/common/object_cache:native_read",
         "//src/datasystem/common/rdma:packed_rails",

@@ -17,6 +17,7 @@
 /**
  * Description: Defines the worker service Get process.
  */
+#include "datasystem/worker/client_manager/client_manager.h"
 #include "datasystem/worker/object_cache/packed_intervals.h"
 #include "datasystem/worker/object_cache/service/worker_oc_service_get_impl.h"
 #include "datasystem/worker/object_cache/interval_owner_hints.h"
@@ -97,6 +98,7 @@ using namespace datasystem::worker;
 using namespace datasystem::master;
 DS_DEFINE_uint32(native_read_pool_mb, 0, "Native READ pin limit per worker in MiB. Zero disables.");
 DS_DEFINE_bool(native_read_trusted_client, false, "Allow direct reads only on an isolated trusted UB fabric.");
+DS_DEFINE_bool(native_read_offline_recovery, false, "Trusted offline recovery after external DMA fencing.");
 
 namespace datasystem {
 namespace object_cache {
@@ -257,7 +259,7 @@ Status WorkerOcServiceGetImpl::ApplyPeerReadLease(const BatchGetObjectRemoteReqP
 
 Status WorkerOcServiceGetImpl::NativePeerRequest(const std::string &address, const std::string &session,
                                                 BatchGetObjectRemoteReqPb &batch, NativeReadReplyPb &reply,
-                                                uint64_t sequence, bool trim)
+                                                uint64_t sequence, bool trim, bool clear)
 {
     std::shared_ptr<WorkerRemoteWorkerOCApi> stub;
     RETURN_IF_NOT_OK(CreateRemoteWorkerApi(address, localAddress_, akSkManager_, stub));
@@ -265,7 +267,7 @@ Status WorkerOcServiceGetImpl::NativePeerRequest(const std::string &address, con
     control->set_session(session);
     bool release = !batch.requests_size();
     control->set_sequence(sequence);
-    control->set_operation(release ? NativeReadRequestPb::RELEASE
+    control->set_operation(release ? (clear ? NativeReadRequestPb::CLEAR : NativeReadRequestPb::RELEASE)
                                    : (trim ? NativeReadRequestPb::DROP : NativeReadRequestPb::BIND));
     if (release) {
         batch.add_requests()->set_read_size(1);
@@ -473,24 +475,31 @@ Status WorkerOcServiceGetImpl::HandleNativeRead(const GetReqPb &req, const std::
     const auto &request = req.native_read();
     CHECK_FAIL_RETURN_STATUS(request.session().size() == UUID_SIZE && !req.client_id().empty(), K_INVALID,
                              "Missing native read session");
-    std::string principal = "client/" + std::to_string(tenant.size()) + ":" + tenant + req.client_id();
+    auto client = ClientManager::Instance().GetClientInfo(ClientKey::Intern(req.client_id()));
+    CHECK_FAIL_RETURN_STATUS(client && client->AcceptsNativeReads(), K_NOT_READY, "Inactive native read client");
+    const auto principal = native_read::ClientPrefix(req.client_id()) + tenant;
     rsp.mutable_native_read()->set_session(request.session());
     rsp.mutable_native_read()->set_sequence(request.sequence());
-    if (request.operation() == Op::BIND || request.operation() == Op::RELEASE || request.operation() == Op::DROP) {
+    if (request.operation() == Op::RECOVER) {
+        return nativeExports_->Recover(tenant, request);
+    }
+    if (request.operation() == Op::BIND || request.operation() == Op::RELEASE || request.operation() == Op::DROP
+        || request.operation() == Op::CLEAR) {
         CHECK_FAIL_RETURN_STATUS(FLAGS_native_read_trusted_client, K_NOT_SUPPORTED, "Direct Client READ disabled");
         return nativeExports_->Apply(*objectTable_, localAddress_, ShmEnable(), principal, request, keys,
-                                    std::vector<uint64_t>(keys.size(), 0), *rsp.mutable_native_read());
+                                    std::vector<uint64_t>(keys.size(), 0), *rsp.mutable_native_read(), false, client);
     }
     CHECK_FAIL_RETURN_STATUS(FLAGS_native_read_pool_mb && ShmEnable() && IsUrmaEnabled()
-                                 && ClientShmEnabled(ClientKey::Intern(req.client_id()))
-                                 && IsRegisterWholeArenaEnabled()
+                                 && client->ShmEnabled() && IsRegisterWholeArenaEnabled()
                                  && (request.operation() == Op::READ || request.operation() == Op::CLOSE
-                                     || request.operation() == Op::PREPARE || request.operation() == Op::TRIM),
+                                     || request.operation() == Op::PREPARE || request.operation() == Op::TRIM
+                                     || request.operation() == Op::CLEAR_PROXY),
                              K_NOT_SUPPORTED, "Native Worker READ requires local SHM and registered URMA arena");
     auto id = principal + request.session();
     std::shared_ptr<native_read::Session> state;
     {
         std::lock_guard<std::mutex> guard(nativeProxies_.mutex);
+        CHECK_FAIL_RETURN_STATUS(client->AcceptsNativeReads(), K_NOT_READY, "Inactive native read client");
         auto &sessions = nativeProxies_.sessions;
         if (!sessions.count(id)) {
             if (nativeProxies_.closed.count(id)) {
@@ -509,9 +518,15 @@ Status WorkerOcServiceGetImpl::HandleNativeRead(const GetReqPb &req, const std::
         state = sessions.at(id);
     }
     std::lock_guard<std::mutex> guard(state->mutex);
-    CHECK_FAIL_RETURN_STATUS(!state->quarantine, K_RUNTIME_ERROR, "Native DMA quarantined");
+    CHECK_FAIL_RETURN_STATUS(client->AcceptsNativeReads() && !state->quarantine
+                                 && (!state->closed || request.operation() == Op::CLOSE
+                                     || request.operation() == Op::CLEAR_PROXY),
+                             K_NOT_READY, "Native DMA quarantined or session closing");
     CHECK_FAIL_RETURN_STATUS(state->inbound.Advance(request.sequence(), request.operation()), K_INVALID,
                              "Stale native proxy control");
+    if (request.operation() == Op::CLEAR_PROXY) {
+        return DrainNativeProxy(id, state, true);
+    }
     if (request.operation() == Op::PREPARE) {
         return PrepareNativeWindow(keys, *state, *rsp.mutable_native_read());
     }
@@ -551,11 +566,65 @@ Status WorkerOcServiceGetImpl::HandleNativeRead(const GetReqPb &req, const std::
         CHECK_FAIL_RETURN_STATUS(!state->closed, K_INVALID, "Closing native session");
         return ReadNativeWindow(req, keys, groups, *state, rsp);
     }
+    return DrainNativeProxy(id, state, false);
+}
+
+void WorkerOcServiceGetImpl::DisconnectNativeReads(const std::string &registration)
+{
+    nativeExports_->Disconnect(registration);
+    const auto prefix = native_read::ClientPrefix(registration);
+    decltype(nativeProxies_.sessions) lost;
+    {
+        std::lock_guard<std::mutex> guard(nativeProxies_.mutex);
+        for (const auto &entry : nativeProxies_.sessions) {
+            if (entry.first.compare(0, prefix.size(), prefix) == 0) {
+                lost.insert(entry);
+            }
+        }
+    }
+    if (lost.empty()) {
+        return;
+    }
+    auto &timeout = reqTimeoutDuration;
+    auto saved = timeout;
+    Raii restore([&] { timeout = saved; });
+    constexpr int64_t cleanupMs = 2000;
+    timeout.Init(cleanupMs);
+    for (auto &[id, state] : lost) {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        state->inbound.detached = true;
+        if (state->quarantine) {
+            LOG(ERROR) << "Native proxy DMA not drained, holding destination and " << state->bindings.size()
+                       << " remote grants";
+            continue;
+        }
+        auto rc = DrainNativeProxy(id, state, false);
+        constexpr int retries = 2;
+        for (int retry = 0; rc.IsError() && retry < retries && timeout.CalcRealRemainingTime() > 0; ++retry) {
+            rc = DrainNativeProxy(id, state, false);
+        }
+        LOG_IF_ERROR(rc, "Detached proxy peer release unconfirmed, grants remain fenced");
+    }
+}
+
+Status WorkerOcServiceGetImpl::DrainNativeProxy(const std::string &id,
+                                                const std::shared_ptr<native_read::Session> &state, bool clear)
+{
+    CHECK_FAIL_RETURN_STATUS(!state->quarantine, K_NOT_READY, "Native proxy DMA not drained");
     state->closed = true;
+    Status result = Status::OK();
     for (const auto &[address, peer] : state->peers) {
         BatchGetObjectRemoteReqPb batch;
         NativeReadReplyPb reply;
-        RETURN_IF_NOT_OK(NativePeerRequest(address, peer, batch, reply, state->NextSequence()));
+        auto rc = NativePeerRequest(address, peer, batch, reply, state->NextSequence(), false, clear);
+        if (rc.IsError()) {
+            result = rc;
+        }
+    }
+    RETURN_IF_NOT_OK(result);
+    if (clear) {
+        state->ClearBindings();
+        return Status::OK();
     }
     std::lock_guard<std::mutex> tableGuard(nativeProxies_.mutex);
     auto found = nativeProxies_.sessions.find(id);

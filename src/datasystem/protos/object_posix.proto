@@ -174,10 +174,14 @@ message NativeReadRequestPb {
     PREPARE = 5;
     DROP = 6;
     TRIM = 7;
+    CLEAR = 8;
+    CLEAR_PROXY = 9;
+    RECOVER = 10;
   }
   Operation operation = 1;
   bytes session = 2;
   uint64 sequence = 3;
+  bytes retired_registration = 4;
 }
 
 message NativeReadGrantPb {

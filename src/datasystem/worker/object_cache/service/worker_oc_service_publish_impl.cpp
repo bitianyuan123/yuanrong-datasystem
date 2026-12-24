@@ -17,6 +17,7 @@
 /**
  * Description: Defines the worker service processing publish process.
  */
+#include "datasystem/worker/client_manager/client_manager.h"
 #include "datasystem/worker/object_cache/service/worker_oc_service_publish_impl.h"
 #include "datasystem/worker/object_cache/native_read_exports.h"
 
@@ -430,10 +431,14 @@ Status WorkerOcServicePublishImpl::PublishImpl(const PublishReqPb &req, PublishR
     if (req.has_commit_grant() && nativeExports_ && FLAGS_native_read_trusted_client
         && req.existence() == ExistenceOptPb::NX && req.commit_grant().operation() == NativeReadRequestPb::BIND
         && !req.client_id().empty() && IsIndexedMemoryObject(namespaceUri, req.data_size())) {
-        const auto principal = "client/" + std::to_string(tenantId.size()) + ":" + tenantId + req.client_id();
+        auto client = ClientManager::Instance().GetClientInfo(ClientKey::Intern(req.client_id()));
+        if (!client || !client->AcceptsNativeReads()) {
+            return Status::OK();
+        }
+        const auto principal = native_read::ClientPrefix(req.client_id()) + tenantId;
         NativeReadReplyPb reply;
         const auto grantRc = nativeExports_->Apply(*objectTable_, localAddress_, ShmEnable(), principal,
-                                                  req.commit_grant(), { namespaceUri }, { 0 }, reply, true);
+                                                  req.commit_grant(), { namespaceUri }, { 0 }, reply, true, client);
         // NX has committed even if its optional lease could not be prepared.
         if (grantRc.IsOk()) {
             resp.mutable_commit_grant()->Swap(&reply);

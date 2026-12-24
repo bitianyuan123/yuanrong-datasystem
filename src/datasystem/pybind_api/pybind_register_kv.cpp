@@ -624,6 +624,15 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
              py::arg("keys") = std::vector<std::string>{}, py::call_guard<py::gil_scoped_release>())
         .def("ReleaseNativeKeys", &ObjectClientImpl::ReleaseNativeKeys, py::call_guard<py::gil_scoped_release>())
         .def("ReleaseNativeReads", &ObjectClientImpl::ReleaseNativeReads, py::call_guard<py::gil_scoped_release>())
+        .def("NativeReadRecoveryTicket", [](ObjectClientImpl &client, const std::string &anchor) {
+            std::string ticket;
+            {
+                py::gil_scoped_release release;
+                ticket = client.NativeReadRecoveryTicket(anchor);
+            }
+            return py::bytes(ticket);
+        })
+        .def("RecoverNativeReads", &ObjectClientImpl::RecoverNativeReads, py::call_guard<py::gil_scoped_release>())
         .def("NativeReadStats", &ObjectClientImpl::NativeReadStatsSnapshot, py::call_guard<py::gil_scoped_release>())
         .def("ReadPackedIntervals", &ReadIntervals<true>, py::call_guard<py::gil_scoped_release>())
         .def("GetReadOnlyBuffers",

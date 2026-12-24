@@ -386,6 +386,8 @@ public:
     Status ReleaseNativeGrants(const std::string &group, const std::vector<std::string> &keys = {});
     Status ReleaseNativeKeys(const std::vector<std::string> &keys);
     Status ReleaseNativeReads();
+    std::string NativeReadRecoveryTicket(const std::string &anchor);
+    Status RecoverNativeReads(const std::string &ticket);
     std::unordered_map<std::string, uint64_t> NativeReadStatsSnapshot()
     {
         std::lock_guard<std::mutex> guard(nativeReader_.mutex);
@@ -774,7 +776,8 @@ private:
     Status CheckNativeCapacity(const std::vector<std::string> &keys);
     Status DropNativeKeys(const std::vector<std::string> &keys);
     Status NativeReadRpc(NativeReadRequestPb::Operation op, const std::vector<std::string> &keys,
-                         const std::vector<ReadParam> &ranges, GetRspPb &response, uint32_t &version);
+                         const std::vector<ReadParam> &ranges, GetRspPb &response, uint32_t &version,
+                         const NativeReadRequestPb *recovery = nullptr);
     Status PullNativeRanges(const std::vector<std::string> &keys, const std::vector<ReadParam> &ranges,
                             uint64_t total, native_read::Window &window, NativeReadReplyPb &summary);
     friend Buffer;
