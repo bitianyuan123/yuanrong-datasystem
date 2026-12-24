@@ -54,6 +54,25 @@ endif()
 find_package(URMA REQUIRED)
 include_directories(${URMA_INCLUDE_DIR})
 
+include(CheckCXXSourceCompiles)
+include(CMakePushCheckState)
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_INCLUDES "${URMA_INCLUDE_DIR}")
+# The opcode can be an enum constant rather than a preprocessor macro.
+unset(DS_URMA_HAS_BOND_STATUS CACHE)
+check_cxx_source_compiles("
+#include <ub/umdk/urma/urma_api.h>
+#include <ub/umdk/urma/urma_ubagg.h>
+int main() {
+    bondp_query_port_status_out_t status{};
+    return status.port_count + BONDP_USER_CTL_QUERY_PORT_STATUS;
+}" DS_URMA_HAS_BOND_STATUS)
+cmake_pop_check_state()
+if (NOT DS_URMA_HAS_BOND_STATUS)
+    message(STATUS "URMA SDK lacks bonding port status. Physical port queries remain enabled.")
+    add_compile_definitions(DS_URMA_NO_BOND_STATUS)
+endif()
+
 add_definitions(-DUSE_URMA)
 if (URMA_OVER_UB)
     message(STATUS "Build URMA over UB")

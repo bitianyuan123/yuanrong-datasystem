@@ -36,6 +36,7 @@
 
 namespace datasystem {
 namespace {
+#ifndef DS_URMA_NO_BOND_STATUS
 using NativePortKey = std::tuple<uint32_t, uint32_t, uint32_t>;
 
 struct NativePortStatus {
@@ -83,6 +84,7 @@ Status DecodePortStatus(const bondp_query_port_status_out_t &statusOut, size_t o
     portStatus = std::move(decoded);
     return Status::OK();
 }
+#endif
 
 Status QueryPhysicalPorts(void *physicalDevice, std::vector<UbPortStatus> &portStatus)
 {
@@ -116,6 +118,9 @@ Status UrmaPortStatusProvider::QueryPortStatus(std::vector<UbPortStatus> &portSt
     if (physicalDevice_ != nullptr) {
         return QueryPhysicalPorts(physicalDevice_, portStatus);
     }
+#ifdef DS_URMA_NO_BOND_STATUS
+    RETURN_STATUS(K_NOT_SUPPORTED, "The installed URMA SDK cannot query bonding port status");
+#else
     bondp_query_port_status_out_t statusOut{};
     urma_user_ctl_in_t in{ .addr = 0, .len = 0, .opcode = BONDP_USER_CTL_QUERY_PORT_STATUS };
     using OutputLength = decltype(urma_user_ctl_out_t{}.len);
@@ -127,6 +132,7 @@ Status UrmaPortStatusProvider::QueryPortStatus(std::vector<UbPortStatus> &portSt
         RETURN_STATUS(K_URMA_ERROR, FormatString("Failed to query URMA port status, ret = %d", ret));
     }
     return DecodePortStatus(statusOut, static_cast<size_t>(out.len), portStatus);
+#endif
 }
 
 }  // namespace datasystem
