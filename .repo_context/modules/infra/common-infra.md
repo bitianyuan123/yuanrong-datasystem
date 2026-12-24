@@ -163,6 +163,13 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     value, so an old Worker that reports affinity disabled preserves the old no-binding behavior during upgrade. NUMA
     topology discovery or `mbind` failure logs a warning and skips the remaining bindings instead of failing Client
     initialization.
+  - Native READ uses one CQ poller per rail. In event mode the poller rearms before draining and dispatches each
+    batch immediately. `common/rdma/native_read_plan.h` limits each rail to `DS_NATIVE_READ_PIPELINE` chains.
+    With depth above one, `DS_NATIVE_READ_REFILL=1` (default) replenishes a free slot without a whole-wave
+    barrier. Set it to `0` before process start for comparison. Errors stop new posts and drain accepted prefixes.
+    Multi-rail starts rotate across threads. The single-rail path avoids the shared counter.
+  - Native READ acquires the normal per-peer send lane and its post permit. Completion and failure still
+    settle the lane by generation. See `tests/ut/common/rdma/native_read_plan_test.cpp` for refill and drain tests.
   - `rdma` always builds fast-transport wrapper pieces and conditionally adds URMA and RDMA implementations.
   - Fast-transport `Event` completion waits use `bthread::Mutex` and `bthread::ConditionVariable`. A BRPC handler waiting for
     URMA or UCP completion therefore suspends its bthread instead of blocking the scheduler's worker pthread; completion

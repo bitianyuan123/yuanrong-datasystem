@@ -348,7 +348,14 @@ public:
     std::unordered_map<std::string, uint64_t> NativeReadStatsSnapshot()
     {
         std::lock_guard<std::mutex> guard(nativeReader_.mutex);
-        return nativeReader_.counters;
+        auto counters = nativeReader_.counters;
+        counters["concurrency_limit"] = nativeReader_.concurrencyLimit;
+        counters["inflight"] = nativeReader_.inflight;
+        counters["peak_inflight"] = nativeReader_.peakInflight;
+        counters["hot_batches"] = nativeReader_.hotBatches;
+        counters["queue_waits"] = nativeReader_.queueWaits;
+        counters["queue_wait_ns"] = nativeReader_.queueWaitNs;
+        return counters;
     }
 
     Status ReadPackedIntervals(const std::vector<ReadRangeParam> &intervals,
@@ -758,9 +765,10 @@ private:
     Status DropNativeKeys(const std::vector<std::string> &keys);
     Status NativeReadRpc(NativeReadRequestPb::Operation op, const std::vector<std::string> &keys,
                          const std::vector<ReadRangeParam> &ranges, GetRspPb &response, uint32_t &version,
-                         const NativeReadRequestPb *recovery = nullptr);
+                         const NativeReadRequestPb *recovery = nullptr, native_read::SessionAccess *access = nullptr);
     Status PullNativeRanges(const std::vector<std::string> &keys, const std::vector<ReadRangeParam> &ranges,
-                            uint64_t total, native_read::Window &window, NativeReadReplyPb &summary);
+                            uint64_t total, native_read::Window &window, NativeReadReplyPb &summary,
+                            native_read::SessionAccess &access);
     Status BuildSetRouteContext(const HostPort &worker, SetRouteContext &routeContext);
     std::vector<HostPort> MergeWriteTargetExclusions(const std::vector<HostPort> &excludedWorkers) const;
 

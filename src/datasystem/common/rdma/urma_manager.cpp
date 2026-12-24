@@ -1327,27 +1327,12 @@ Status UrmaManager::ServerEventHandleThreadMain()
     UrmaWriteTrace pollTrace;
     // Run this method until serverStop is called.
     while (!serverStop_.load()) {
-        std::unordered_set<uint64_t> successCompletedReqs;
-        std::unordered_map<uint64_t, int> failedCompletedReqs;
-        Status rc = PollJfcWait(urmaResource_->GetJfc(), MAX_POLL_JFC_TRY_CNT, successCompletedReqs,
-                                failedCompletedReqs, pollTrace);
+        Status rc = PollJfcWait(urmaResource_->GetJfc(), MAX_POLL_JFC_TRY_CNT, pollTrace);
         if (rc.IsError() && rc.GetCode() != K_TRY_AGAIN) {
             LOG_EVERY_N(ERROR, K_URMA_ERROR_LOG_EVERY_N)
-                << "[URMA_POLL_ERROR] PollJfcWait failed: " << rc.ToString()
-                << ", successCount=" << successCompletedReqs.size() << ", failedCount=" << failedCompletedReqs.size();
+                << "[URMA_POLL_ERROR] PollJfcWait failed: " << rc.ToString();
         }
 
-        // push it into request set
-        // we do not need lock for finishedRequests_ as its accessed only by single thread
-        if (successCompletedReqs.size()) {
-            finishedRequests_.insert(successCompletedReqs.begin(), successCompletedReqs.end());
-        }
-        if (failedCompletedReqs.size()) {
-            failedRequests_.insert(failedCompletedReqs.begin(), failedCompletedReqs.end());
-            for (const auto &kv : failedCompletedReqs) {
-                finishedRequests_.insert(kv.first);
-            }
-        }
         // notify threads waiting on any finishedRequests
         CheckAndNotify(pollTrace);
     }
@@ -1363,7 +1348,9 @@ Status UrmaManager::CheckAndNotify(const UrmaWriteTrace &pollTrace)
             PruneRetainedTimeoutEvents(nowMs);
         }
     }
-    // if no finished requests, no need to notify
+    for (const auto &failure : failedRequests_) {
+        finishedRequests_.insert(failure.first);
+    }
     if (finishedRequests_.empty()) {
         return Status::OK();
     }
@@ -2278,8 +2265,7 @@ Status UrmaManager::CheckCompletionRecordStatus(urma_cr_t completeRecords[], int
     return Status::OK();
 }
 
-Status UrmaManager::DrainJfcCompletions(urma_jfc_t *jfc, std::unordered_set<uint64_t> &successCompletedReqs,
-    std::unordered_map<uint64_t, int> &failedCompletedReqs, UrmaWriteTrace &pollTrace)
+Status UrmaManager::DrainJfcCompletions(urma_jfc_t *jfc, UrmaWriteTrace &pollTrace)
 {
     Status pollStatus = Status::OK();
     std::array<urma_cr_t, URMA_COMPLETION_POLL_BATCH_SIZE> records{};
@@ -2294,18 +2280,19 @@ Status UrmaManager::DrainJfcCompletions(urma_jfc_t *jfc, std::unordered_set<uint
         if (completionCount > 0) {
             pollTrace.pollBeginUs = pollTimer.GetStartTimeStampUs();
             pollTrace.pollEndUs = pollTimer.GetEndTimeStampUs();
-            auto status = CheckCompletionRecordStatus(records.data(), completionCount, successCompletedReqs,
-                                                      failedCompletedReqs);
+            auto status = CheckCompletionRecordStatus(records.data(), completionCount, finishedRequests_,
+                                                      failedRequests_);
+            // A busy JFC may never become empty while other requests keep submitting.
+            CheckAndNotify(pollTrace);
             if (status.IsError() && pollStatus.IsOk()) {
                 pollStatus = status;
             }
         }
-    } while (completionCount > 0);
+    } while (completionCount > 0 && !serverStop_.load());
     return pollStatus;
 }
 
-Status UrmaManager::PollJfcEvent(urma_jfc_t *jfc, std::unordered_set<uint64_t> &successCompletedReqs,
-    std::unordered_map<uint64_t, int> &failedCompletedReqs, UrmaWriteTrace &pollTrace)
+Status UrmaManager::PollJfcEvent(urma_jfc_t *jfc, UrmaWriteTrace &pollTrace)
 {
     CHECK_FAIL_RETURN_STATUS(jfc != nullptr, K_URMA_ERROR, "URMA JFC is null");
     constexpr int maxEvents = 1;
@@ -2332,17 +2319,15 @@ Status UrmaManager::PollJfcEvent(urma_jfc_t *jfc, std::unordered_set<uint64_t> &
         jfcNeedsRearm_ = ds_urma_rearm_jfc(jfc, false) != URMA_SUCCESS;
     }
     // Arm before draining so a completion racing the last empty poll triggers the next wakeup.
-    auto rc = DrainJfcCompletions(jfc, successCompletedReqs, failedCompletedReqs, pollTrace);
+    auto rc = DrainJfcCompletions(jfc, pollTrace);
     CHECK_FAIL_RETURN_STATUS(!jfcNeedsRearm_, K_URMA_ERROR, "Failed to rearm URMA completion queue");
     return rc;
 }
 
-Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
-                                std::unordered_set<uint64_t> &successCompletedReqs,
-                                std::unordered_map<uint64_t, int> &failedCompletedReqs, UrmaWriteTrace &pollTrace)
+Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount, UrmaWriteTrace &pollTrace)
 {
     if (urmaResource_->IsEventModeEnabled()) {
-        return PollJfcEvent(urmaJfc, successCompletedReqs, failedCompletedReqs, pollTrace);
+        return PollJfcEvent(urmaJfc, pollTrace);
     }
     std::array<urma_cr_t, URMA_COMPLETION_POLL_BATCH_SIZE> completeRecords;
     int cnt;
@@ -2395,8 +2380,8 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
         } else if (cnt > 0) {
             pollTrace.pollBeginUs = timer.GetStartTimeStampUs();
             pollTrace.pollEndUs = timer.GetEndTimeStampUs();
-            return CheckCompletionRecordStatus(completeRecords.data(), cnt, successCompletedReqs,
-                                               failedCompletedReqs);
+            return CheckCompletionRecordStatus(completeRecords.data(), cnt, finishedRequests_,
+                                               failedRequests_);
         }
         if (serverStop_.load()) {
             LOG(INFO) << "Worker exiting.";
@@ -3338,10 +3323,11 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
             DeleteEvent(out.keys[i]);
         }
     });
+    const auto firstId = requestId_.fetch_add(count, std::memory_order_relaxed);
     for (; created < count; ++created) {
         auto &wr = work.wrs[created];
         wr.tjetty = target;
-        wr.user_ctx = GenerateReqId();
+        wr.user_ctx = (firstId + created) & URMA_EFFECTIVE_REQUEST_ID_MASK;
         RETURN_IF_NOT_OK(CreateEvent(wr.user_ctx, connection, lease, peer.address, wr.rw.src.sge->len,
                                      UrmaEvent::OperationType::READ, nullptr, nullptr, nullptr, std::nullopt,
                                      false, &out, created));

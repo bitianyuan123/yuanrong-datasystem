@@ -40,7 +40,7 @@
 
 namespace datasystem {
 
-// Borrowed from a locked Session. Build and submit synchronously before releasing the lock.
+// Session admission keeps grants pinned and immutable until synchronous submission and drain.
 struct NativeReadSpan {
     const UrmaRemoteAddrPb &remote;
     uint64_t offset;

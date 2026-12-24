@@ -1403,3 +1403,16 @@ vector+set per failover call.
   unchanged. Deploy readers before writers. Do not change the encoding when retrying a ticket.
 - Run `tests/python/test_hisparse_extents.py` and `test_hisparse.py` for the codec, ownership,
   retirement, permission holes, short reads and alternate integrity modes.
+
+### Concurrent native reads
+
+- Independent calls on one KVClient can overlap only after every physical key in that call has a
+  binding. `DS_NATIVE_READ_CONCURRENCY` is read once per process (1 by default, 2, 4, or 8).
+  Client and proxy Worker must both support parallel admission. Session counters distinguish
+  hot_batches, peak_inflight, queue_waits and queue_wait_ns. A peak counts admissions, not CQEs.
+- With a native reader, `HISPARSE_NATIVE_READ_SHARD_BYTES` defaults to zero. A positive threshold
+  allows the shared Python read pool to split large packed sparse calls between physical objects
+  when concurrency exceeds one. It preserves range checks and result order. Every admitted task
+  finishes before request guards and window reservations are released. The root drains the pool.
+- See NativeParallelTest and NativeReadSessionTest. Roll back by draining requests, removing the
+  Python sharding setting and restarting the private client and proxy with concurrency one.

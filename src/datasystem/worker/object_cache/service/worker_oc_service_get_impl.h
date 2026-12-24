@@ -289,7 +289,9 @@ private:
     Status PrepareNativeWindow(const std::vector<std::string> &keys, native_read::Session &state,
                                NativeReadReplyPb &reply);
     Status ReadNativeWindow(const GetReqPb &req, const std::vector<std::string> &keys,
-                            const std::vector<packed::Group> &groups, native_read::Session &state, GetRspPb &rsp);
+                            const std::vector<packed::Group> &groups, native_read::Session &state, GetRspPb &rsp,
+                            native_read::SessionAccess &access,
+                            const worker::ClientInfo &client);
     Status HandleNativeRead(const GetReqPb &req, const std::string &tenant, const std::vector<std::string> &keys,
                             const std::vector<packed::Group> &groups, GetRspPb &rsp);
     Status GetPacked(const GetReqPb &req, const std::string &tenantId,

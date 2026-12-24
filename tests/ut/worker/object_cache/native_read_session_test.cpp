@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <future>
+#include <thread>
 #include <gtest/gtest.h>
 #include "datasystem/common/object_cache/native_read.h"
 
@@ -95,6 +97,149 @@ protected:
     bool drained = true;
     unsigned complete = 2;
 };
+
+TEST_F(NativeReadSessionTest, OrderedControlFencesOutOfOrderResidentReads)
+{
+    EXPECT_EQ(ReadConcurrency(1), 1u);
+    EXPECT_EQ(ReadConcurrency(3), 1u);
+    EXPECT_EQ(ReadConcurrency(16), 1u);
+    EXPECT_EQ(ReadConcurrency(8), 8u);
+    ASSERT_TRUE(session.AdvanceProxy(5, Op::PREPARE, false));
+    ASSERT_TRUE(session.AdvanceProxy(8, Op::READ, true));
+    EXPECT_TRUE(session.AdvanceProxy(6, Op::READ, true));
+    EXPECT_FALSE(session.AdvanceProxy(7, Op::READ, false));
+    EXPECT_EQ(session.inbound.sequence, 8u);
+    EXPECT_FALSE(session.AdvanceProxy(5, Op::READ, true));
+    ASSERT_TRUE(session.AdvanceProxy(9, Op::TRIM, false));
+    ASSERT_TRUE(session.AdvanceProxy(11, Op::READ, true));
+    EXPECT_FALSE(session.AdvanceProxy(7, Op::READ, true));
+    ASSERT_TRUE(session.AdvanceProxy(12, Op::CLEAR_PROXY, false));
+    session.ClearBindings();
+    ASSERT_TRUE(session.AdvanceProxy(14, Op::READ, false));
+    ASSERT_TRUE(session.AdvanceProxy(16, Op::READ, true));
+    EXPECT_FALSE(session.AdvanceProxy(11, Op::READ, true));
+    EXPECT_FALSE(session.AdvanceProxy(13, Op::READ, true));
+    ASSERT_TRUE(session.AdvanceProxy(17, Op::CLOSE, false));
+    EXPECT_FALSE(session.AdvanceProxy(15, Op::READ, true));
+    EXPECT_FALSE(session.AdvanceProxy(18, Op::READ, true));
+}
+
+bool WaitForBlocked(Session &state, size_t waiters)
+{
+    const auto end = Clock::now() + std::chrono::seconds(3);
+    do {
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            if (state.waiters >= waiters) {
+                return true;
+            }
+        }
+        std::this_thread::yield();
+    } while (Clock::now() < end);
+    return false;
+}
+
+TEST_F(NativeReadSessionTest, ProxyReadersOverlapAndTrimDrainsBeforeRebinding)
+{
+    session.mode = "worker";
+    session.proxyKeys.emplace("x");
+    std::vector<std::string> keys{ "x" };
+    std::promise<void> firstReady, secondReady, release;
+    auto end = release.get_future().share();
+    auto read = [&](std::promise<void> &ready) {
+        SessionAccess guard(session, &keys, 2);
+        EXPECT_TRUE(guard.Concurrent());
+        SessionAccess::Io io(&guard);
+        ready.set_value();
+        EXPECT_EQ(end.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    };
+    auto first = std::async(std::launch::async, read, std::ref(firstReady));
+    auto second = std::async(std::launch::async, read, std::ref(secondReady));
+    EXPECT_EQ(firstReady.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_EQ(secondReady.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    auto queued = std::async(std::launch::async, [&] {
+        SessionAccess guard(session, &keys, 2);
+        return !guard.Concurrent() && !session.Has("x");
+    });
+    EXPECT_TRUE(WaitForBlocked(session, 1));
+    auto trim = std::async(std::launch::async, [&] {
+        SessionAccess exclusive(session);
+        EXPECT_EQ(session.inflight, 0u);
+        session.proxyKeys.erase("x");
+    });
+    EXPECT_TRUE(WaitForBlocked(session, 2));
+    release.set_value();
+    first.get();
+    second.get();
+    trim.get();
+    EXPECT_TRUE(queued.get());
+    EXPECT_EQ(session.peakInflight, 2u);
+    EXPECT_EQ(session.inflight, 0u);
+    EXPECT_EQ(session.hotBatches, 2u);
+    EXPECT_GE(session.queueWaits, 1u);
+    EXPECT_GT(session.queueWaitNs, 0u);
+}
+
+TEST_F(NativeReadSessionTest, SimultaneousUndrainedReadsRetainBothDestinations)
+{
+    std::vector<std::string> keys{ "x" };
+    std::promise<void> started, second;
+    auto posted = second.get_future().share();
+    auto issue = [&](bool slow) {
+        NativeReadReplyPb reply;
+        auto target = std::make_shared<int>(slow ? 1 : 2);
+        auto submit = [&](const auto &spans, NativeReadStats &stats) {
+            EXPECT_EQ(spans[0].remote.seg_data_offset(), 256);
+            if (slow) {
+                started.set_value();
+                EXPECT_EQ(posted.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+            }
+            stats.drained = false;
+            return Status(K_RUNTIME_ERROR, "lost completion");
+        };
+        SessionAccess guard(session, &keys, 2);
+        auto rc = Execute(session, rows, [](const Part &p) -> const std::string & { return p.key; },
+                          [](const Part &p) { return p.offset; }, [](const Part &p) { return p.length; },
+                          584, target, reply, submit, &guard);
+        EXPECT_TRUE(rc.IsError());
+        EXPECT_EQ(reply.bytes(), 0u);
+        if (!slow) {
+            second.set_value();
+        }
+    };
+    auto first = std::async(std::launch::async, issue, true);
+    EXPECT_EQ(started.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    issue(false);
+    first.get();
+    ASSERT_TRUE(session.quarantine);
+    ASSERT_EQ(session.additionalCount, 1u);
+    EXPECT_EQ(*static_cast<int *>(session.quarantine.get()), 2);
+    EXPECT_EQ(*static_cast<int *>(session.additionalHolds[0].get()), 1);
+    EXPECT_TRUE(Run().IsError());
+    EXPECT_EQ(calls, 0);
+    session.quarantine.reset();
+    session.additionalHolds[0].reset();
+}
+
+TEST_F(NativeReadSessionTest, UnknownAndMixedKeysCannotBorrowGrantTable)
+{
+    std::vector<std::string> bound{ "x" }, mixed{ "x", "y" };
+    {
+        SessionAccess guard(session, &mixed, 4);
+        EXPECT_FALSE(guard.Concurrent());
+    }
+    {
+        SessionAccess guard(session, &bound, 1);
+        EXPECT_FALSE(guard.Concurrent());
+    }
+    {
+        SessionAccess guard(session, &bound, 4);
+        EXPECT_TRUE(guard.Concurrent());
+    }
+    session.closed = true;
+    SessionAccess guard(session, &bound, 4);
+    EXPECT_FALSE(guard.Concurrent());
+}
 
 TEST_F(NativeReadSessionTest, BoundToOriginalRegistration)
 {
