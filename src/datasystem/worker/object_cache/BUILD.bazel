@@ -539,6 +539,8 @@ ds_cc_library(
     deps = [
         ":interval_owner_hints",
         ":packed_intervals",
+        "//src/datasystem/common/util:uuid_generator",
+        "//src/datasystem/common/rdma:packed_rails",
         ":worker_oc_service_impl",
         ":worker_worker_oc_service_impl_header",
         "//src/datasystem/common/flags:ds_flags",

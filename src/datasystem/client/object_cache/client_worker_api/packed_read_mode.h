@@ -7,11 +7,18 @@
 
 namespace datasystem {
 namespace object_cache {
-enum class PackedReadMode : uint32_t { ORDINARY = 0, WORKER_READ = 1, RELEASE = 2, PREPARE = 3 };
+enum class PackedReadMode : uint32_t {
+    ORDINARY = 0, WORKER_READ = 1, RELEASE = 2, PREPARE = 3, DIRECT_PREPARE = 4, DIRECT_RELEASE = 5
+};
+
+inline bool DirectReadControl(PackedReadMode mode)
+{
+    return mode == PackedReadMode::DIRECT_PREPARE || mode == PackedReadMode::DIRECT_RELEASE;
+}
 
 inline bool PackedReadControl(PackedReadMode mode)
 {
-    return mode == PackedReadMode::RELEASE || mode == PackedReadMode::PREPARE;
+    return mode == PackedReadMode::RELEASE || mode == PackedReadMode::PREPARE || DirectReadControl(mode);
 }
 
 inline bool PackedReadRequestAllowed(PackedReadMode mode, bool explicitlyPacked, bool hasIntervals)
@@ -21,6 +28,8 @@ inline bool PackedReadRequestAllowed(PackedReadMode mode, bool explicitlyPacked,
             return true;
         case PackedReadMode::WORKER_READ:
             return explicitlyPacked && hasIntervals;
+        case PackedReadMode::DIRECT_PREPARE:
+        case PackedReadMode::DIRECT_RELEASE:
         case PackedReadMode::PREPARE:
         case PackedReadMode::RELEASE:
             return explicitlyPacked && !hasIntervals;
@@ -40,6 +49,8 @@ inline bool PackedReadAckMatches(PackedReadMode mode, uint64_t requestedBytes, u
             return requestedBytes > 0 && readBytes == 0;
         case PackedReadMode::WORKER_READ:
             return requestedBytes > 0 && readBytes == requestedBytes;
+        case PackedReadMode::DIRECT_PREPARE:
+        case PackedReadMode::DIRECT_RELEASE:
         case PackedReadMode::PREPARE:
         case PackedReadMode::RELEASE:
             return requestedBytes == 0 && readBytes == 0;

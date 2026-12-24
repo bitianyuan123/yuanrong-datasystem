@@ -14,7 +14,10 @@ ds_cc_test(
 ds_cc_test(
     name = "packed_read_lease_test",
     srcs = ["object_cache/packed_read_lease_test.cpp"],
-    deps = ["//src/datasystem/worker/object_cache:packed_intervals"],
+    deps = [
+        "//src/datasystem/common/rdma:packed_rails",
+        "//src/datasystem/worker/object_cache:packed_intervals",
+    ],
 )
 
 ds_cc_test(

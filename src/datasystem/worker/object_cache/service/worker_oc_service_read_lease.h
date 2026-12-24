@@ -34,12 +34,23 @@ struct ReadGrant {
     uint64_t serial = 0;
     std::string epoch;
     UrmaRemoteAddrPb location;
+    std::unique_ptr<DirectReadGrantPb> direct;
     std::shared_ptr<ShmUnit> pendingTarget;
     uint64_t charge = 0;
     ReadState state = ReadState::PENDING;
 };
 
-struct ReadConsumer : ReadLedger<ReadGrant> {};
+inline std::string ReadScope(const GetReqPb &req)
+{
+    if (req.packed_read_mode() == DIRECT_PREPARE || req.packed_read_mode() == DIRECT_RELEASE) {
+        return req.client_id() + '\0' + req.direct_read_session();
+    }
+    return req.client_id();
+}
+
+struct ReadConsumer : ReadLedger<ReadGrant> {
+    DirectSessions directSessions;
+};
 
 }  // namespace packed
 }  // namespace object_cache

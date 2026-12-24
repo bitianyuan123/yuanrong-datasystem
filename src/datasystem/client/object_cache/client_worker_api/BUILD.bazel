@@ -102,6 +102,7 @@ ds_cc_library(
     name = "iclient_worker_api",
     hdrs = [
         "iclient_worker_api.h",
+        "direct_read_grant.h",
         "packed_read_mode.h",
     ],
     deps = [

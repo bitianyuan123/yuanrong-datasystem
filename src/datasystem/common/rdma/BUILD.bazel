@@ -10,7 +10,7 @@ package(
 # Header-only target: needed by common_shared_memory (breaks cycle)
 ds_cc_library(
     name="packed_rails",
-    hdrs=["packed_rails.h"],
+    hdrs=["packed_rails.h", "packed_read_export.h"],
 )
 
 ds_cc_library(
@@ -104,6 +104,7 @@ ds_cc_library(
         "urma_async_event_handler.h",
         "urma_info.h",
         "urma_manager.h",
+        "urma_read_export.h",
         "urma_resource.h",
         "rdma_util.h",
     ],

@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "datasystem/client/object_cache/client_worker_api/direct_read_grant.h"
 #include "datasystem/client/object_cache/client_worker_api/packed_read_mode.h"
 #include "datasystem/client/client_worker_common_api.h"
 #include "datasystem/client/listen_worker.h"
@@ -100,6 +101,7 @@ struct GetParam {
     const void *ubPreAllocHandle = nullptr;  // Pre-allocated UB handle (type-erased, non-owning).
     bool packedIntervals = false;
     PackedReadMode packedReadMode = PackedReadMode::ORDINARY;
+    const DirectReadOptions *directRead = nullptr;
 };
 
 struct PiplnRh2dParam {

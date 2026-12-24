@@ -161,6 +161,25 @@ message RemoteH2DHostInfoPb {
   RemoteH2DDataInfoPb data_info = 3;
 }
 
+message DirectReadRailPb {
+  uint32 index = 1;
+  uint32 jetty_id = 2;
+  uint32 jetty_token = 3;
+  // Network byte order: EID[16], UASID, token ID, VA, length, read-only attributes, segment token.
+  bytes segment = 4;
+}
+
+message DirectReadGrantPb {
+  string owner = 1;
+  string epoch = 2;
+  string token = 3;
+  uint64 version = 4;
+  uint64 size = 5;
+  repeated DirectReadRailPb rails = 6;
+  oneof identity { uint32 object_index = 7; }
+  string key = 8;
+}
+
 message GetReqPb {
   int64 sub_timeout = 1;
   repeated string object_keys = 2;
@@ -182,6 +201,9 @@ message GetReqPb {
   repeated uint32 read_interval_counts = 40;
   // 0 = ordinary packed Get, 1 = strict Worker READ, 2 = retire, 3 = preauthorize without payload.
   uint32 packed_read_mode = 44;
+  // Modes 4 and 5 prepare and retire client-issued READ grants for one session.
+  string direct_read_session = 46;
+  uint32 direct_read_rails = 47;
 
   // put to the end, the previous data is used to generate AK and SK signatures.
   uint64 timestamp = 100;
@@ -228,6 +250,9 @@ message GetRspPb {
   uint32 read_interval_version = 40;
   uint32 packed_read_mode = 44;
   uint64 packed_read_bytes = 45;
+  string direct_read_session = 46;
+  uint32 direct_read_rails = 47;
+  repeated DirectReadGrantPb direct_read_grants = 48;
 }
 
 message DecreaseReferenceRequest {

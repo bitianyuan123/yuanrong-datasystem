@@ -75,6 +75,8 @@ message BatchGetObjectRemoteReqPb {
   repeated string packed_lease_tokens = 46;
   string packed_owner_epoch = 47;
   repeated uint64 packed_lease_serials = 48;
+  string direct_read_session = 49;
+  uint32 direct_read_rails = 50;
 
   // put to the end, the previous data is used to generate AK and SK signatures.
   uint64 timestamp = 100;
@@ -93,6 +95,7 @@ message BatchGetObjectRemoteRspPb {
   uint32 packed_lease_mode = 44;
   repeated string packed_lease_tokens = 45;
   repeated UrmaRemoteAddrPb packed_lease_sources = 46;
+  repeated DirectReadGrantPb direct_read_grants = 48;
   string packed_owner_epoch = 47;
 }
 

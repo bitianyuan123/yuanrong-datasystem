@@ -16,7 +16,9 @@
 State cache client python interface.
 """
 from __future__ import absolute_import
+import os
 import re
+import struct
 from collections import namedtuple
 from enum import Enum
 from typing import List
@@ -182,6 +184,67 @@ class _PackedIntervalBuffers(_IntervalBuffers):
 
 
 _PACKED_MEMORY_KEY = re.compile(r"hs1\.[0-9a-f]{64}\.m\.data[23]\.[0-9a-f]{64}\.([1-9][0-9]{0,19})\.[0-9a-f]{64}")
+
+
+_DIRECT_BATCH_SIZE = 1024
+_DIRECT_SEGMENT = struct.Struct("!16sIIQQII")
+_DIRECT_UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+_DIRECT_SESSION = re.compile(r"[0-9a-f]{32}")
+_DIRECT_READ_ONLY = 0x41
+_DIRECT_RESERVED_TOKEN = 0xACFE
+
+
+def _direct_keys(keys, rails, session):
+    if type(rails) is not int or not 1 <= rails <= 4:
+        raise ValueError("Direct READ requires 1 to 4 rails")
+    if type(session) is not str or not _DIRECT_SESSION.fullmatch(session):
+        raise ValueError("Direct READ requires a 32-character lowercase hexadecimal session")
+    selected = {}
+    for key in keys:
+        match = _PACKED_MEMORY_KEY.fullmatch(key) if isinstance(key, str) else None
+        if not match or int(match.group(1)) >= 1 << 64 or key in selected:
+            raise ValueError("Direct READ requires distinct data2/data3 memory keys")
+        selected[key] = int(match.group(1))
+    if not selected:
+        raise ValueError("Empty direct READ batch")
+    return selected
+
+
+def _direct_port(port, index, size, page_size):
+    if not isinstance(port, dict) or type(port.get("index")) is not int or port["index"] != index:
+        raise RuntimeError("Invalid direct READ rail index")
+    jetty = port.get("jetty_id")
+    auth = port.get("jetty_token")
+    wire = port.get("segment")
+    if (type(jetty) is not int or not 0 < jetty < 1 << 32 or type(auth) is not int or not 0 < auth < 1 << 32
+            or auth == _DIRECT_RESERVED_TOKEN or type(wire) is not bytes or len(wire) != _DIRECT_SEGMENT.size):
+        raise RuntimeError("Invalid direct READ endpoint")
+    eid, uasid, _, va, length, attributes, token = _DIRECT_SEGMENT.unpack(wire)
+    rounded = ((size + page_size - 1) // page_size) * page_size
+    if (not any(eid) or not va or va % page_size or length != rounded or va + length >= 1 << 64
+            or attributes != _DIRECT_READ_ONLY or token in (0, _DIRECT_RESERVED_TOKEN)):
+        raise RuntimeError("Direct READ requires an isolated, read-only segment covering exactly the rounded payload")
+    return {"index": index, "eid": eid, "uasid": uasid, "jetty_id": jetty, "jetty_token": auth, "segment": wire}
+
+
+def _direct_grant(raw, key, size, rails, page_size):
+    if not isinstance(raw, dict) or raw.get("key") != key or type(raw.get("size")) is not int or raw["size"] != size:
+        raise RuntimeError("Direct READ object identity or size mismatch")
+    owner, epoch, token = raw.get("owner"), raw.get("epoch"), raw.get("token")
+    version, ports = raw.get("version"), raw.get("rails")
+    if (type(owner) is not str or not 0 < len(owner) <= 256
+            or type(epoch) is not str or not _DIRECT_UUID.fullmatch(epoch)
+            or type(token) is not str or not _DIRECT_UUID.fullmatch(token)
+            or type(version) is not int or not 0 < version < 1 << 64
+            or not isinstance(ports, list) or len(ports) != rails):
+        raise RuntimeError("Invalid direct READ owner, generation, token or rail count")
+    result = [_direct_port(port, i, size, page_size) for i, port in enumerate(ports)]
+    if len({(port["eid"], port["uasid"]) for port in result}) != rails:
+        raise RuntimeError("Duplicate direct READ rail")
+    if len({port["segment"][24:40] for port in result}) != 1:
+        raise RuntimeError("Inconsistent direct READ extent across rails")
+    return {"key": key, "owner": owner, "epoch": epoch, "token": token, "version": version, "size": size,
+            "rails": result}
 
 
 def _read_packed_intervals(client, groups, *, worker_read=False):
@@ -711,6 +774,51 @@ class KVClient:
             raise RuntimeError("Packed reads require a compatible native client and local worker route")
         self._packed_intervals = enabled
         self._packed_singletons = singletons
+
+    def supports_direct_reads(self) -> bool:
+        """Check the local binding only. Each Worker must explicitly confirm the requested operation."""
+        return self.supports_read_intervals() and all(
+            callable(getattr(self._client, name, None)) for name in ("PrepareDirectReads", "ReleaseDirectReads"))
+
+    def prepare_direct_reads(self, keys, rails, session):
+        """Obtain ordered, read-only URMA grants. Use one fresh session per lifetime.
+
+        The segment may include isolated page padding. Read only offsets in [0, grant["size"]).
+        The caller owns cleanup for every attempted key, including after an ambiguous failure.
+        """
+        if not self.supports_direct_reads():
+            raise RuntimeError("Direct READ requires a matching native SDK and local worker route")
+        sizes = _direct_keys(keys, rails, session)
+        ordered = list(sizes)
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if page_size <= 0:
+            raise RuntimeError("Unknown system page size")
+        grants, tokens, epochs = [], set(), {}
+        for first in range(0, len(ordered), _DIRECT_BATCH_SIZE):
+            batch = ordered[first:first + _DIRECT_BATCH_SIZE]
+            status, rows = self._client.PrepareDirectReads(batch, rails, session)
+            if status.is_error():
+                raise RuntimeError(status.to_string())
+            if not isinstance(rows, list) or len(rows) != len(batch):
+                raise RuntimeError("Incomplete direct READ batch")
+            for key, row in zip(batch, rows):
+                grant = _direct_grant(row, key, sizes[key], rails, page_size)
+                owner, epoch, token = grant["owner"], grant["epoch"], grant["token"]
+                if token in tokens or epochs.setdefault(owner, epoch) != epoch:
+                    raise RuntimeError("Duplicate direct READ token or mixed owner generations")
+                tokens.add(token)
+                grants.append(grant)
+        return grants
+
+    def release_direct_reads(self, keys, session, *, rails=1):
+        """After draining DMA and unimporting segments, retire exactly this session. Retry with the same arguments."""
+        if not self.supports_direct_reads():
+            raise RuntimeError("Direct READ unavailable")
+        ordered = list(_direct_keys(keys, rails, session))
+        for first in range(0, len(ordered), _DIRECT_BATCH_SIZE):
+            status = self._client.ReleaseDirectReads(ordered[first:first + _DIRECT_BATCH_SIZE], rails, session)
+            if status.is_error():
+                raise RuntimeError(status.to_string())
 
     def supports_worker_read(self) -> bool:
         """Check the local binding. Both workers must separately enable and acknowledge READ."""

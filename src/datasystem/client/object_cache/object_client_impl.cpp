@@ -3126,6 +3126,34 @@ Status BuildPackedRead(const std::vector<ReadParam> &intervals, std::vector<std:
     return Status::OK();
 }
 
+Status CheckDirectReadReply(const GetRspPb &rsp, const std::vector<std::string> &keys, PackedReadMode mode,
+                            const DirectReadOptions *options)
+{
+    if (!options) {
+        CHECK_FAIL_RETURN_STATUS(rsp.direct_read_session().empty() && !rsp.direct_read_rails()
+                                     && !rsp.direct_read_grants_size(),
+                                 K_RUNTIME_ERROR, "Unexpected direct READ capability");
+        return Status::OK();
+    }
+    const bool prepare = mode == PackedReadMode::DIRECT_PREPARE;
+    CHECK_FAIL_RETURN_STATUS(direct_read::ValidAck(*options, rsp.direct_read_session(), rsp.direct_read_rails(),
+                                                  rsp.direct_read_grants_size(), prepare ? keys.size() : 0),
+                             K_RUNTIME_ERROR, "Wrong direct READ session, rail count or grant count");
+    if (!prepare) {
+        return Status::OK();
+    }
+    const auto pageBytes = sysconf(_SC_PAGESIZE);
+    CHECK_FAIL_RETURN_STATUS(pageBytes > 0, K_RUNTIME_ERROR, "Cannot determine page size");
+    std::unordered_set<std::string_view> tokens;
+    for (int i = 0; i < rsp.direct_read_grants_size(); ++i) {
+        const auto &grant = rsp.direct_read_grants(i);
+        CHECK_FAIL_RETURN_STATUS(direct_read::ValidGrant(grant, keys[i], i, options->rails, pageBytes)
+                                     && tokens.emplace(grant.token()).second,
+                                 K_RUNTIME_ERROR, "Invalid direct READ grant");
+    }
+    return Status::OK();
+}
+
 Status CheckPackedReply(const GetRspPb &rsp, const std::vector<RpcMessage> &payloads,
                         const std::vector<std::string> &keys, const std::vector<uint64_t> &sizes,
                         PackedReadMode mode, uint64_t requestedBytes)
@@ -3187,9 +3215,27 @@ Status ObjectClientImpl::ReleaseWorkerIntervals(const std::vector<std::string> &
     return ReadPackedBatch({}, ignored, PackedReadMode::RELEASE, keys);
 }
 
+Status ObjectClientImpl::PrepareDirectReads(const std::vector<std::string> &keys, uint32_t rails,
+                                            const std::string &session, std::vector<DirectReadGrantPb> &grants)
+{
+    grants.clear();
+    DirectReadOptions options{ session, rails };
+    std::vector<Optional<Buffer>> ignored;
+    return ReadPackedBatch({}, ignored, PackedReadMode::DIRECT_PREPARE, keys, &options, &grants);
+}
+
+Status ObjectClientImpl::ReleaseDirectReads(const std::vector<std::string> &keys, uint32_t rails,
+                                            const std::string &session)
+{
+    DirectReadOptions options{ session, rails };
+    std::vector<Optional<Buffer>> ignored;
+    return ReadPackedBatch({}, ignored, PackedReadMode::DIRECT_RELEASE, keys, &options);
+}
+
 Status ObjectClientImpl::ReadPackedBatch(const std::vector<ReadParam> &intervals,
                                          std::vector<Optional<Buffer>> &buffers, PackedReadMode mode,
-                                         const std::vector<std::string> &controlKeys)
+                                         const std::vector<std::string> &controlKeys, const DirectReadOptions *direct,
+                                         std::vector<DirectReadGrantPb> *grants)
 {
     PerfPoint perfPoint(PerfKey::CLIENT_READ_OBJECT);
     buffers.clear();
@@ -3215,11 +3261,29 @@ Status ObjectClientImpl::ReadPackedBatch(const std::vector<ReadParam> &intervals
     GetParam params{ .objectKeys = keys, .subTimeoutMs = 0, .readParams = intervals, .queryL2Cache = false };
     params.packedIntervals = true;
     params.packedReadMode = mode;
+    params.directRead = direct;
+    bool confirmed = false;
+    std::unique_ptr<Raii> finish;
+    if (direct) {
+        const auto generation = workerApi->workerVersion_.load(std::memory_order_relaxed);
+        CHECK_FAIL_RETURN_STATUS(directReadRoutes_.Begin(*direct, workerApi->clientId_, workerApi->hostPort_.ToString(),
+                                                        generation, keys, mode == PackedReadMode::DIRECT_RELEASE),
+                                 K_INVALID, "Invalid, busy or stale direct READ session. Original route required");
+        finish = std::make_unique<Raii>([&] { directReadRoutes_.Finish(*direct, keys, confirmed); });
+    }
     GetRspPb rsp;
     std::vector<RpcMessage> payloads;
     uint32_t version = 0;
     RETURN_IF_NOT_OK(workerApi->Get(params, version, rsp, payloads));
     RETURN_IF_NOT_OK(CheckPackedReply(rsp, payloads, keys, sizes, mode, requestedBytes));
+    RETURN_IF_NOT_OK(CheckDirectReadReply(rsp, keys, mode, direct));
+    confirmed = mode == PackedReadMode::DIRECT_RELEASE;
+    if (grants) {
+        grants->reserve(keys.size());
+        for (auto &grant : *rsp.mutable_direct_read_grants()) {
+            grants->emplace_back(std::move(grant));
+        }
+    }
     if (control) {
         perfPoint.Record();
         return Status::OK();

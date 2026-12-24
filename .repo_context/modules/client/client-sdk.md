@@ -318,6 +318,33 @@
   empty mode 2 acknowledgement. Retry an ambiguous retirement with the same keys before
   reusing them. Retirement does not delete the object,
   release logical references or invalidate already returned payload buffers.
+- Client-issued READ uses optional modes 4 and 5. `KVClient.supports_direct_reads()` only
+  probes the local binding. Pass distinct volatile `data2`/`data3` keys and a fresh
+  `session = secrets.token_hex(16)` to `prepare_direct_reads(keys, rails, session)`. The SDK
+  splits calls at 1024 keys per RPC. Each Worker must acknowledge the operation, session
+  and rail count. A mode 1 or 3 reply cannot satisfy a direct request.
+- Each ordered grant contains `key, owner, epoch, token, version, size, rails`. Each of the
+  1–4 rails identifies a dedicated receiving Jetty with `index, eid, uasid, jetty_id,
+  jetty_token, segment`. Keep these capabilities private and out of logs. The 48-byte
+  segment uses network order `!16sIIQQII` for EID, UASID, token ID, base, registered bytes,
+  attributes and segment token. The SDK checks the read-only access bits, object size,
+  key/index and OS-page-rounded extent. Both hosts must agree on the page size.
+- The remote Worker copies a snapshot into a private, zero-padded allocation and registers
+  it read-only. Account for setup and registration separately from steady-state READ.
+  The client may read only offsets in `[0, size)`. Transport completion, GPU visibility
+  and consumer lifetimes remain the responsibility of the issuer.
+- Stop new posts, drain every issued transfer, then unimport the segments. Call
+  `release_direct_reads(keys, session, rails=rails)` on the original client route and tenant,
+  even after partial prepare. On a lost response, retry all attempted keys with the same
+  session and rail count. No partial result is exposed, but successful sub-batches may
+  already have remote allocations. A release closes the session to future preparation.
+  A changed client ID, worker address or registration generation cannot acknowledge an
+  outstanding lease through that client. Never revoke on ambiguous DMA completion.
+  A vanished client leaves its direct grants isolated until a verified drain. The
+  disconnected-client GC for mode 1 cannot prove that direct issuer DMA has stopped.
+- Check `tests/ut/client/packed_read_mode_test.cpp` and `TestReadIntervalBatches` in
+  `tests/python/test_kv_cache_client.py`. Hardware acceptance requires authenticated
+  workers, the opt-in export flag and a separate client-side issuer.
 - `ReadLease.shm_region()` borrows a complete SDK SHM payload for a trusted local registration
   cache. Hold the lease until DMA drains and access ends, and the independent mapping guard until
   deregistration. See `TestKVClientMethods.test_hisparse_shm_region`.

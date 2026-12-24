@@ -19,6 +19,8 @@
  */
 #include "datasystem/worker/object_cache/packed_intervals.h"
 #include "datasystem/worker/object_cache/packed_read_lease.h"
+#include "datasystem/common/rdma/packed_read_export.h"
+#include "datasystem/common/util/uuid_generator.h"
 #include "datasystem/worker/object_cache/packed_multirail.h"
 #include <atomic>
 #include "datasystem/common/flags/flags.h"
@@ -64,6 +66,7 @@
 #include "datasystem/common/perf/perf_manager.h"
 #include "datasystem/worker/object_cache/worker_oc_service_impl.h"
 
+DS_DEFINE_bool(hisparse_direct_read_exports, false, "Allow scoped, read-only URMA exports to DS clients.");
 DS_DECLARE_uint64(hisparse_worker_read_lease_bytes);
 DS_DECLARE_uint32(hisparse_worker_read_lease_entries);
 DS_DEFINE_uint32(hisparse_packed_stripe_bytes, 8192, "Minimum packed bytes to stripe on independent UDMA devices.");
@@ -158,13 +161,69 @@ struct PhysicalPin {
     uint64_t serial = 0;
     Source source;
     uint64_t charge = 0;
+    std::string directSession;
+    std::string publicId;
+    uint32_t rails = 0;
+    std::unique_ptr<ReadExportSnapshot> image;
+
+    bool Revoke()
+    {
+        return !image || image->Revoke();
+    }
+};
+
+struct OwnerTransactions {
+    std::mutex transaction;
+    std::map<std::string, std::pair<std::string, RetiredSerials>> retired;
 };
 
 struct ReadOwner {
-    std::mutex transaction;
+    OwnerTransactions worker;
+    OwnerTransactions direct;
     ReadLedger<PhysicalPin> pins;
-    std::map<std::string, std::pair<std::string, RetiredSerials>> retired;
+    std::array<std::shared_ptr<ReadExportEndpoint>, ReadExportSnapshot::MAX_RAILS> endpoints;
 };
+
+#ifdef USE_URMA
+static Status ExportSnapshot(PhysicalPin &pin, uint64_t bytes, ReadOwner &owner)
+{
+    auto &manager = UrmaManager::Instance();
+    pin.image = std::make_unique<ReadExportSnapshot>();
+    auto *data = static_cast<const uint8_t *>(pin.source.unit->GetPointer()) + pin.source.meta;
+    CHECK_FAIL_RETURN_STATUS(pin.image->Copy(data, bytes, pin.rails), K_OUT_OF_MEMORY, "READ snapshot allocation failed");
+    pin.source.guard.reset();
+    pin.source.unit.reset();
+    pin.publicId = GetStringUuid();
+    CHECK_FAIL_RETURN_STATUS(!pin.publicId.empty(), K_RUNTIME_ERROR, "Cannot generate grant identity");
+    for (uint32_t i = 0; i < pin.rails; ++i) {
+        auto &endpoint = owner.endpoints[i];
+        if (!endpoint) {
+            endpoint = manager.PackedRail(i).CreateReadExportEndpoint();
+        }
+        CHECK_FAIL_RETURN_STATUS(endpoint, K_NOT_SUPPORTED, "Dedicated URMA READ endpoint unavailable");
+        CHECK_FAIL_RETURN_STATUS(pin.image->Register(endpoint), K_URMA_ERROR, "READ snapshot registration rejected");
+    }
+    return Status::OK();
+}
+
+static Status DescribeSnapshot(const PhysicalPin &pin, DirectReadGrantPb &grant)
+{
+    CHECK_FAIL_RETURN_STATUS(pin.image, K_INVALID, "Missing direct READ snapshot");
+    grant.set_token(pin.publicId);
+    grant.set_key(pin.key);
+    grant.set_version(pin.source.version);
+    for (uint32_t j = 0; j < pin.rails; ++j) {
+        const auto *wire = pin.image->Wire(j);
+        CHECK_FAIL_RETURN_STATUS(wire, K_TRY_AGAIN, "Direct READ snapshot requires revocation");
+        auto *rail = grant.add_rails();
+        rail->set_index(j);
+        rail->set_jetty_id(wire->jettyId);
+        rail->set_jetty_token(wire->jettyToken);
+        rail->set_segment(wire->segment);
+    }
+    return Status::OK();
+}
+#endif
 }  // namespace packed
 
 Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteReqPb &req,
@@ -176,13 +235,21 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
     RETURN_STATUS(K_NOT_SUPPORTED, "Worker READ requires URMA");
 #else
     using namespace packed;
-    const bool acquire = req.packed_lease_mode() == ACQUIRE_READ;
+    const bool direct = req.packed_lease_mode() == DIRECT_PREPARE || req.packed_lease_mode() == DIRECT_RELEASE;
+    const bool acquire = req.packed_lease_mode() == ACQUIRE_READ || req.packed_lease_mode() == DIRECT_PREPARE;
     const auto &peer = req.packed_lease_peer();
     const int count = req.requests_size();
     CHECK_FAIL_RETURN_STATUS(akSkManager_ && akSkManager_->SystemAuthEnabled() && IsUrmaEnabled() && IsRegisterWholeArenaEnabled()
                                  && readOwner_ && FLAGS_hisparse_worker_read_lease_bytes,
                              K_NOT_SUPPORTED, "Worker READ requires authenticated Workers and registered arenas");
-    CHECK_FAIL_RETURN_STATUS((acquire || req.packed_lease_mode() == RELEASE_READ)
+    CHECK_FAIL_RETURN_STATUS(!direct || !acquire || (FLAGS_hisparse_direct_read_exports
+                                 && req.direct_read_rails() <= UrmaManager::Instance().PackedRailCount()),
+                             K_NOT_SUPPORTED, "Direct READ export is disabled or rails unavailable");
+    CHECK_FAIL_RETURN_STATUS(direct ? (count <= MAX_DIRECT_KEYS
+                                 && ValidDirectSession(req.direct_read_session(), req.direct_read_rails()))
+                                 : (req.direct_read_session().empty() && !req.direct_read_rails()),
+                             K_INVALID, "Invalid direct READ session");
+    CHECK_FAIL_RETURN_STATUS((direct || acquire || req.packed_lease_mode() == RELEASE_READ)
                                  && count > 0 && count <= MAX_RANGES && count == req.read_interval_counts_size()
                                  && count == req.packed_lease_tokens_size() && count == req.packed_lease_serials_size()
                                  && !req.interval_offsets_size()
@@ -197,9 +264,10 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
     CHECK_FAIL_RETURN_STATUS(!instance.empty() && (req.packed_owner_epoch().empty()
                                  || req.packed_owner_epoch() == instance), K_INVALID, "Owner epoch changed");
 
-    std::lock_guard<std::mutex> transaction(readOwner_->transaction);
+    auto &control = direct ? readOwner_->direct : readOwner_->worker;
+    std::lock_guard<std::mutex> transaction(control.transaction);
     RETURN_IF_NOT_OK(UrmaManager::Instance().CheckUrmaConnectionStable(peer, req.urma_instance_id()));
-    auto &sessions = readOwner_->retired;
+    auto &sessions = control.retired;
     CHECK_FAIL_RETURN_STATUS(sessions.count(peer) || sessions.size() < FLAGS_hisparse_worker_read_lease_entries,
                              K_OUT_OF_MEMORY, "Worker READ peer budget exhausted");
     auto &session = sessions[peer];
@@ -214,7 +282,11 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
     Raii cancel([&] {
         if (acquire && !accepted) {
             for (const auto &change : changes) {
-                pins.Erase(change.first, change.second);
+                if (change.second->Revoke()) {
+                    pins.Erase(change.first, change.second);
+                } else {
+                    LOG(ERROR) << "Failed to revoke a partial direct READ registration, retained for retry";
+                }
             }
         }
     });
@@ -234,7 +306,9 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
                                  K_INVALID, "Invalid Worker read lease descriptor");
         ReadLedger<PhysicalPin>::Key id{ peer, token };
         auto pin = pins.Find(id);
-        CHECK_FAIL_RETURN_STATUS(!pin || (pin->key == item.object_key() && pin->source.version == item.version()
+        CHECK_FAIL_RETURN_STATUS(!pin || (pin->directSession == req.direct_read_session()
+                                             && pin->rails == req.direct_read_rails() && pin->key == item.object_key()
+                                             && pin->source.version == item.version()
                                              && pin->serial == serial && pin->readerEpoch == req.urma_instance_id()),
                                  K_INVALID, "Wrong read lease identity");
         if (!acquire) {
@@ -249,16 +323,32 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
             pin->serial = serial;
             pin->key = item.object_key();
             pin->readerEpoch = req.urma_instance_id();
+            pin->directSession = req.direct_read_session();
+            pin->rails = req.direct_read_rails();
             const Group group{ 0, 0, 0, item.data_size() };
             auto object = ocClientWorkerSvc_->objectTable_->FindIfPresent(pin->key);
             RETURN_IF_NOT_OK(Pin(object, group, item.version(), WorkerOcServiceCrudCommonApi::ShmEnable(),
                                  pin->source, false));
             const auto &allocation = pin->source.unit->GetBackingAllocation();
-            pin->charge = allocation.size;
+            pin->charge = direct ? ReadExportSnapshot::Cost(item.data_size(), pin->rails) : allocation.size;
             changes.emplace_back(id, pin);
             CHECK_FAIL_RETURN_STATUS(pins.Insert(id, pin, FLAGS_hisparse_worker_read_lease_bytes,
-                                                  FLAGS_hisparse_worker_read_lease_entries, &allocation),
+                                                  FLAGS_hisparse_worker_read_lease_entries,
+                                                  direct ? nullptr : &allocation),
                                      K_OUT_OF_MEMORY, "Physical read lease budget exhausted");
+            if (direct) {
+                RETURN_IF_NOT_OK(ExportSnapshot(*pin, item.data_size(), *readOwner_));
+            }
+        }
+        if (direct) {
+            auto *grant = rsp.add_direct_read_grants();
+            grant->set_owner(localAddress_.ToString());
+            grant->set_epoch(instance);
+            grant->set_object_index(i);
+            grant->set_size(item.data_size());
+            RETURN_IF_NOT_OK(DescribeSnapshot(*pin, *grant));
+            rsp.add_packed_lease_tokens(token);
+            continue;
         }
         auto &unit = pin->source.unit;
         GetObjectRemoteReqPb location;
@@ -271,9 +361,15 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
         for (auto serial : req.packed_lease_serials()) {
             session.second.Mark(serial);
         }
+        bool complete = true;
         for (const auto &change : changes) {
-            pins.Erase(change.first, change.second);
+            if (change.second->Revoke()) {
+                pins.Erase(change.first, change.second);
+            } else {
+                complete = false;
+            }
         }
+        CHECK_FAIL_RETURN_STATUS(complete, K_TRY_AGAIN, "Unconfirmed direct READ revocation, retry release");
     }
     rsp.set_read_interval_version(packed::VERSION);
     rsp.set_packed_lease_mode(req.packed_lease_mode());

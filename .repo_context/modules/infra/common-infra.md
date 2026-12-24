@@ -32,6 +32,21 @@
   - `src/datasystem/common/device/CMakeLists.txt`
   - `src/datasystem/common/os_transport_pipeline/CMakeLists.txt`
 
+## Dedicated URMA read exports
+
+- `UrmaManager::CreateReadExportEndpoint` opens an independent RM receive context on
+  a physical device in `urma_read_export.h`. Each endpoint has its own CQ, JFR and Jetty.
+  Never give SDK clients the ordinary Worker Jetty token or whole-arena segment.
+- `packed_read_export.h` charges page-aligned snapshots per rail and retains the mapping
+  when unregister fails. The 48-byte network-order descriptor contains EID, UASID, token ID,
+  VA, padded length, attributes and a separate segment token. Accept only plain-token READ
+  permission and matching endpoint identity. The client must enforce the logical byte limit.
+- Build the standalone CPU check against the installed URMA headers using
+  `g++ -std=c++17 -I src -isystem "$URMA_HOME/include" tests/ut/common/rdma/urma_read_export_cpu.cc -o /tmp/read-export`.
+  Run `/tmp/read-export` separately. Its provider shim must stay out of the Worker and
+  combined unit-test binaries. Real Jetty import, hardware access control and CQ completion
+  require a hardware run.
+
 ## Responsibilities
 
 - Verified:

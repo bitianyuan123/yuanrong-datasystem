@@ -384,6 +384,11 @@ public:
 
     Status ReleaseWorkerIntervals(const std::vector<std::string> &keys);
 
+    Status PrepareDirectReads(const std::vector<std::string> &keys, uint32_t rails, const std::string &session,
+                              std::vector<DirectReadGrantPb> &grants);
+
+    Status ReleaseDirectReads(const std::vector<std::string> &keys, uint32_t rails, const std::string &session);
+
     /**
      * @brief Delete the given objects.
      * @param[in] objectKeys The vector of the object key.
@@ -752,8 +757,11 @@ public:
     std::string GetTransportType() const;
 
 private:
+    DirectReadRoutes directReadRoutes_;
+
     Status ReadPackedBatch(const std::vector<ReadParam> &intervals, std::vector<Optional<Buffer>> &buffers,
-                           PackedReadMode mode, const std::vector<std::string> &controlKeys = {});
+                           PackedReadMode mode, const std::vector<std::string> &controlKeys = {},
+                           const DirectReadOptions *direct = nullptr, std::vector<DirectReadGrantPb> *grants = nullptr);
 
     friend Buffer;
     friend DeviceBuffer;

@@ -89,11 +89,13 @@ Status WorkerOcServiceGetImpl::LeaseRpc(const std::string &address, BatchGetObje
         }
         RETURN_IF_NOT_OK(rc);
         const int expected = batch.packed_lease_mode() == packed::ACQUIRE_READ ? batch.requests_size() : 0;
+        const int direct = batch.packed_lease_mode() == packed::DIRECT_PREPARE ? batch.requests_size() : 0;
         CHECK_FAIL_RETURN_STATUS(!rsp.responses_size() && !rsp.packed_owner_epoch().empty()
                                      && (batch.packed_owner_epoch().empty()
                                          || batch.packed_owner_epoch() == rsp.packed_owner_epoch())
                                      && rsp.packed_lease_mode() == batch.packed_lease_mode()
-                                     && rsp.packed_lease_tokens_size() == expected
+                                     && rsp.packed_lease_tokens_size() == expected + direct
+                                     && rsp.direct_read_grants_size() == direct
                                      && rsp.packed_lease_sources_size() == expected,
                                  K_NOT_SUPPORTED, "Invalid Worker read lease acknowledgement");
         return Status::OK();
@@ -106,6 +108,10 @@ Status WorkerOcServiceGetImpl::RetireDisconnectedClient(const std::string &clien
     if (!readConsumer_) {
         return Status::OK();
     }
+    auto isolated = readConsumer_->directSessions.Disconnect(client, [&](const auto &session) {
+        return readConsumer_->HasScope(client + '\0' + session);
+    });
+    LOG_IF(WARNING, isolated) << "Direct READ client disconnected, isolated sessions=" << isolated;
     std::vector<std::string> keys;
     CHECK_FAIL_RETURN_STATUS(readConsumer_->EnterClient(client, keys), K_TRY_AGAIN, "Worker read lease busy");
     Raii leave([&] { readConsumer_->Leave(client, keys); });
@@ -132,6 +138,8 @@ Status WorkerOcServiceGetImpl::RetirePacked(const GetReqPb &req, const std::vect
     CHECK_FAIL_RETURN_STATUS(!req.read_offset_list_size() && !req.read_size_list_size()
                                  && !keys.empty() && req.read_interval_counts_size() == req.object_keys_size(),
                              K_INVALID, "Invalid Worker read lease release");
+    const auto scope = packed::ReadScope(req);
+    const bool direct = req.packed_read_mode() == packed::DIRECT_RELEASE;
     using Records = std::vector<std::shared_ptr<packed::ReadGrant>>;
     Status firstError;
     std::map<std::pair<std::string, std::string>, Records> routes;
@@ -140,7 +148,7 @@ Status WorkerOcServiceGetImpl::RetirePacked(const GetReqPb &req, const std::vect
         CHECK_FAIL_RETURN_STATUS(!req.read_interval_counts(i) && IndexedMemorySize(keys[i])
                                      && names.insert(keys[i]).second,
                                  K_INVALID, "Invalid Worker read lease key");
-        auto record = readConsumer_->Find({ req.client_id(), keys[i] });
+        auto record = readConsumer_->Find({ scope, keys[i] });
         if (record && record->state == packed::ReadState::QUARANTINED) {
             firstError = Status(K_RUNTIME_ERROR, "Worker READ completion unknown");
         } else if (record) {
@@ -150,7 +158,11 @@ Status WorkerOcServiceGetImpl::RetirePacked(const GetReqPb &req, const std::vect
     for (auto &[route, records] : routes) {
         CHECK_FAIL_RETURN_STATUS(packed::BeginRetire(records), K_RUNTIME_ERROR, "Worker READ completion unknown");
         BatchGetObjectRemoteReqPb batch;
-        batch.set_packed_lease_mode(packed::RELEASE_READ);
+        batch.set_packed_lease_mode(direct ? packed::DIRECT_RELEASE : packed::RELEASE_READ);
+        if (direct) {
+            batch.set_direct_read_session(req.direct_read_session());
+            batch.set_direct_read_rails(req.direct_read_rails());
+        }
         batch.set_packed_owner_epoch(route.second);
         for (const auto &record : records) {
             packed::AddLeaseRequest(batch, *record);
@@ -165,19 +177,19 @@ Status WorkerOcServiceGetImpl::RetirePacked(const GetReqPb &req, const std::vect
             continue;
         }
         for (const auto &record : records) {
-            readConsumer_->Erase({ req.client_id(), record->snapshot->meta().object_key() }, record);
+            readConsumer_->Erase({ scope, record->snapshot->meta().object_key() }, record);
         }
     }
     return firstError;
 }
 
-Status WorkerOcServiceGetImpl::FetchLeased(const std::string &client, const std::string &address,
+Status WorkerOcServiceGetImpl::FetchLeased(const GetReqPb &req, const std::string &address,
                                           const BatchGetObjectRemoteReqPb &batch,
                                           const std::vector<packed::Snapshot> &metadata,
                                           std::vector<RpcMessage> &out, bool &rejected)
 {
 #ifndef USE_URMA
-    (void)client;
+    (void)req;
     (void)address;
     (void)batch;
     (void)metadata;
@@ -186,7 +198,9 @@ Status WorkerOcServiceGetImpl::FetchLeased(const std::string &client, const std:
     RETURN_STATUS(K_NOT_SUPPORTED, "Worker READ requires URMA");
 #else
     using namespace packed;
-    CHECK_FAIL_RETURN_STATUS(!Fence<ReadConsumer>::Closed(), K_RUNTIME_ERROR, "Worker READ quarantined");
+    const bool direct = req.packed_read_mode() == DIRECT_PREPARE;
+    const auto client = ReadScope(req);
+    CHECK_FAIL_RETURN_STATUS(direct || !Fence<ReadConsumer>::Closed(), K_RUNTIME_ERROR, "Worker READ quarantined");
     std::vector<std::shared_ptr<ReadGrant>> grants;
     std::vector<std::shared_ptr<ReadGrant>> fresh;
     grants.reserve(batch.requests_size());
@@ -200,7 +214,11 @@ Status WorkerOcServiceGetImpl::FetchLeased(const std::string &client, const std:
         }
     });
     BatchGetObjectRemoteReqPb acquire;
-    acquire.set_packed_lease_mode(ACQUIRE_READ);
+    acquire.set_packed_lease_mode(direct ? DIRECT_PREPARE : ACQUIRE_READ);
+    if (direct) {
+        acquire.set_direct_read_session(req.direct_read_session());
+        acquire.set_direct_read_rails(req.direct_read_rails());
+    }
     uint64_t total = 0;
     Timer cost;
     for (int i = 0; i < batch.requests_size(); ++i) {
@@ -234,10 +252,32 @@ Status WorkerOcServiceGetImpl::FetchLeased(const std::string &client, const std:
         bool refused;
         discard = false;
         auto rc = LeaseRpc(address, acquire, rsp, refused);
-        discard = refused;
-        rejected = refused && rc.GetCode() == K_WORKER_PULL_OBJECT_NOT_FOUND;
+        // A partial direct registration may need a later revoke even when setup failed.
+        discard = refused && !direct;
+        rejected = discard && rc.GetCode() == K_WORKER_PULL_OBJECT_NOT_FOUND;
         RETURN_IF_NOT_OK(rc);
         for (int i = 0; i < acquire.requests_size(); ++i) {
+            if (direct) {
+                const auto &wire = rsp.direct_read_grants(i);
+                const auto &item = acquire.requests(i);
+                CHECK_FAIL_RETURN_STATUS(wire.owner() == address && wire.epoch() == rsp.packed_owner_epoch()
+                                             && wire.key() == item.object_key() && wire.has_object_index()
+                                             && wire.object_index() == static_cast<uint32_t>(i)
+                                             && wire.version() == item.version() && wire.size() == item.data_size()
+                                             && wire.token().size() == 36
+                                             && wire.rails_size() == static_cast<int>(req.direct_read_rails())
+                                             && rsp.packed_lease_tokens(i) == fresh[i]->token,
+                                         K_INVALID, "Invalid direct READ grant identity");
+                for (int j = 0; j < wire.rails_size(); ++j) {
+                    const auto &rail = wire.rails(j);
+                    CHECK_FAIL_RETURN_STATUS(rail.index() == static_cast<uint32_t>(j) && rail.jetty_id()
+                                                 && rail.jetty_token() && rail.segment().size() == 48,
+                                             K_INVALID, "Invalid direct READ endpoint");
+                }
+                fresh[i]->epoch = rsp.packed_owner_epoch();
+                fresh[i]->direct = std::make_unique<DirectReadGrantPb>(wire);
+                continue;
+            }
             const auto &loc = rsp.packed_lease_sources(i);
             const auto &peer = loc.request_address();
             CHECK_FAIL_RETURN_STATUS(HostPort(peer.host(), peer.port()).ToString() == address
@@ -259,6 +299,14 @@ Status WorkerOcServiceGetImpl::FetchLeased(const std::string &client, const std:
                                  "Mixed Worker read lease generations");
     }
     RETURN_IF_NOT_OK(manager.CheckUrmaConnectionStable(address, grants.front()->epoch));
+    if (direct) {
+        CHECK_FAIL_RETURN_STATUS(!batch.interval_sizes_size() && !total, K_INVALID, "Direct READ is prepare-only");
+        if (FLAGS_hisparse_owner_hint_trace) {
+            LOG(INFO) << "HiSparse direct_prepare keys=" << grants.size() << " acquired=" << fresh.size()
+                      << " rails=" << req.direct_read_rails() << " grant_us=" << grantUs;
+        }
+        return Status::OK();
+    }
     if (batch.interval_sizes_size() == 0) {
         CHECK_FAIL_RETURN_STATUS(!total, K_INVALID, "Empty Worker READ spans");
         if (FLAGS_hisparse_owner_hint_trace) {
