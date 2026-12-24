@@ -27,6 +27,7 @@ from numbers import Integral
 from pathlib import Path
 from time import perf_counter_ns, sleep
 from types import MappingProxyType
+from typing import Optional
 
 
 _DATA_RECEIPT_SECRET = re.compile(r"dr1-[0-9a-f]{32}")
@@ -113,22 +114,25 @@ class ObjectRef:
         return cls(**record)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class PageSlice:
-    """A logical page. Only parent.key is ever passed to DataSystem."""
+    """A logical page of an immutable parent. Only HSP3 stores a page digest."""
     __slots__ = ("parent", "offset", "size", "digest")
     parent: ObjectRef
     offset: int
     size: int
-    digest: str
+    digest: Optional[str]
 
-    def __post_init__(self):
-        if (type(self.parent) is not ObjectRef or type(self.size) is not int or type(self.offset) is not int
-                or not 0 < self.size < self.parent.size <= _PACKED_BYTES or self.parent.size % self.size
-                or self.parent.size // self.size > 1024 or self.offset % self.size
-                or not 0 <= self.offset <= self.parent.size - self.size
-                or not isinstance(self.digest, str) or not _DIGEST.fullmatch(self.digest)):
+    def __init__(self, parent, offset, size, digest=None):
+        if (type(parent) is not ObjectRef or type(size) is not int or type(offset) is not int
+                or not 0 < size < parent.size <= _PACKED_BYTES or parent.size % size
+                or parent.size // size > 1024 or offset % size or not 0 <= offset <= parent.size - size
+                or (digest is not None and (not isinstance(digest, str) or not _DIGEST.fullmatch(digest)))):
             raise ValueError("invalid extent page")
+        object.__setattr__(self, "parent", parent)
+        object.__setattr__(self, "offset", offset)
+        object.__setattr__(self, "size", size)
+        object.__setattr__(self, "digest", digest)
 
     @property
     def key(self):
@@ -153,20 +157,29 @@ def _role_axis(name):
     return None, 0
 
 
+def _page_digest(digests, slot):
+    if digests is None:
+        return None
+    pos = slot * _DIGEST_BYTES
+    return digests[pos:pos + _DIGEST_BYTES].hex()
+
+
 class _SlicePermissions:
     def __init__(self, singles, runs):
         self.singles = frozenset(singles)
         self.parents = {}
-        for ref, start, size, digests in runs:
-            self.parents.setdefault(ref, []).append((start, size, digests))
+        for ref, start, size, count, digests in runs:
+            self.parents.setdefault(ref, []).append((start, start + size * count, size, digests))
 
     def __contains__(self, ref):
         if type(ref) is not PageSlice:
             return ref in self.singles
-        for start, size, digests in self.parents.get(ref.parent, ()):
-            if ref.size == size and ref.offset >= start:
-                pos = (ref.offset - start) // size * _DIGEST_BYTES
-                if digests[pos:pos + _DIGEST_BYTES].hex() == ref.digest:
+        for start, end, size, digests in self.parents.get(ref.parent, ()):
+            delta = ref.offset - start
+            if ref.size == size and delta >= 0 and ref.offset + size <= end and delta % size == 0:
+                if digests is None:
+                    return ref.digest is None
+                if ref.digest == _page_digest(digests, delta // size):
                     return True
         return False
 
@@ -180,12 +193,17 @@ class _SliceTable(Mapping):
     @classmethod
     def pack(cls, entries):
         physical, grouped = {}, {}
+        magic = None
         for role, (store, ref) in entries.items():
             if not isinstance(role, str) or not role or role.startswith("\0"):
                 raise ValueError("invalid request role")
             if type(ref) is PageSlice:
                 if type(store) is not _PrivateStore:
                     raise ValueError("extents require a private source")
+                version = b"HSP4" if ref.digest is None else b"HSP3"
+                if magic is not None and magic != version:
+                    raise ValueError("mixed extent digest formats")
+                magic = version
                 grouped.setdefault((store, ref.parent), []).append((ref.offset, role, ref))
             else:
                 physical[role] = store, ref
@@ -207,34 +225,38 @@ class _SliceTable(Mapping):
                 raw = name.encode()
                 runs.extend(cls._run.pack(number, len(raw), start, ref.size, j - i))
                 runs.extend(raw)
-                for _, _, page in pages[i:j]:
-                    runs.extend(bytes.fromhex(page.digest))
+                if magic == b"HSP3":
+                    for _, _, page in pages[i:j]:
+                        runs.extend(bytes.fromhex(page.digest))
                 i = j
-        return physical, runs
+        return physical, (magic, runs) if magic else None
 
     @classmethod
-    def wrap(cls, payload, runs):
-        return cls._header.pack(b"HSP3", len(payload), len(runs)) + payload + runs
+    def wrap(cls, payload, directory):
+        magic, runs = directory
+        return cls._header.pack(magic, len(payload), len(runs)) + payload + runs
 
     @classmethod
     def unpack(cls, payload):
-        if not payload.startswith(b"HSP3"):
+        if not payload.startswith((b"HSP3", b"HSP4")):
             return payload, None
         if len(payload) < cls._header.size:
             raise ValueError("short extent header")
-        _, size, length = cls._header.unpack_from(payload)
+        magic, size, length = cls._header.unpack_from(payload)
         end = cls._header.size + size
         if not length or end + length != len(payload) or payload[cls._header.size:cls._header.size + 4] != b"HSP2":
             raise ValueError("invalid extent directory")
-        return payload[cls._header.size:end], payload[end:]
+        return payload[cls._header.size:end], (magic, payload[end:])
 
-    def __init__(self, physical, data, private):
+    def __init__(self, physical, directory, private):
+        magic, data = directory
+        legacy = magic == b"HSP3"
         self._singles = {name: ref for name, ref in physical.items() if not name.startswith("\0")}
         self.physical = tuple(dict.fromkeys(physical.values()))
         self._axes = {}
         self._length = len(self._singles)
         parents = {ref for refs in private.values() for ref in refs}
-        used, permissions = set(), []
+        strides, permissions = {}, []
         pos = 0
         while pos < len(data):
             if pos + self._run.size > len(data):
@@ -242,16 +264,16 @@ class _SliceTable(Mapping):
             number, width, offset, size, count = self._run.unpack_from(data, pos)
             pos += self._run.size
             parent = physical.get(f"\0{number}")
-            end = pos + width + _DIGEST_BYTES * count
+            end = pos + width + (_DIGEST_BYTES * count if legacy else 0)
             if (end > len(data) or not width or not 0 < count <= 1024 or parent not in parents
-                    or not size or offset + count * size > parent.size):
+                    or not size or offset + count * size > parent.size
+                    or strides.setdefault(number, size) != size):
                 raise ValueError("invalid extent run")
             name = data[pos:pos + width].decode()
-            digests = data[pos + width:end]
+            digests = data[pos + width:end] if legacy else None
             pos = end
-            first = PageSlice(parent, offset, size, digests[:_DIGEST_BYTES].hex())
-            used.add(number)
-            permissions.append((parent, offset, size, digests))
+            first = PageSlice(parent, offset, size, _page_digest(digests, 0))
+            permissions.append((parent, offset, size, count, digests))
             axis, ordinal = _role_axis(name)
             if name.startswith("\0") or (axis is None and count != 1):
                 raise ValueError("invalid extent role")
@@ -262,7 +284,7 @@ class _SliceTable(Mapping):
             else:
                 self._axes.setdefault(axis, []).append((ordinal, ordinal + count, parent, offset, size, digests))
             self._length += count
-        if len(used) != sum(name.startswith("\0") for name in physical):
+        if len(strides) != sum(name.startswith("\0") for name in physical):
             raise ValueError("unreachable extent")
         for axis, runs in self._axes.items():
             runs.sort(key=lambda row: row[0])
@@ -282,6 +304,9 @@ class _SliceTable(Mapping):
                 return item[1][i], ordinal - item[1][i][0]
         return None
 
+    def __contains__(self, name):
+        return name in self._singles or self._find(name) is not None
+
     def __len__(self):
         return self._length
 
@@ -299,7 +324,7 @@ class _SliceTable(Mapping):
         if match is None:
             raise KeyError(name)
         (_, _, parent, offset, size, digests), i = match
-        return PageSlice(parent, offset + i * size, size, digests[i * _DIGEST_BYTES:(i + 1) * _DIGEST_BYTES].hex())
+        return PageSlice(parent, offset + i * size, size, _page_digest(digests, i))
 
     def parent_for(self, name):
         if name in self._singles:
@@ -1602,7 +1627,7 @@ class HiSparseStore:
             native_read_mode=native_read_mode, native_read_trusted=native_read_trusted, durable=durable,
             packed_intervals=packed_intervals, integrity_mode=integrity_mode, integrity_sample_bps=integrity_sample_bps,
             sparse_chunk_bytes=sparse_chunk_bytes, sparse_index_max_bps=sparse_index_max_bps)
-        if request_index_format not in ("compact", "json"):
+        if request_index_format not in ("compact", "hsp3", "json"):
             raise ValueError("invalid request_index_format")
         if native_read_prebind not in ("lazy", "prefetch", "all"):
             raise ValueError("invalid native_read_prebind")
@@ -1621,7 +1646,7 @@ class HiSparseStore:
         self.native_commit_bind = native_commit_bind
         if type(extent_pages) is not int or not 1 <= extent_pages <= 1024:
             raise ValueError("extent_pages must be an integer in [1,1024]")
-        if extent_pages > 1 and (request_index_format != "compact" or rh2d_mode != "staged"):
+        if extent_pages > 1 and (request_index_format == "json" or rh2d_mode != "staged"):
             raise ValueError("extents require the compact staged path")
         self.extent_pages = extent_pages
         self.request_index_format = request_index_format
@@ -1757,6 +1782,8 @@ class HiSparseStore:
         """Fill one exclusive slot and verify the visible immutable bytes before they can feed H2D."""
         if not isinstance(registration, _RegisteredHostCache) or registration._window is not self._window:
             raise ValueError("host cache registration belongs to another session")
+        if type(ref) is PageSlice:
+            raise ValueError("registered host fills require a complete object")
         return registration._fill(self, ref, offset)
 
     def cached_read_version(self, ref):
@@ -3103,6 +3130,7 @@ class _PrivateStore(HiSparseStore):
         self._profile = parent._profile
         self._data_receipt = data_receipt
         self.extent_pages = parent.extent_pages
+        self.request_index_format = parent.request_index_format
         self._extents = {}
         self.native_commit_bind = parent.native_commit_bind
         self._write_grants = None
@@ -3180,9 +3208,8 @@ class _PrivateStore(HiSparseStore):
             return super()._check_ref(ref)
         info = self._extents.get(ref.parent)
         slot = ref.offset // ref.size
-        lo = slot * _DIGEST_BYTES
         if (not info or info[0] != ref.size or not (info[2] >> slot) & 1
-                or info[1][lo:lo + _DIGEST_BYTES].hex() != ref.digest):
+                or ref.digest != _page_digest(info[1], slot)):
             raise ValueError("page outside live private extent")
 
     def commit_extent(self, write, page_bytes):
@@ -3198,8 +3225,14 @@ class _PrivateStore(HiSparseStore):
             self._leave_op(write.op_id)
 
     def _seal_extent(self, write, page_bytes, count):
-        digests = b"".join(hashlib.sha256(write.view[i:i + page_bytes]).digest()
-                           for i in range(0, write.size, page_bytes))
+        digests = None
+        if self.request_index_format == "hsp3":
+            start = perf_counter_ns() if self._profile else 0
+            digests = b"".join(hashlib.sha256(write.view[i:i + page_bytes]).digest()
+                               for i in range(0, write.size, page_bytes))
+            if self._profile:
+                self._profile.add(extent_page_hashes=count, extent_page_hash_bytes=write.size,
+                                  extent_page_hash_ns=perf_counter_ns() - start)
         with write.view[:] as data:
             try:
                 parent = self.commit(write)
@@ -3213,8 +3246,9 @@ class _PrivateStore(HiSparseStore):
             if self._extents.setdefault(parent, state) != state:
                 raise CommitConflict("different or partially retired extent")
         if self._profile:
-            self._profile.add(extents_written=1, extent_pages_written=count, extent_bytes_written=parent.size)
-        return tuple(PageSlice(parent, i * page_bytes, page_bytes, digests[i * 32:(i + 1) * 32].hex())
+            self._profile.add(extents_written=1, extent_pages_written=count, extent_bytes_written=parent.size,
+                              extent_page_hashes=0, extent_page_hash_bytes=0, extent_page_hash_ns=0)
+        return tuple(PageSlice(parent, i * page_bytes, page_bytes, _page_digest(digests, i))
                      for i in range(count))
 
     def put_extent(self, op_id, pages):
@@ -4158,7 +4192,7 @@ class _RequestOffer:
         runs = None
         page_count = len(entries)
         if any(type(ref) is PageSlice for _, ref in entries.values()):
-            if p.request_index_format != "compact" or p.rh2d_mode != "staged":
+            if p.request_index_format == "json" or p.rh2d_mode != "staged":
                 raise ValueError("extent publication requires compact staged mode")
             logical = entries
             entries, runs = _SliceTable.pack(entries)
@@ -4176,15 +4210,13 @@ class _RequestOffer:
                 kind = "intent" if store._data_receipt else "receipt"
                 checks[store._key(kind, ref.op_id)] = {"type": "object", "ref": ref.to_dict()}
             roles[role] = source, ref
-        if p.request_index_format == "compact":
+        if p.request_index_format != "json":
             payload = _RequestIndex.encode(roles, metadata)
             if runs:
                 payload = _SliceTable.wrap(payload, runs)
         else:
             records = {r: [s, ref.to_dict()] for r, (s, ref) in roles.items()}
             payload = _encode({"format": 1, "roles": records, "metadata": metadata})
-        if p._profile:
-            p._profile.add(pd_index_objects=len(roles), pd_index_bytes=len(payload), pd_logical_pages=page_count)
         keys_by_ref = sorted({ref.key for _, ref in entries.values()})
         part_count = (len(keys_by_ref) + _NATIVE_GET_LIMIT - 1) // _NATIVE_GET_LIMIT
         stride = min(self._PART_BYTES, (len(payload) + part_count - 1) // part_count)
@@ -4192,6 +4224,12 @@ class _RequestOffer:
                  for i in range(0, len(payload), stride)]
         if len(keys_by_ref) > _NATIVE_GET_LIMIT * len(parts) or len(parts) > _NATIVE_GET_LIMIT:
             raise ValueError("request exceeds the supported dependency fanout")
+        if p._profile:
+            legacy = payload.startswith(b"HSP3")
+            digests = page_count - sum(not role.startswith("\0") for role in roles) if legacy else 0
+            p._profile.add(pd_index_objects=len(roles), pd_index_bytes=len(payload), pd_logical_pages=page_count,
+                           pd_index_parts=len(parts), pd_index_page_digest_bytes=digests * _DIGEST_BYTES,
+                           pd_hsp3_indexes=int(legacy), pd_hsp4_indexes=int(payload.startswith(b"HSP4")))
         inventory = b"".join(_RequestIndex._source.pack(int(".private-d1." in name),
                                                        bytes.fromhex(name.rsplit(".", 1)[1]))
                              for name in sorted(scopes))

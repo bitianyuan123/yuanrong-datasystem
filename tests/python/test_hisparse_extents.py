@@ -3,9 +3,11 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import hashlib
 import unittest
+from unittest.mock import patch
 
-from test_hisparse import GrantKV
+from test_hisparse import GrantKV, HostCacheProvider
 from yr.datasystem.hisparse import HiSparseStore, PageSlice, _SliceTable
 
 
@@ -36,7 +38,7 @@ class ExtentTest(unittest.TestCase):
             d = self.store(mode, native_read_prebind="all", native_read_prebind_bytes=192)
             claim = d.claim_request("req", "D", expected_metadata={"steps": 128})
             self.assertEqual(list(claim.shards.values()), list(self.pages))
-            self.assertTrue(self.b.values[offer._part(0)].startswith(b"HSP3"))
+            self.assertTrue(self.b.values[offer._part(0)].startswith(b"HSP4"))
             adopted = claim.adopt()
             self.assertEqual(adopted.prepare_native_reads(["source/L/2", "source/L/4"]), 1)
             claim.ack()
@@ -117,12 +119,125 @@ class ExtentTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.owner.put_extent("bad", [b"x", b"xx"])
         with self.assertRaises(ValueError):
-            self.owner.store.acquire_read(replace(self.pages[2], offset=0))
+            self.owner.store.acquire_read(replace(self.pages[2], digest="a" * 64))
+        with self.assertRaises(ValueError):
+            PageSlice(self.parent, 192, 32)
         index = self.publish()
         data = self.b.values[index._part(0)]
         for bad in (data[:9], data[:-1], data + b"."):
             with self.assertRaises(ValueError):
                 _SliceTable.unpack(bad)
+
+    def test_legacy_and_compact_have_identical_roles_and_no_hsp4_page_scan(self):
+        original = hashlib.sha256
+        sizes = []
+
+        def sha(data=b"", *args, **kwargs):
+            sizes.append(len(data))
+            return original(data, *args, **kwargs)
+
+        for fmt, magic, other in (("hsp3", b"HSP3", "compact"), ("compact", b"HSP4", "hsp3")):
+            p = self.store(request_index_format=fmt)
+            owner = p.private_request()
+            payloads = [bytes([i]) * 113 for i in range(6)]
+            sizes.clear()
+            with patch.object(hashlib, "sha256", sha):
+                pages = owner.put_extent("A", payloads)
+            count = 6 if fmt == "hsp3" else 0
+            self.assertEqual(sizes.count(113), count)
+            self.assertEqual(sizes.count(678), 2)
+            if count:
+                self.assertEqual(pages[2].digest, original(payloads[2]).hexdigest())
+                with self.assertRaises(ValueError):
+                    owner.store.acquire_read(replace(pages[2], offset=0))
+            else:
+                self.assertTrue(all(ref.digest is None for ref in pages))
+            entries = {f"source/0/{i}": (owner.store, ref) for i, ref in enumerate(pages)}
+            entries["alias"] = owner.store, pages[0]
+            entries["tail"] = owner.store, owner.put("tail", b"tail")
+            offer = p.publish_request(fmt, entries, {})
+            raw = self.b.values[offer._part(0)]
+            self.assertTrue(raw.startswith(magic))
+            stats = p.profile_snapshot()
+            self.assertEqual(stats["extent_page_hashes"], count)
+            self.assertEqual(stats["extent_page_hash_bytes"], count * 113)
+            self.assertEqual(stats["pd_index_page_digest_bytes"], 224 if count else 0)
+            self.assertEqual(stats["pd_index_objects"], 2)
+            self.assertEqual(stats["pd_index_parts"], 1)
+            self.assertEqual(stats["pd_hsp4_indexes"], int(not count))
+            self.assertEqual(stats["pd_hsp3_indexes"], int(bool(count)))
+            d = self.store(request_index_format=other)
+            claim = d.claim_request(fmt, "D")
+            self.assertEqual(dict(claim.shards), {role: ref for role, (_, ref) in entries.items()})
+            self.assertNotIn("source/0/6", claim.shards)
+            reader = claim.adopt()
+            claim.ack()
+            p.finish_request(fmt)
+            with reader.acquire_read(claim.shards["source/0/2"]) as lease:
+                self.assertEqual(bytes(lease.view), payloads[2])
+            if count:
+                with self.assertRaises(ValueError):
+                    reader.acquire_read(replace(pages[2], digest=None))
+            reader.close()
+            owner.close()
+
+    def test_disjoint_authority_excludes_holes_parent_and_other_strides(self):
+        self.owner.discard(self.pages[0])
+        with self.assertRaises(ValueError):
+            self.p.publish_request("retired", {"a": (self.owner.store, self.pages[0])}, {})
+        roles = {f"{i}/kv": (self.owner.store, self.pages[i]) for i in [1, 2, 4]}
+        self.p.publish_request("req", roles, {})
+        d = self.store()
+        claim = d.claim_request("req", "D")
+        reader = claim.adopt()
+        claim.ack()
+        self.p.finish_request("req")
+        for i in [1, 2, 4]:
+            self.assertEqual(claim.shards[f"{i}/kv"], PageSlice(self.parent, i * 32, 32))
+        for bad in [self.parent, self.pages[0], self.pages[3], self.pages[5],
+                    PageSlice(self.parent, 32, 16), PageSlice(self.parent, 64, 64)]:
+            with self.assertRaises(ValueError):
+                reader.acquire_read(bad)
+            with self.assertRaises(ValueError):
+                d.acquire_scoped_sparse_reads([(reader, bad, [(0, 1)])])
+        self.assertFalse(self.b.requests)
+        self.assertNotIn("3/kv", claim.shards)
+        with self.assertRaises(KeyError):
+            claim.shards["3/kv"]
+        with reader.acquire_read(claim.shards["4/kv"]) as lease:
+            self.assertEqual(bytes(lease.view), self.data[4])
+        reader.close()
+
+    def test_reject_bad_directory_and_mixed_digests(self):
+        entries = {"a/0": (self.owner.store, self.pages[0]), "a/1": (self.owner.store, self.pages[1])}
+        physical = {"\0" + "0": self.parent}
+        private = {"source": (self.parent,)}
+        _, (magic, data) = _SliceTable.pack(entries)
+        for offset, width, count in ((1, 32, 1), (0, 0, 1), (0, 32, 0), (160, 32, 2)):
+            bad = _SliceTable._run.pack(0, 3, offset, width, count) + b"a/0"
+            with self.assertRaises(ValueError):
+                _SliceTable(physical, (magic, bad), private)
+        for bad in (data + data, data[:-1], data + _SliceTable._run.pack(0, 3, 0, 16, 1) + b"b/0"):
+            with self.assertRaises(ValueError):
+                _SliceTable(physical, (magic, bad), private)
+        with self.assertRaises(ValueError):
+            _SliceTable(physical, (b"HSP3", data), private)
+        entries["a/2"] = self.owner.store, replace(self.pages[2], digest="0" * 64)
+        with self.assertRaises(ValueError):
+            _SliceTable.pack(entries)
+        with self.assertRaises(ValueError):
+            self.store(request_index_format="json")
+
+    def test_registered_object_fill_cannot_expand_a_slice(self):
+        store = HiSparseStore(self.b, 8192, host_cache_provider=HostCacheProvider(self.b), extent_pages=6)
+        owner = store.private_request()
+        refs = owner.put_extent("extent", self.data)
+        reg = store.register_host_cache(bytearray(64))
+        with self.assertRaisesRegex(ValueError, "complete object"):
+            owner.store.read_into_host_cache(refs[1], reg, 0)
+        self.assertEqual(store.window_used, 0)
+        reg.close()
+        owner.close()
 
     def test_chunk_verification_and_short_response(self):
         store = HiSparseStore(self.b, 8192, sparse_chunk_bytes=8, native_read_mode="client",
