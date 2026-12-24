@@ -15,6 +15,7 @@ import tempfile
 import threading
 import uuid
 import weakref
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import CancelledError, Future
@@ -24,7 +25,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from numbers import Integral
 from pathlib import Path
-from time import perf_counter_ns
+from time import perf_counter_ns, sleep
 from types import MappingProxyType
 
 
@@ -110,6 +111,204 @@ class ObjectRef:
                 raise ValueError("invalid chunk checksums")
             record = dict(record, chunk_digests=base64.b64decode(table, validate=True))
         return cls(**record)
+
+
+@dataclass(frozen=True)
+class PageSlice:
+    """A logical page. Only parent.key is ever passed to DataSystem."""
+    __slots__ = ("parent", "offset", "size", "digest")
+    parent: ObjectRef
+    offset: int
+    size: int
+    digest: str
+
+    def __post_init__(self):
+        if (type(self.parent) is not ObjectRef or type(self.size) is not int or type(self.offset) is not int
+                or not 0 < self.size < self.parent.size <= _PACKED_BYTES or self.parent.size % self.size
+                or self.parent.size // self.size > 1024 or self.offset % self.size
+                or not 0 <= self.offset <= self.parent.size - self.size
+                or not isinstance(self.digest, str) or not _DIGEST.fullmatch(self.digest)):
+            raise ValueError("invalid extent page")
+
+    @property
+    def key(self):
+        return f"{self.parent.key}#{self.offset}+{self.size}"
+
+    @property
+    def op_id(self):
+        return self.parent.op_id
+
+
+def _physical(ref):
+    return ref.parent if type(ref) is PageSlice else ref
+
+
+def _role_axis(name):
+    first, sep, rest = name.partition("/")
+    if sep and first.isascii() and first.isdecimal() and str(int(first)) == first:
+        return ("", "/" + rest), int(first)
+    stem, sep, last = name.rpartition("/")
+    if last.isascii() and last.isdecimal() and str(int(last)) == last:
+        return (stem + sep, ""), int(last)
+    return None, 0
+
+
+class _SlicePermissions:
+    def __init__(self, singles, runs):
+        self.singles = frozenset(singles)
+        self.parents = {}
+        for ref, start, size, digests in runs:
+            self.parents.setdefault(ref, []).append((start, size, digests))
+
+    def __contains__(self, ref):
+        if type(ref) is not PageSlice:
+            return ref in self.singles
+        for start, size, digests in self.parents.get(ref.parent, ()):
+            if ref.size == size and ref.offset >= start:
+                pos = (ref.offset - start) // size * _DIGEST_BYTES
+                if digests[pos:pos + _DIGEST_BYTES].hex() == ref.digest:
+                    return True
+        return False
+
+
+class _SliceTable(Mapping):
+    """One role interval per run. No dictionary entry or ObjectRef per logical page."""
+
+    _header = struct.Struct(">4sII")
+    _run = struct.Struct(">IIIII")  # parent number, name length, offset, stride, pages
+
+    @classmethod
+    def pack(cls, entries):
+        physical, grouped = {}, {}
+        for role, (store, ref) in entries.items():
+            if not isinstance(role, str) or not role or role.startswith("\0"):
+                raise ValueError("invalid request role")
+            if type(ref) is PageSlice:
+                if type(store) is not _PrivateStore:
+                    raise ValueError("extents require a private source")
+                grouped.setdefault((store, ref.parent), []).append((ref.offset, role, ref))
+            else:
+                physical[role] = store, ref
+        runs = bytearray()
+        for number, ((store, parent), pages) in enumerate(sorted(grouped.items(), key=lambda x: x[0][1].key)):
+            physical[f"\0{number}"] = store, parent
+            pages.sort(key=lambda row: (row[0], row[1]))
+            i = 0
+            while i < len(pages):
+                start, name, ref = pages[i]
+                axis, ordinal = _role_axis(name)
+                j = i + 1
+                while axis and j < len(pages):
+                    offset, role, page = pages[j]
+                    if (page.size != ref.size or offset != start + (j - i) * ref.size
+                            or role != f"{axis[0]}{ordinal + j - i}{axis[1]}"):
+                        break
+                    j += 1
+                raw = name.encode()
+                runs.extend(cls._run.pack(number, len(raw), start, ref.size, j - i))
+                runs.extend(raw)
+                for _, _, page in pages[i:j]:
+                    runs.extend(bytes.fromhex(page.digest))
+                i = j
+        return physical, runs
+
+    @classmethod
+    def wrap(cls, payload, runs):
+        return cls._header.pack(b"HSP3", len(payload), len(runs)) + payload + runs
+
+    @classmethod
+    def unpack(cls, payload):
+        if not payload.startswith(b"HSP3"):
+            return payload, None
+        if len(payload) < cls._header.size:
+            raise ValueError("short extent header")
+        _, size, length = cls._header.unpack_from(payload)
+        end = cls._header.size + size
+        if not length or end + length != len(payload) or payload[cls._header.size:cls._header.size + 4] != b"HSP2":
+            raise ValueError("invalid extent directory")
+        return payload[cls._header.size:end], payload[end:]
+
+    def __init__(self, physical, data, private):
+        self._singles = {name: ref for name, ref in physical.items() if not name.startswith("\0")}
+        self.physical = tuple(dict.fromkeys(physical.values()))
+        self._axes = {}
+        self._length = len(self._singles)
+        parents = {ref for refs in private.values() for ref in refs}
+        used, permissions = set(), []
+        pos = 0
+        while pos < len(data):
+            if pos + self._run.size > len(data):
+                raise ValueError("truncated extent directory")
+            number, width, offset, size, count = self._run.unpack_from(data, pos)
+            pos += self._run.size
+            parent = physical.get(f"\0{number}")
+            end = pos + width + _DIGEST_BYTES * count
+            if (end > len(data) or not width or not 0 < count <= 1024 or parent not in parents
+                    or not size or offset + count * size > parent.size):
+                raise ValueError("invalid extent run")
+            name = data[pos:pos + width].decode()
+            digests = data[pos + width:end]
+            pos = end
+            first = PageSlice(parent, offset, size, digests[:_DIGEST_BYTES].hex())
+            used.add(number)
+            permissions.append((parent, offset, size, digests))
+            axis, ordinal = _role_axis(name)
+            if name.startswith("\0") or (axis is None and count != 1):
+                raise ValueError("invalid extent role")
+            if axis is None:
+                if name in self._singles:
+                    raise ValueError("duplicate extent role")
+                self._singles[name] = first
+            else:
+                self._axes.setdefault(axis, []).append((ordinal, ordinal + count, parent, offset, size, digests))
+            self._length += count
+        if len(used) != sum(name.startswith("\0") for name in physical):
+            raise ValueError("unreachable extent")
+        for axis, runs in self._axes.items():
+            runs.sort(key=lambda row: row[0])
+            if any(a[1] > b[0] for a, b in zip(runs, runs[1:])):
+                raise ValueError("overlapping roles")
+            self._axes[axis] = tuple(row[0] for row in runs), runs
+        if any(self._find(name) is not None for name in self._singles):
+            raise ValueError("duplicate logical page")
+        self.allowed = _SlicePermissions((v for v in self._singles.values() if type(v) is ObjectRef), permissions)
+
+    def _find(self, name):
+        axis, ordinal = _role_axis(name)
+        item = self._axes.get(axis)
+        if item:
+            i = bisect_right(item[0], ordinal) - 1
+            if i >= 0 and ordinal < item[1][i][1]:
+                return item[1][i], ordinal - item[1][i][0]
+        return None
+
+    def __len__(self):
+        return self._length
+
+    def __iter__(self):
+        yield from self._singles
+        for (prefix, suffix), (_, runs) in self._axes.items():
+            for first, end, *_ in runs:
+                for q in range(first, end):
+                    yield f"{prefix}{q}{suffix}"
+
+    def __getitem__(self, name):
+        if name in self._singles:
+            return self._singles[name]
+        match = self._find(name)
+        if match is None:
+            raise KeyError(name)
+        (_, _, parent, offset, size, digests), i = match
+        return PageSlice(parent, offset + i * size, size, digests[i * _DIGEST_BYTES:(i + 1) * _DIGEST_BYTES].hex())
+
+    def parent_for(self, name):
+        if name in self._singles:
+            return _physical(self._singles[name])
+        match = self._find(name)
+        if match is None:
+            raise KeyError(name)
+        return match[0][2]
+
 
 
 @dataclass(frozen=True)
@@ -382,6 +581,94 @@ class ReadLease:
 
     def __exit__(self, *exc):
         self.release()
+
+
+class _ExtentLoan:
+    def __init__(self, lease):
+        self.lease = lease
+        self.users = 1
+        self.lock = threading.Lock()
+        self.ends, self.spans = [], []
+        packed = 0
+        for start, length in lease.ranges:
+            self.ends.append(start + length)
+            self.spans.append((start, start + length, packed))
+            packed += length
+
+    def page(self, offset, size):
+        hi, pos, length = offset + size, None, 0
+        ranges = []
+        for i in range(bisect_right(self.ends, offset), len(self.ends)):
+            start, end, base = self.spans[i]
+            if start >= hi:
+                break
+            lo = max(offset, start)
+            if pos is None:
+                pos = base + lo - start
+            n = min(hi, end) - lo
+            ranges.append((lo - offset, n))
+            length += n
+        if not length:
+            raise RuntimeError("missing extent bytes")
+        result = ReadLease(self.lease.view[pos:pos + length], self.release)
+        result.ranges = tuple(ranges)
+        self.users += 1
+        return result
+
+    def release(self):
+        with self.lock:
+            self.users -= 1
+            if not self.users:
+                self.lease.release()
+
+
+def _slice_reads(store, entries, scoped):
+    groups, plans, order = {}, [], []
+    for entry in entries:
+        if scoped:
+            scope, ref, ranges = entry
+            scope = store._check_read_scope(scope)
+        else:
+            ref, ranges = entry
+            scope = store
+        scope._check_ref(ref)
+        parent = _physical(ref)
+        if parent is ref:
+            order.append((len(plans), 0, ref.size))
+            plans.append((scope, parent, ranges))
+            continue
+        spans = _requested_intervals(ref, ranges)
+        bucket = groups.setdefault((scope, parent), [])
+        for index, offsets in bucket:
+            if ref.offset not in offsets:
+                break
+        else:
+            index, offsets = len(plans), set()
+            plans.append((scope, parent, []))
+            bucket.append((index, offsets))
+        offsets.add(ref.offset)
+        plans[index][2].extend((ref.offset + a, b - a) for a, b in spans)
+        order.append((index, ref.offset, ref.size))
+    leases, stats = store._acquire_sparse_reads(plans, scoped=True, physical=True)
+    result = []
+    with ExitStack() as cleanup:
+        loans = []
+        for lease in leases:
+            loan = _ExtentLoan(lease)
+            loans.append(loan)
+            cleanup.callback(loan.release)
+        try:
+            for i, offset, size in order:
+                result.append(loans[i].page(offset, size))
+        except BaseException:
+            for lease in result:
+                lease.release()
+            raise
+    stats.update(extent_read_pages=len(order), extent_read_plans=len(plans))
+    if store._profile:
+        store._profile.add(extent_read_pages=len(order), extent_read_plans=len(plans))
+    return result, stats
+
 
 
 class HostCacheDrainError(RuntimeError):
@@ -1309,7 +1596,8 @@ class HiSparseStore:
                  expected_owner_id=None, sparse_chunk_bytes=None, sparse_index_max_bps=None, live_manifest_bytes=None,
                  packed_intervals=None, integrity_mode=None, integrity_sample_bps=None,
                  native_read_mode="off", native_read_trusted=False, native_read_prebind="lazy",
-                 native_read_prebind_bytes=0, native_commit_bind=False, request_index_format="compact"):
+                 native_read_prebind_bytes=0, native_commit_bind=False, request_index_format="compact",
+                 extent_pages=1):
         mode, self.integrity_sample_bps, self.sparse_chunk_bytes, self.sparse_index_max_bps = self.validate_read_config(
             native_read_mode=native_read_mode, native_read_trusted=native_read_trusted, durable=durable,
             packed_intervals=packed_intervals, integrity_mode=integrity_mode, integrity_sample_bps=integrity_sample_bps,
@@ -1331,6 +1619,11 @@ class HiSparseStore:
         self.native_read_prebind = native_read_prebind
         self.native_read_prebind_bytes = native_read_prebind_bytes
         self.native_commit_bind = native_commit_bind
+        if type(extent_pages) is not int or not 1 <= extent_pages <= 1024:
+            raise ValueError("extent_pages must be an integer in [1,1024]")
+        if extent_pages > 1 and (request_index_format != "compact" or rh2d_mode != "staged"):
+            raise ValueError("extents require the compact staged path")
+        self.extent_pages = extent_pages
         self.request_index_format = request_index_format
         self.integrity_mode = mode
         self._writer = client if owner_client is None else owner_client
@@ -1430,6 +1723,12 @@ class HiSparseStore:
     @property
     def native_read_mode(self):
         return self._native_read_mode
+
+    def native_read_recovery_ticket(self, ref):
+        """Reserve a private recovery credential for this entire direct client session."""
+        if self.native_read_mode != "client":
+            raise ValueError("only Client READ exposes an offline recovery ticket")
+        return self._native_reader.native_read_recovery_ticket(anchor_key=_physical(ref).key)
 
     def native_read_stats(self):
         return self._native_reader.native_read_stats() if self._native_reader is not None else {}
@@ -2196,12 +2495,18 @@ class HiSparseStore:
 
     def acquire_reads(self, refs):
         """Return independent leases in input order. Failure releases the whole caller batch."""
+        refs = list(refs)
+        if any(type(ref) is PageSlice for ref in refs):
+            return self.acquire_sparse_reads((r, ((0, r.size),)) for r in refs)[0]
         return self._acquire_reads(refs, self._load_read_batch)
 
     def acquire_reads_with_stats(self, refs):
         """Attribute fresh SDK reads to this call, excluding joined reads and concurrent callers."""
         stats = dict(native_calls=0, native_keys=0, materialized_bytes=0, native_ns=0, checksum_ns=0,
                      verified_bytes=0, exact_bytes=0)
+        refs = list(refs)
+        if any(type(ref) is PageSlice for ref in refs):
+            return self.acquire_sparse_reads((r, ((0, r.size),)) for r in refs)
         leases = self._acquire_reads(refs, partial(self._load_read_batch, stats=stats))
         return leases, stats
 
@@ -2218,10 +2523,12 @@ class HiSparseStore:
         return self._native_reader is not None or getattr(self._reader, "packed_intervals", False) is True
 
     def is_sampled(self, ref):
+        ref = _physical(ref)
         return (self.integrity_mode == "sample" and ".m.data3." in ref.key
                 and int(ref.key.rsplit(".", 3)[1][:16], 16) % 10000 < self.integrity_sample_bps)
 
     def requires_full_verification(self, ref):
+        ref = _physical(ref)
         return not ref.chunk_bytes and (self.integrity_mode == "strict" or ".m.data3." not in ref.key
                                         or self.is_sampled(ref))
 
@@ -2229,7 +2536,8 @@ class HiSparseStore:
         self._check_ref(ref)
         if self.requires_full_verification(ref) or not self.supports_read_intervals():
             return 0
-        return ref.chunk_bytes or 1
+        chunk = _physical(ref).chunk_bytes or 1
+        return chunk if type(ref) is not PageSlice or ref.size % chunk == 0 else 0
 
     def sparse_read_scratch(self, ranges):
         if len(ranges) < 2:
@@ -2272,13 +2580,21 @@ class HiSparseStore:
         """Read ordered (store, ref, ranges) triples in one staged session, with one lease per item."""
         return self._acquire_sparse_reads(items, scoped=True)
 
-    def _acquire_sparse_reads(self, items, *, scoped):
-        scopes = [] if scoped else None
-        stats = dict(native_calls=0, native_keys=0, materialized_bytes=0, native_ns=0, checksum_ns=0,
+    @staticmethod
+    def _sparse_stats():
+        return dict(native_calls=0, native_keys=0, materialized_bytes=0, native_ns=0, checksum_ns=0,
                      verified_bytes=0, exact_bytes=0, sparse_sampled_pages=0, sparse_split_plans=0, sparse_split_bytes=0,
                      sparse_pages=0, sparse_ranges=0, sparse_selected_bytes=0, sparse_fallback_pages=0,
                      sparse_unindexed_pages=0, sparse_backend_missing_pages=0, sparse_aligned_full_pages=0,
                      sparse_copy_bytes=0, sparse_copy_ns=0, sparse_contiguous_bytes=0)
+
+    def _acquire_sparse_reads(self, items, *, scoped, physical=False):
+        if not physical:
+            items = list(items)
+            if any(type(item[1 if scoped else 0]) is PageSlice for item in items):
+                return _slice_reads(self, items, scoped)
+        scopes = [] if scoped else None
+        stats = self._sparse_stats()
         plans = []
         supported = self.supports_read_intervals()
         shared = {}
@@ -2290,7 +2606,8 @@ class HiSparseStore:
             else:
                 scope = self
                 ref, ranges = item
-            scope._check_ref(ref)
+            if not physical:
+                scope._check_ref(ref)
             # Multiple destinations may refer to the same immutable union in this batch.
             key = (scope if scoped else None, ref, id(ranges)) if type(ranges) is tuple and len(ranges) > 1 else None
             cached = shared.get(key)
@@ -2465,6 +2782,8 @@ class HiSparseStore:
             scope._check_ref(ref)
             scopes.append(scope)
             refs.append(ref)
+        if any(type(ref) is PageSlice for ref in refs):
+            return self.acquire_scoped_sparse_reads((s, r, ((0, r.size),)) for s, r in zip(scopes, refs))[0]
         entries, fresh = self._reserve_scoped_reads(scopes, refs)
         return self._reads.acquire_batch(entries, fresh, self._load_read_batch, None, scopes)
 
@@ -2489,6 +2808,8 @@ class HiSparseStore:
             raise
 
     def acquire_read(self, ref):
+        if type(ref) is PageSlice:
+            return self.acquire_reads([ref])[0]
         self._check_ref(ref)
         entries, fresh = self._reserve_reads((ref,))
         return self._reads.acquire_one(ref, entries[0][1], bool(fresh), self._load_read, self._end_read)
@@ -2582,7 +2903,40 @@ class HiSparseStore:
 
     def prefetch(self, ref, *, executor):
         """Reserve now and fetch on the supplied executor. The ticket yields a ReadLease."""
-        return self._subscribe(ref, executor)
+        if type(ref) is not PageSlice:
+            return self._subscribe(ref, executor)
+        self._check_ref(ref)
+        stats = self._sparse_stats()
+        plan = self._read_plan(ref.parent, ((ref.offset, ref.size),), self.supports_read_intervals(), stats)
+        begin = plan.ranges[0][0] if isinstance(plan, _SparsePlan) else 0
+
+        def load(item):
+            result = self._load_sparse_batch([item], stats=stats)[0]
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        def ready(future):
+            if not output.set_running_or_notify_cancel():
+                if not future.cancelled() and not future.exception():
+                    future.result().release()
+                return
+            try:
+                lease = future.result()
+                pos = ref.offset - begin
+                output.set_result(ReadLease(lease.view[pos:pos + ref.size], lease.release))
+            except BaseException as exc:
+                output.set_exception(exc)
+
+        self._enter_op(ref.op_id, writing=False)
+        output = Future()
+        try:
+            pending = self._reads.subscribe(plan, load, executor, self._end_read)
+        except BaseException:
+            self._leave_op(ref.op_id)
+            raise
+        pending.add_done_callback(ready)
+        return output
 
     def _owner_records(self, *keys):
         present = self._present(self._writer, list(keys))
@@ -2606,8 +2960,24 @@ class HiSparseStore:
         return _RequestOffer(self, ticket).cancel()
 
     def finish_request(self, ticket):
-        """Retire a terminal offer. ACK transfers private cleanup to the decoder."""
+        """Retire the producer. Release storage after the decoder has drained."""
         _RequestOffer(self, ticket).finish()
+
+    def request_session(self, ticket):
+        """Return the winning decoder nonce, or None if the offer is unclaimed."""
+        gate, = self._owner_records(self._key("pd-gate", ticket))
+        return gate.get("session") if gate else None
+
+    def recover_request_offline(self, ticket, *, session, dma_fenced):
+        """Recover an abandoned logical lease in a quiesced namespace.
+
+        The operator must fence both producers and consumers, drain hardware and retire
+        native grants first. This API neither revokes a transport key nor proves DMA idle.
+        Return unsealed scopes to the original producer for writer-inventory cleanup.
+        """
+        if dma_fenced is not True:
+            raise BufferError("external isolation and DMA drain must be confirmed")
+        return _RequestOffer(self, ticket).recover(session)
 
     def purge_requests_offline(self, tickets):
         """Only for quiesced namespaces. Permanently retire the tickets and all producer secrets."""
@@ -2732,6 +3102,8 @@ class _PrivateStore(HiSparseStore):
         self._device_gather_fault = parent._device_gather_fault
         self._profile = parent._profile
         self._data_receipt = data_receipt
+        self.extent_pages = parent.extent_pages
+        self._extents = {}
         self.native_commit_bind = parent.native_commit_bind
         self._write_grants = None
         self._grant_members = {}
@@ -2802,6 +3174,65 @@ class _PrivateStore(HiSparseStore):
             self._active[op_id] -= 1
             if not self._active[op_id]:
                 del self._active[op_id]
+
+    def _check_ref(self, ref):
+        if type(ref) is not PageSlice:
+            return super()._check_ref(ref)
+        info = self._extents.get(ref.parent)
+        slot = ref.offset // ref.size
+        lo = slot * _DIGEST_BYTES
+        if (not info or info[0] != ref.size or not (info[2] >> slot) & 1
+                or info[1][lo:lo + _DIGEST_BYTES].hex() != ref.digest):
+            raise ValueError("page outside live private extent")
+
+    def commit_extent(self, write, page_bytes):
+        if write.store is not self or type(page_bytes) is not int or page_bytes <= 0:
+            raise ValueError("invalid extent write")
+        count, extra = divmod(write.size, page_bytes)
+        if extra or not 2 <= count <= self.extent_pages or write.size > _PACKED_BYTES:
+            raise ValueError("extent exceeds page or byte limit")
+        self._enter_op(write.op_id, writing=True)
+        try:
+            return self._seal_extent(write, page_bytes, count)
+        finally:
+            self._leave_op(write.op_id)
+
+    def _seal_extent(self, write, page_bytes, count):
+        digests = b"".join(hashlib.sha256(write.view[i:i + page_bytes]).digest()
+                           for i in range(0, write.size, page_bytes))
+        with write.view[:] as data:
+            try:
+                parent = self.commit(write)
+            except (OSError, RuntimeError):
+                parent = self.query_commit(write.op_id)
+                if parent is None or parent.size != write.size or parent.digest != _digest(data):
+                    raise
+                self.abort(write)
+        with self._lock:
+            state = (page_bytes, digests, (1 << count) - 1)
+            if self._extents.setdefault(parent, state) != state:
+                raise CommitConflict("different or partially retired extent")
+        if self._profile:
+            self._profile.add(extents_written=1, extent_pages_written=count, extent_bytes_written=parent.size)
+        return tuple(PageSlice(parent, i * page_bytes, page_bytes, digests[i * 32:(i + 1) * 32].hex())
+                     for i in range(count))
+
+    def put_extent(self, op_id, pages):
+        pages = [memoryview(p).cast("B") for p in pages]
+        if not 2 <= len(pages) <= self.extent_pages:
+            raise ValueError("invalid extent page count")
+        size = len(pages[0])
+        if not size or len(pages) * size > _PACKED_BYTES or any(len(p) != size for p in pages):
+            raise ValueError("expected equal length pages in one extent")
+        write = self.begin_write(op_id, len(pages) * size)
+        try:
+            for i, page in enumerate(pages):
+                write.view[i * size:(i + 1) * size] = page
+            return self.commit_extent(write, size)
+        except BaseException:
+            self.abort(write)
+            raise
+
 
     def begin_sealed_write(self, op_id, payload):
         """Borrow frozen private bytes until commit succeeds or abort releases the lease.
@@ -3026,7 +3457,19 @@ class _PrivateStore(HiSparseStore):
         self._check_ref(ref)
         with self._lock:
             self._require_mutable()
-            self._discard(ref.op_id, ref)
+            if type(ref) is PageSlice:
+                self._check_ref(ref)
+                size, digests, mask = self._extents[ref.parent]
+                remaining = mask & ~(1 << (ref.offset // size))
+                if remaining:
+                    self._extents[ref.parent] = size, digests, remaining
+                    return
+                self._discard(ref.op_id, ref.parent)
+                del self._extents[ref.parent]
+            elif ref in self._extents:
+                raise BufferError("release individual pages or close the private request")
+            else:
+                self._discard(ref.op_id, ref)
 
     def _discard_group(self, op_ids):
         intents = [self._key("intent", op_id) for op_id in op_ids]
@@ -3085,6 +3528,9 @@ class PrivateRequest:
 
     def discard(self, ref):
         self.store.discard(ref)
+
+    def put_extent(self, op_id, pages):
+        return self.store.put_extent(op_id, pages)
 
     def close(self, *, batch_size=1):
         """Call after handoff and all local and remote consumers have drained."""
@@ -3206,7 +3652,7 @@ class _Claims:
 class _SnapshotReader:
     def __init__(self, store, refs):
         self._store = store
-        self._allowed = frozenset(refs)
+        self._allowed = refs if isinstance(refs, _SlicePermissions) else frozenset(refs)
 
     @property
     def native_read_mode(self):
@@ -3400,7 +3846,7 @@ class _GrantedStore(_PrivateStore):
 
     def __init__(self, parent, ticket, refs):
         super().__init__(parent, parent._key("private", ticket))
-        self._allowed = frozenset(refs)
+        self._allowed = refs if isinstance(refs, _SlicePermissions) else frozenset(refs)
 
     def _check_ref(self, ref):
         if ref not in self._allowed:
@@ -3423,7 +3869,8 @@ class _Adoption(_SnapshotReader):
     """D acquires independent logical references before P can detach."""
 
     def __init__(self, parent, ticket, shards, private, *, request=False):
-        self._release_record = parent._key("pd-released", ticket) if request else None
+        self._request = _RequestOffer(parent, ticket) if request else None
+        self._legacy_offer = None if request else parent._key("handoff-offer", ticket)
         self._shards = shards
         self._grant_set = self._prepared_keys = None
         self._prepare_failed = False
@@ -3432,14 +3879,24 @@ class _Adoption(_SnapshotReader):
         self._guard = threading.Lock()
         self._state = "prepared"
         self._parent = parent
-        store = _GrantedStore(parent, ticket, shards.values())
+        table = shards if isinstance(shards, _SliceTable) else None
+        store = _GrantedStore(parent, ticket, table.allowed if table else shards.values())
         super().__init__(store, store._allowed)
-        keys = list(dict.fromkeys(ref.key for ref in shards.values()))
+        physical = table.physical if table else shards.values()
+        keys = list(dict.fromkeys(ref.key for ref in physical))
         try:
-            for start in range(0, len(keys), 500):
-                batch = keys[start:start + 500]
-                self._holds.append(parent._hold_keys(ticket, {}, batch))
-                parent._validate_retained(ticket, batch)
+            if self._request:
+                started = perf_counter_ns() if parent._profile else 0
+                self._holds.append(parent._hold_keys(ticket, {}, [self._request.root]))
+                parent._validate_retained(ticket, [self._request.root, *keys])
+                if parent._profile:
+                    parent._profile.add(pd_logical_holds=1, pd_lease_objects=len(keys),
+                                        pd_lease_acquire_ns=perf_counter_ns() - started)
+            else:
+                for start in range(0, len(keys), 500):
+                    batch = keys[start:start + 500]
+                    self._holds.append(parent._hold_keys(ticket, {}, batch))
+                    parent._validate_retained(ticket, batch)
         except BaseException:
             self._drop_holds()
             raise
@@ -3466,7 +3923,11 @@ class _Adoption(_SnapshotReader):
         with self._guard:
             if self._state != "prepared" or self._prepare_failed:
                 raise RuntimeError("prepare grants before ACK or abort the failed claim")
-            refs = dict.fromkeys(self._shards[r] for r in (self._shards if roles is None else roles))
+            if isinstance(self._shards, _SliceTable):
+                refs = (self._shards.physical if roles is None else
+                        dict.fromkeys(self._shards.parent_for(r) for r in roles))
+            else:
+                refs = dict.fromkeys(self._shards[r] for r in (self._shards if roles is None else roles))
             keys, size = [], 0
             limit = p.native_read_prebind_bytes
             for ref in refs:
@@ -3542,9 +4003,12 @@ class _Adoption(_SnapshotReader):
                 raise BufferError("acknowledge or abort the claim before release")
             self._drain()
             self._drop_holds()
-            _retire_objects(self._parent, self._private)
-            if self._release_record:
-                self._parent._checked_record(self._release_record, {"drained": True})
+            if self._request:
+                self._parent._checked_record(self._request.released, {"drained": True})
+                self._request.collect("decoder")
+            else:
+                self._parent._delete_existing([self._legacy_offer])
+                _retire_objects(self._parent, self._private)
             self._state = "closed"
 
 
@@ -3671,6 +4135,10 @@ class _RequestOffer:
         self.gate = parent._key("pd-gate", ticket)
         self.end = parent._key("pd-end", ticket)
         self.retired = parent._key("pd-retired", ticket)
+        self.live = parent._key("pd-live", ticket)
+        self.released = parent._key("pd-released", ticket)
+        self.collector = parent._key("pd-collector", ticket)
+        self.collected = parent._key("pd-collected", ticket)
 
     def _part(self, number):
         return self.parent._key("pd-index", f"{self.identity}/{number}")
@@ -3687,7 +4155,14 @@ class _RequestOffer:
         if not isinstance(metadata, dict) or not isinstance(entries, Mapping) or not entries:
             raise ValueError("expected a request description and named pages")
         p = self.parent
-        scopes, roles, checks = {}, {}, {}
+        runs = None
+        page_count = len(entries)
+        if any(type(ref) is PageSlice for _, ref in entries.values()):
+            if p.request_index_format != "compact" or p.rh2d_mode != "staged":
+                raise ValueError("extent publication requires compact staged mode")
+            logical = entries
+            entries, runs = _SliceTable.pack(entries)
+        scopes, roles, checks, included = {}, {}, {}, {}
         for role, (store, ref) in entries.items():
             _identifier(role)
             if store is not p and (type(store) is not _PrivateStore or store._parent is not p):
@@ -3697,16 +4172,19 @@ class _RequestOffer:
             if source is not None:
                 if scopes.setdefault(source, store) is not store:
                     raise ValueError("ambiguous source handle")
+                included.setdefault(source, set()).add(ref.op_id)
                 kind = "intent" if store._data_receipt else "receipt"
                 checks[store._key(kind, ref.op_id)] = {"type": "object", "ref": ref.to_dict()}
             roles[role] = source, ref
         if p.request_index_format == "compact":
             payload = _RequestIndex.encode(roles, metadata)
+            if runs:
+                payload = _SliceTable.wrap(payload, runs)
         else:
             records = {r: [s, ref.to_dict()] for r, (s, ref) in roles.items()}
             payload = _encode({"format": 1, "roles": records, "metadata": metadata})
         if p._profile:
-            p._profile.add(pd_index_objects=len(roles), pd_index_bytes=len(payload))
+            p._profile.add(pd_index_objects=len(roles), pd_index_bytes=len(payload), pd_logical_pages=page_count)
         keys_by_ref = sorted({ref.key for _, ref in entries.values()})
         part_count = (len(keys_by_ref) + _NATIVE_GET_LIMIT - 1) // _NATIVE_GET_LIMIT
         stride = min(self._PART_BYTES, (len(payload) + part_count - 1) // part_count)
@@ -3714,7 +4192,10 @@ class _RequestOffer:
                  for i in range(0, len(payload), stride)]
         if len(keys_by_ref) > _NATIVE_GET_LIMIT * len(parts) or len(parts) > _NATIVE_GET_LIMIT:
             raise ValueError("request exceeds the supported dependency fanout")
-        root = {"digest": _digest(payload), "parts": len(parts)}
+        inventory = b"".join(_RequestIndex._source.pack(int(".private-d1." in name),
+                                                       bytes.fromhex(name.rsplit(".", 1)[1]))
+                             for name in sorted(scopes))
+        root = {"digest": _digest(payload), "parts": len(parts), "sources": base64.b64encode(inventory).decode()}
         with ExitStack() as locks:
             fences = []
             for source, store in sorted(scopes.items()):
@@ -3723,9 +4204,13 @@ class _RequestOffer:
                     raise BufferError("drain private page readers and writers before publication")
                 if store._closed or store._sealed_ticket not in (None, self.identity):
                     raise CommitConflict("private page already transferred")
-                fence = {"state": "sealed", "ticket": self.identity, "ops": sorted(store._ops),
-                         "request": root["digest"]}
+                fence = {"state": "sealed", "ticket": self.identity, "request": root["digest"],
+                         "ops": sorted(store._ops | included[source]), "extra": sorted(store._ops - included[source])}
                 fences.append((store._fence_key, _encode(fence)))
+            if runs:
+                for store, ref in logical.values():
+                    if type(ref) is PageSlice:
+                        store._check_ref(ref)
             p._checked_record(self.intent, root)
             status = self.status()
             if status in ("cancelled", "aborted", "acked"):
@@ -3774,6 +4259,9 @@ class _RequestOffer:
         payload = b"".join(pieces)
         if _digest(payload) != root["digest"]:
             raise CommitConflict("request page index digest differs")
+        payload, runs = _SliceTable.unpack(payload)
+        if runs is not None and p.rh2d_mode != "staged":
+            raise ValueError("extent reads require staged mode")
         metadata, entries = _RequestIndex.decode(p, payload)
         private, shards = {}, {}
         for role, source, ref in entries:
@@ -3788,6 +4276,8 @@ class _RequestOffer:
             scope = _PrivateStore(p, source)
             for ref in refs:
                 scope._check_ref(ref)
+        if runs is not None:
+            shards = _SliceTable(shards, runs, private)
         return metadata, shards, private
 
     def cancel(self):
@@ -3799,53 +4289,167 @@ class _RequestOffer:
             return False
         return True
 
-    def finish(self):
+    def pin(self, gate):
+        # Keep the graph reachable if DS drops the client's GRef on disconnect.
+        p = self.parent
+        p._writer.set_immutable(self.live, _encode(gate), durable=p.durable, dependencies=[self.root])
+        actual, lease = p._owner_records(self.gate, self.live)
+        if actual != gate or lease != gate:
+            raise CommitConflict("request lease belongs to another session")
+
+    def _sources(self, inventory):
+        if isinstance(inventory, list):  # Retired snapshots written before request-level holds.
+            return inventory
+        raw = base64.b64decode(inventory, validate=True)
+        names = []
+        for receipt, token in _RequestIndex._source.iter_unpack(raw):
+            if receipt > 1 or (receipt and self.parent.durable):
+                raise CommitConflict("invalid private source inventory")
+            names.append(self.parent._scope + (".private-d1." if receipt else ".private.") + token.hex())
+        return names
+
+    def _scopes(self, sources, digest, *, partial=False):
+        p = self.parent
+        for i in range(0, len(sources), 500):
+            scopes = [_PrivateStore(p, name) for name in sources[i:i + 500]]
+            fences = p._owner_records(*(store._fence_key for store in scopes))
+            for store, fence in zip(scopes, fences):
+                if partial and (not fence or fence.get("ticket") != self.identity):
+                    continue
+                if (not fence or fence.get("ticket") != self.identity or fence.get("state") != "sealed"
+                        or (digest and fence.get("request") != digest)):
+                    raise CommitConflict("wrong private scope fence")
+                yield store, fence
+
+    def finish(self, *, offline=False):
         p = self.parent
         retired, = p._owner_records(self.retired)
         if not retired:
             status = self.status()
             if status not in ("cancelled", "aborted", "acked"):
                 raise BufferError("request is still live")
-            _, _, private = self.load()
-            sources = list(private)
-            for pos in range(0, len(sources), 500):
-                scopes = [_PrivateStore(p, name) for name in sources[pos:pos + 500]]
-                fences = p._owner_records(*(store._fence_key for store in scopes))
-                for store, fence in zip(scopes, fences):
-                    if not fence or fence.get("ticket") != self.identity:
-                        raise CommitConflict("wrong private scope fence")
-                    refs = private[store._source_scope]
-                    extra = sorted(set(fence["ops"]) - {r.op_id for r in refs})
-                    for i in range(0, len(extra), 500):
-                        store._discard_group(extra[i:i + 500])
-            if status != "acked":
-                _retire_objects(p, private)
-            root, = p._owner_records(self.root)
-            retired = {"parts": root["parts"], "sources": sources, "adopted": status == "acked"}
+            root, reservation = p._owner_records(self.root, self.intent)
+            if not reservation or (root != reservation and not (offline and not root and status == "cancelled")):
+                raise CommitConflict("missing or inconsistent retirement inventory")
+            sources = reservation.get("sources")
+            if sources is None:
+                _, _, private = self.load()
+                sources = sorted(private)
+            digest = reservation["digest"]
+            sealed = []
+            for store, fence in self._scopes(self._sources(sources), digest, partial=not root):
+                if not root:
+                    sealed.append(store._source_scope)
+                extra = fence.get("extra", ())
+                for i in range(0, len(extra), 500):
+                    store._discard_group(extra[i:i + 500])
+            retired = {"parts": reservation["parts"], "sources": sources if root else sealed,
+                       "adopted": status == "acked", "digest": digest}
             p._checked_record(self.retired, retired)
-        p._delete_existing([self.root])
+        self.collect("producer", offline=offline)
+
+    def _unlink(self, keys):
+        # Remote masters apply decrements asynchronously. Never infer an unlink from elapsed time.
+        for attempt in range(4):
+            try:
+                self.parent._delete_existing(keys)
+                return
+            except RuntimeError as error:
+                partial = len(keys) > 1 and str(error) == "partial object cleanup"
+                if attempt == 3 or (not partial and "Object global reference count not 0" not in str(error)):
+                    raise
+                if self.parent._profile:
+                    self.parent._profile.add(pd_unlink_retries=1)
+                sleep(0.001 * (4 ** attempt))
+
+    def collect(self, role, *, offline=False):
+        p = self.parent
+        retired, drained, done = p._owner_records(self.retired, self.released, self.collected)
+        if done or not retired or (retired["adopted"] and drained != {"drained": True}):
+            return
+        if not offline:
+            try:
+                p._checked_record(self.collector, {"role": role})
+            except CommitConflict:
+                return
+        # DS can collect descendants itself, or reject deletion until the last parent disappears.
+        self._unlink([self.live])
+        self._unlink([self.root])
         for i in range(0, retired["parts"], 500):
-            p._delete_existing([self._part(j) for j in range(i, min(i + 500, retired["parts"]))])
+            self._unlink([self._part(j) for j in range(i, min(i + 500, retired["parts"]))])
+        pending = []
+        for scope, fence in self._scopes(self._sources(retired["sources"]), retired.get("digest")):
+            for op in fence["ops"]:
+                pending.append((scope, op))
+                if len(pending) == 500:
+                    self._retire_batch(pending)
+                    pending.clear()
+        if pending:
+            self._retire_batch(pending)
+        p._checked_record(self.collected, {"done": True})
+
+    def _retire_batch(self, batch):
+        p = self.parent
+        keys = [scope._key("intent", op) for scope, op in batch]
+        records = p._owner_records(*keys)
+        payloads, intents = [], []
+        for (scope, op), key, record in zip(batch, keys, records):
+            if record is not None:
+                ref = scope._private_intent_ref(op, record)
+                payloads.extend(scope._payload_keys(op, ref.key))
+                intents.append(key)
+        if payloads:
+            self._unlink(payloads)
+            p._delete_known(intents)
+
+    def recover(self, session):
+        p = self.parent
+        gate, end, reservation = p._owner_records(self.gate, self.end, self.intent)
+        if not reservation:
+            raise KeyError("no request reservation")
+        if session != (gate.get("session") if gate else None):
+            raise CommitConflict("stale decoder session")
+        if session and p._request_registry and p._request_registry.session_id == session:
+            raise BufferError("use the live claimant to retry or isolate it before offline recovery")
+        if not gate:
+            p._checked_record(self.gate, {"state": "cancelled"})
+        elif gate["state"] == "claimed":
+            if not session:
+                raise CommitConflict("missing decoder session")
+            if not end:
+                p._checked_record(self.end, dict(gate, state="aborted"))
+            elif end == dict(gate, state="acked"):
+                p._checked_record(self.released, {"drained": True})
+            elif end != dict(gate, state="aborted"):
+                raise CommitConflict("wrong terminal session")
+        self.finish(offline=True)
+        if "sources" not in reservation:
+            return ()
+        retired, = p._owner_records(self.retired)
+        if reservation["sources"] == retired["sources"]:
+            return ()
+        return tuple(sorted(set(self._sources(reservation["sources"])) - set(self._sources(retired["sources"]))))
 
     def purge(self):
         p = self.parent
-        released = p._key("pd-released", self.ticket)
-        retired, drained, root, reservation = p._owner_records(self.retired, released, self.root, self.intent)
-        if not any((root, reservation, retired)):
+        retired, drained, done, reservation = p._owner_records(self.retired, self.released, self.collected, self.intent)
+        if not retired and not reservation:
+            if done:
+                p._delete_existing([self.collected])
             return
-        if root or not retired or (retired["adopted"] and drained != {"drained": True}):
+        if not done and (not retired or (retired["adopted"] and drained != {"drained": True})):
             raise BufferError("both producer retirement and decoder release must be confirmed")
-        self.finish()
-        sources = retired["sources"]
+        self.collect("offline", offline=True)
+        sources = self._sources(retired["sources"])
         for i in range(0, len(sources), 500):
             keys = [_PrivateStore(p, name)._fence_key for name in sources[i:i + 500]]
             values = p._owner_records(*keys)
             if any(value and value.get("ticket") != self.identity for value in values):
                 raise CommitConflict("scope belongs to a different transfer")
             p._delete_existing(keys)
-        p._delete_existing([self.gate, self.end, self.intent])
+        p._delete_existing([self.gate, self.end, self.intent, self.released, self.collector])
         p._delete_existing([self.retired])
-        p._delete_existing([released])
+        p._delete_existing([self.collected])
 
 
 class _RequestClaim:
@@ -3869,7 +4473,7 @@ class _RequestClaim:
                 self._offer.parent._checked_record(self._offer.gate, self._gate)
                 self._private = private
                 self.metadata = metadata
-                self.shards = MappingProxyType(shards)
+                self.shards = shards if isinstance(shards, _SliceTable) else MappingProxyType(shards)
             elif expected_metadata is not None and self.metadata != expected_metadata:
                 raise ValueError("HiSparse P/D prompt, generation or layout mismatch")
             return self
@@ -3879,6 +4483,7 @@ class _RequestClaim:
             if self._verdict:
                 raise CommitConflict("claim already concluded")
             if self._adoption is None:
+                self._offer.pin(self._gate)
                 self._adoption = _Adoption(self._offer.parent, self.ticket, self.shards,
                                            self._private, request=True)
             return self._adoption

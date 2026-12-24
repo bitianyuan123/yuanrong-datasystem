@@ -3428,8 +3428,9 @@ class RequestTransferTest(unittest.TestCase):
                 grant.close()
             guard.release()
             self.kv.fail_delete = self.x.key
-            with self.assertRaises(RuntimeError):
+            with patch("yr.datasystem.hisparse.sleep") as wait:
                 grant.close()
+            self.assertEqual(wait.call_count, 1)
             grant.close()
             grant.close()
             with self.assertRaises(ValueError):
@@ -3562,6 +3563,258 @@ class RequestTransferTest(unittest.TestCase):
             self.d.claim_request("ticket", "receiver")
         self.assertEqual(self.p.request_status("ticket"), "offered")
 
+
+
+class NestedKV(GrantKV):
+    """Reject live children as the DS master does, optionally emulating its recursive GC."""
+
+    def __init__(self, cascade):
+        super().__init__()
+        self.cascade = cascade
+        self.deleted = []
+
+    def _held(self, key):
+        return self.references[key] or any(k in self.values and key in dependencies
+                                           for k, dependencies in self.dependencies.items())
+
+    def _unlink(self, key):
+        if key not in self.values:
+            return
+        if self._held(key):
+            raise AssertionError(f"delete while still referenced: {key}")
+        del self.values[key]
+        self.deleted.append(key)
+        if self.cascade:
+            for child in self.dependencies[key]:
+                if not self._held(child):
+                    self._unlink(child)
+
+    def delete(self, keys):
+        with self.lock:
+            for key in keys:
+                if self.fail_delete and self.fail_delete in key:
+                    self.fail_delete = None
+                    return [key]
+                self._unlink(key)
+        return []
+
+    def decrease_refs(self, keys):
+        with self.lock:
+            self.references.subtract(keys)
+            if self.cascade:
+                for key in keys:
+                    if not self._held(key):
+                        self._unlink(key)
+        return []
+
+
+class RequestLeaseTest(unittest.TestCase):
+    def prepare(self, cascade=False, mode="client"):
+        self.kv = NestedKV(cascade)
+        self.p, self.d = self.store(mode), self.store(mode)
+        self.a, self.b = self.p.private_request(), self.p.private_request()
+        self.pages = self.a.put_extent("e", [bytes([i]) * 8 for i in range(4)])
+        self.unused = self.a.put("extra", b"unused")
+        self.tail = self.b.put("tail", b"tail")
+        self.shared = self.p.put("public", b"shared")
+        self.p.publish_manifest("prefix", {"kv": self.shared}, op_id="public-manifest")
+        self.entries = {f"source/{i}": (self.a.store, page) for i, page in enumerate(self.pages)}
+        self.entries.update({"tail": (self.b.store, self.tail), "public": (self.p, self.shared)})
+
+    def store(self, mode="client"):
+        return HiSparseStore(self.kv, 4096, native_read_mode=mode, native_read_trusted=mode == "client",
+                             native_read_prebind="all", profile=True, integrity_mode="standard", extent_pages=4)
+
+    def claim(self):
+        self.offer = self.p.publish_request("t", self.entries, {})
+        claim = self.d.claim_request("t", "receiver")
+        reader = claim.adopt()
+        self.assertEqual(self.kv.references, Counter({self.offer.root: 1}))
+        self.assertEqual(self.kv.dependencies[self.offer.live], {self.offer.root})
+        self.assertEqual(reader.prepare_native_reads(), 3)
+        self.assertEqual(self.d.profile_snapshot()["pd_logical_holds"], 1)
+        self.assertEqual(self.d.profile_snapshot()["pd_lease_objects"], 3)
+        return claim, reader
+
+    def assert_collected(self):
+        self.p.purge_requests_offline(["t"])
+        self.p.purge_requests_offline(["t"])
+        self.assertIn(self.shared.key, self.kv.values)
+        self.assertNotIn(self.pages[0].parent.key, self.kv.values)
+        self.assertNotIn(self.tail.key, self.kv.values)
+        self.assertNotIn(self.unused.key, self.kv.values)
+        self.assertFalse(any(self.kv.references.values()) or self.kv.groups)
+        self.assertFalse(any(".pd-" in k or ".handoff." in k for k in self.kv.values))
+
+    def test_real_nested_refs_both_close_orders_abort_and_cancel(self):
+        for mode in ("client", "worker"):
+            for cascade in (False, True):
+                for action in ("producer", "decoder", "abort", "cancel"):
+                    with self.subTest(mode=mode, cascade=cascade, action=action):
+                        self.prepare(cascade, mode)
+                        if action == "cancel":
+                            self.p.publish_request("t", self.entries, {})
+                            self.assertTrue(self.p.cancel_request("t"))
+                        else:
+                            claim, reader = self.claim()
+                            if action == "abort":
+                                claim.abort()
+                            else:
+                                claim.ack()
+                                if action == "producer":
+                                    self.p.finish_request("t")
+                                    self.assertNotIn(self.unused.key, self.kv.values)
+                                    self.assertIn(self.pages[0].parent.key, self.kv.values)
+                                    self.assertIn(self.offer.root, self.kv.values)
+                                reader.close()
+                                if action == "decoder":
+                                    self.assertIn(self.offer.root, self.kv.values)
+                        self.p.finish_request("t")
+                        self.assert_collected()
+
+    def test_concurrent_retirement(self):
+        self.prepare(cascade=True)
+        claim, reader = self.claim()
+        claim.ack()
+        barrier = threading.Barrier(2)
+
+        def run(func):
+            barrier.wait(timeout=5)
+            func()
+
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(run, [reader.close, self.offer.finish]))
+        self.assert_collected()
+
+    def test_disconnect_keeps_graph_until_explicit_session_recovery(self):
+        for ack in (False, True):
+            self.prepare(cascade=True)
+            claim, reader = self.claim()
+            session = self.p.request_session("t")
+            if ack:
+                claim.ack()
+                self.p.finish_request("t")
+            self.kv.decrease_refs([self.offer.root])
+            with self.assertRaises(BufferError):
+                self.p.recover_request_offline("t", session=session, dma_fenced=False)
+            with self.assertRaises(CommitConflict):
+                self.p.recover_request_offline("t", session="stale", dma_fenced=True)
+            with self.assertRaises(BufferError):
+                self.d.recover_request_offline("t", session=session, dma_fenced=True)
+            self.assertIn(self.pages[0].parent.key, self.kv.values)
+            self.assertTrue(self.kv.groups)
+            self.kv.release_native_grants(reader._grant_set)
+            self.p.recover_request_offline("t", session=session, dma_fenced=True)
+            self.p.recover_request_offline("t", session=session, dma_fenced=True)
+            self.assertEqual(self.p.request_status("t"), "acked" if ack else "aborted")
+            self.assert_collected()
+
+    def test_unpublished_index_and_lost_pin_can_retire(self):
+        self.prepare(cascade=True)
+        self.kv.fail_write = "pd-index"
+        with self.assertRaises(TimeoutError):
+            self.p.publish_request("t", self.entries, {})
+        self.assertIsNone(self.p.request_session("t"))
+        self.p.recover_request_offline("t", session=None, dma_fenced=True)
+        self.assert_collected()
+        self.prepare(cascade=True)
+        self.p.publish_request("t", self.entries, {})
+        claim = self.d.claim_request("t", "receiver")
+        self.kv.fail_write = "pd-live"
+        with self.assertRaises(TimeoutError):
+            claim.adopt()
+        claim.abort()
+        self.p.finish_request("t")
+        self.assert_collected()
+
+    def test_lost_partial_seal_never_reclaims_unowned_scopes(self):
+        self.prepare()
+        self.kv.fail_write = ".handoff."
+        with self.assertRaises(TimeoutError):
+            self.p.publish_request("t", self.entries, {})
+        sealed, unsealed = sorted((self.a, self.b), key=lambda owner: owner.store._source_scope)
+        by_owner = {self.a: self.pages[0].parent, self.b: self.tail}
+        for _ in range(2):
+            missed = self.p.recover_request_offline("t", session=None, dma_fenced=True)
+            self.assertEqual(missed, (unsealed.store._source_scope,))
+            self.assertIn(by_owner[unsealed].key, self.kv.values)
+            self.assertNotIn(by_owner[sealed].key, self.kv.values)
+        self.p.purge_requests_offline(["t"])
+
+    def test_interrupted_unlink_and_purge_are_retryable(self):
+        for phase in ("pd-live", "pd-root", "pd-index", ".intent."):
+            self.prepare()
+            claim, reader = self.claim()
+            claim.ack()
+            self.p.finish_request("t")
+            self.kv.fail_delete = phase
+            with self.assertRaises(RuntimeError):
+                reader.close()
+            reader.close()
+            self.kv.fail_delete = "pd-end"
+            with self.assertRaises(RuntimeError):
+                self.p.purge_requests_offline(["t"])
+            self.assert_collected()
+
+    def test_delayed_master_decrement_is_bounded_and_replayed(self):
+        self.prepare()
+        claim, reader = self.claim()
+        claim.ack()
+        self.p.finish_request("t")
+        delete = self.kv.delete
+
+        def busy(keys):
+            if self.offer._part(0) in keys:
+                raise RuntimeError("Object global reference count not 0")
+            return delete(keys)
+
+        with patch.object(self.kv, "delete", busy), patch("yr.datasystem.hisparse.sleep") as wait, \
+                self.assertRaises(RuntimeError):
+            reader.close()
+        self.assertEqual(wait.call_count, 3)
+        self.assertEqual(self.d.profile_snapshot()["pd_unlink_retries"], 3)
+        self.assertIn(self.tail.key, self.kv.values)
+        reader.close()
+        self.assert_collected()
+
+    def test_old_root_without_recovery_inventory(self):
+        self.prepare(cascade=True)
+        offer = self.p.publish_request("t", self.entries, {})
+        legacy = json.loads(self.kv.values[offer.intent])
+        del legacy["sources"]
+        for key in (offer.intent, offer.root):
+            self.kv.values[key] = json.dumps(legacy).encode()
+        claim = self.d.claim_request("t", "receiver")
+        reader = claim.adopt()
+        reader.prepare_native_reads()
+        claim.ack()
+        self.p.finish_request("t")
+        reader.close()
+        self.assert_collected()
+
+    def test_uncertain_native_drain_never_releases_logical_lease(self):
+        self.prepare(cascade=True)
+        claim, reader = self.claim()
+        claim.ack()
+        self.p.finish_request("t")
+        self.kv.lose_release = True
+        with self.assertRaises(TimeoutError):
+            reader.close()
+        self.assertIn(self.offer.live, self.kv.values)
+        self.assertEqual(self.kv.references[self.offer.root], 1)
+        self.assertNotIn(self.offer.released, self.kv.values)
+        reader.close()
+        self.assert_collected()
+
+    def test_legacy_adoption_decoder_retires_first(self):
+        self.prepare(cascade=True)
+        self.b.seal_handoff("legacy", {"kv": self.tail}, {})
+        claim = self.d.claim_handoff("legacy", "receiver")
+        reader = claim.adopt()
+        claim.ack()
+        reader.close()
+        self.b.finish_handoff("legacy")
+        self.assertNotIn(self.tail.key, self.kv.values)
 
 
 if __name__ == "__main__":
