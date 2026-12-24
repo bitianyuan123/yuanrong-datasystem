@@ -2543,6 +2543,158 @@ class HiSparseStore:
         return PrivateRequest(private, request_secret)
 
 
+@dataclass
+class _AppendState:
+    sealed: int = 0
+    pending: tuple = ()
+    busy: bool = False
+    quarantined: bool = False
+    closed: bool = False
+
+
+@dataclass(frozen=True, eq=False)
+class _AppendLease:
+    scope: str = field(repr=False)
+    generation: int
+    offset: int
+    size: int
+    view: memoryview = field(repr=False)
+    _arena: object = field(repr=False)
+    _state: _AppendState = field(default_factory=_AppendState, repr=False)
+
+    def _check_generation(self, generation):
+        if type(generation) is not int or generation != self.generation:
+            raise PermissionError("stale append generation")
+
+    def seal(self, store, items, *, generation, executor=None, profile_out=None):
+        """The provider must finish and freeze the ranges before sealing this contiguous prefix."""
+        self._check_generation(generation)
+        if not isinstance(store, _PrivateStore) or store._source_scope != self.scope:
+            raise PermissionError("wrong private append owner")
+        batch = []
+        for name, offset, size in items:
+            if (len(batch) == 256 or type(name) is not str or not name or name.startswith(_BOUND_PREFIX)
+                    or type(offset) is not int or type(size) is not int or size <= 0 or offset < 0
+                    or offset + size > self.size
+                    or batch and offset != batch[-1][1] + batch[-1][2]):
+                raise ValueError("invalid append seal range")
+            batch.append((name, offset, size))
+        if not batch or len({row[0] for row in batch}) != len(batch):
+            raise ValueError("empty or duplicate append seal batch")
+        state = self._state
+        with self._arena._lock:
+            if state.busy or state.quarantined or self._arena._live.get(self.scope) is not self:
+                raise BufferError("append window unavailable")
+            if batch[0][1] != state.sealed or (state.pending and state.pending != tuple(batch)):
+                raise CommitConflict("append seal overlaps or skips the expected prefix")
+            state.pending = tuple(batch)
+            state.busy = True
+        try:
+            with ExitStack() as held:
+                values = [(name, held.enter_context(self.view[start:start + length].toreadonly()))
+                          for name, start, length in batch]
+                refs = store.commit_append_batch(values, executor=executor, profile_out=profile_out)
+            with self._arena._lock:
+                if state.quarantined:
+                    raise BufferError("append window quarantined during seal")
+                state.sealed = batch[-1][1] + batch[-1][2]
+                state.pending = ()
+            return refs
+        finally:
+            with self._arena._lock:
+                state.busy = False
+
+    def close(self, *, generation, drained):
+        """Pass True only after revocation and successful drain of all reads and writes."""
+        self._check_generation(generation)
+        arena, state = self._arena, self._state
+        with arena._lock:
+            if state.closed:
+                return
+            if arena._live.get(self.scope) is not self:
+                raise PermissionError("invalid append lease")
+            if drained is not True:
+                state.quarantined = True
+                raise BufferError("append window quarantined until drain is confirmed")
+            if state.busy:
+                raise BufferError("append seal still active")
+            self.view.release()
+            del arena._live[self.scope]
+            arena._free.append(self.offset)
+            arena._used -= self.size
+            arena._releases += 1
+            state.closed = True
+
+
+class PrivateAppendArena:
+    """Dedicated writable provider memory. Export only ACL-checked, bounded lease ranges.
+
+    The provider owns registration, peer authorization, session fencing and DMA drain.
+    Retain the backing and this arena until close succeeds, including on provider failure.
+    """
+
+    def __init__(self, buffer, *, slot_bytes):
+        view = memoryview(buffer)
+        if (view.readonly or not view.c_contiguous or view.itemsize != 1 or view.format[-1:] not in ("B", "b", "c")
+                or type(slot_bytes) is not int or not 0 < slot_bytes <= view.nbytes or view.nbytes % slot_bytes):
+            raise ValueError("expected a writable contiguous arena with whole append slots")
+        self._backing = view.cast("B")
+        self._slot_bytes, self._capacity = slot_bytes, view.nbytes
+        self._zero = bytes(min(65536, slot_bytes))
+        self._lock = threading.Lock()
+        self._live, self._free = {}, []
+        self._closed = False
+        self._next = self._generation = self._releases = self._used = self._peak = 0
+
+    def reserve(self, scope, nbytes):
+        """Reserve one zeroed slot for an authenticated, single-writer D1 request."""
+        if (type(scope) is not str or not re.fullmatch(r"hs1\.[a-f0-9]{64}\.m\.private-d1\.[a-f0-9]{64}", scope)
+                or type(nbytes) is not int or not 0 < nbytes <= self._slot_bytes):
+            raise ValueError("invalid private append scope or window length")
+        with self._lock:
+            if self._closed:
+                raise ValueError("append arena closed")
+            if scope in self._live:
+                raise CommitConflict("private request already owns an append window")
+            if self._generation >= _MAX_CHUNK_BYTES or (not self._free and self._next == self._capacity):
+                raise BufferError("append arena exhausted")
+            offset = self._free[-1] if self._free else self._next
+            lease = _AppendLease(scope, self._generation + 1, offset, nbytes,
+                                 self._backing[offset:offset + nbytes], self)
+            self._live[scope] = lease
+            if self._free:
+                self._free.pop()
+            else:
+                self._next += self._slot_bytes
+            self._used += nbytes
+            self._peak = max(self._peak, self._used)
+            self._generation = lease.generation
+        try:
+            for start in range(0, nbytes, len(self._zero)):
+                lease.view[start:start + len(self._zero)] = self._zero[:nbytes - start]
+            return lease
+        except BaseException:
+            lease.close(generation=lease.generation, drained=True)
+            raise
+
+    def stats(self):
+        with self._lock:
+            held = [x for x in self._live.values() if x._state.quarantined]
+            return dict(capacity_bytes=self._capacity, slot_bytes=self._slot_bytes,
+                        slots=self._capacity // self._slot_bytes, live_leases=len(self._live),
+                        live_bytes=self._used, peak_bytes=self._peak, reservations=self._generation,
+                        releases=self._releases, quarantined_slots=len(held),
+                        quarantined_bytes=sum(x.size for x in held), closed=self._closed)
+
+    def close(self):
+        with self._lock:
+            if self._live:
+                raise BufferError("append windows have not drained")
+            if not self._closed:
+                self._backing.release()
+                self._closed = True
+
+
 class _PrivateStore(HiSparseStore):
     def __init__(self, parent, scope):
         prefix, _, suffix = scope.rpartition(".") if isinstance(scope, str) else ("", "", "")
@@ -2718,6 +2870,39 @@ class _PrivateStore(HiSparseStore):
             for lease, ref in zip(writes, refs, strict=True):
                 lease._receipt = ref
                 lease._finish("committed")
+            return refs
+
+    def commit_append_batch(self, items, *, executor=None, profile_out=None):
+        """Commit up to 256 (logical ID, frozen read-only memoryview) pairs after DMA completion.
+
+        Keep aliases immutable until return. Retry uncertain batches with the same IDs and bytes.
+        Failed attempts remain in this request's retirement ledger until close.
+        """
+        with ExitStack() as cleanup:
+            writes = []
+            names = set()
+            for name, view in items:
+                if type(name) is not str or name in names or len(writes) == 256:
+                    raise ValueError("expected at most 256 distinct append IDs")
+                names.add(name)
+                lease = self.begin_bound_write(name, view)
+                cleanup.callback(self.abort, lease)
+                writes.append(lease)
+            if not writes:
+                raise ValueError("empty append batch")
+            try:
+                refs = self.commit_sealed_batch(writes, executor=executor, profile_out=profile_out)
+            except (NotImplementedError, PermissionError, CommitConflict):
+                raise
+            except (OSError, RuntimeError):
+                refs = self.query_commits([lease.op_id for lease in writes])
+                if any(ref is None for ref in refs):
+                    raise
+                if self._profile:
+                    self._profile.add(append_reconciled_batches=1, append_reconciled_objects=len(writes))
+            if len(refs) != len(writes) or any(
+                    ref != self.bound_ref(lease.op_id) for ref, lease in zip(refs, writes)):
+                raise CommitConflict("append receipt differs from the submitted bytes")
             return refs
 
     def begin_sealed_write(self, op_id, payload):

@@ -189,6 +189,15 @@
 
 ## HiSparse immutable pages
 
+- `yr.datasystem.hisparse.PrivateAppendArena` partitions dedicated, writable provider DRAM into
+  zeroed D1 request slots. The authenticated owner checks scope and restricts each hardware grant
+  to the issued range, session and generation. Revoke and drain DMA before reusing a lease.
+  Keep uncertain slots quarantined. Never grant write access to immutable DataSystem SHM.
+  After completion an exclusive writer can freeze a contiguous prefix with `lease.seal`, or
+  submit its own frozen mirror through `private.store.commit_append_batch`. Both retain bound
+  operation identities for per-key reconciliation and final private request cleanup. Disabling
+  the provider leaves the existing path unchanged. Run `PrivateAppendTest` in `tests/python/test_hisparse.py`.
+
 - Private D1 `begin_bound_write` is opt-in for a fresh single writer, fixed owner and standard integrity.
   Journal the actual `lease.op_id` before sending. Its encoded identity replaces only the intent,
   never the full memory write confirmation. `bound_ref` derives an address, `query_commits` verifies

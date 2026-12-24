@@ -21,6 +21,7 @@ from yr.datasystem.hisparse import (
     IncompleteRelease,
     ObjectRef,
     PrefixUnavailableError,
+    PrivateAppendArena,
     ReadWindowFull,
 )
 
@@ -144,6 +145,196 @@ class GroupMemoryKV(NativeMemoryKV):
         self.groups.append([key for key, _ in entries])
         for key, data in entries:
             self.set_immutable(key, data, durable=durable)
+
+
+class PrivateAppendTest(unittest.TestCase):
+    def setUp(self):
+        self.kv = GroupMemoryKV()
+        with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT="1", HISPARSE_SEAL_MULTI_PUBLISH="1"):
+            self.root = HiSparseStore(self.kv, 32, integrity_mode="standard",
+                                      expected_owner_id="owner", profile=True)
+        self.req = self.root.private_request()
+        self.store = self.req.store
+        self.backing = bytearray(b"X" * 32)
+        self.arena = PrivateAppendArena(memoryview(self.backing), slot_bytes=16)
+
+    def tearDown(self):
+        self.req.close(batch_size=16)
+        self.arena.close()
+        self.assertFalse(self.kv.values)
+        self.assertEqual(self.store.window_used, 0)
+
+    def test_exclusive_ranges_and_explicit_drain(self):
+        other = self.root.private_request()
+        first = self.arena.reserve(self.store._source_scope, 9)
+        second = self.arena.reserve(other.store._source_scope, 16)
+        self.assertEqual((first.offset, second.offset), (0, 16))
+        self.assertEqual(self.backing, bytes(9) + b"X" * 7 + bytes(16))
+        first.view[:] = b"123456789"
+        with self.assertRaises(CommitConflict):
+            self.arena.reserve(first.scope, 16)
+        with self.assertRaises(BufferError):
+            self.arena.reserve(self.root.private_request().store._source_scope, 8)
+        with self.assertRaises(PermissionError):
+            first.close(generation=second.generation, drained=True)
+        with self.assertRaises(BufferError):
+            first.close(generation=first.generation, drained=False)
+        with self.assertRaises(BufferError):
+            first.seal(self.store, [("x", 0, 3)], generation=first.generation)
+        with self.assertRaises(BufferError):
+            self.arena.close()
+        self.assertEqual(self.arena.stats()["quarantined_bytes"], 9)
+        self.assertEqual(self.arena.stats()["live_bytes"], 25)
+        first.close(generation=first.generation, drained=True)
+        with self.assertRaises(ValueError):
+            _ = first.view[0]
+        third = self.arena.reserve(first.scope, 16)
+        self.assertEqual(third.offset, 0)
+        self.assertEqual(third.view, bytes(16))
+        self.assertNotEqual(third.generation, first.generation)
+        first.close(generation=first.generation, drained=True)
+        with self.assertRaises(PermissionError):
+            third.close(generation=first.generation, drained=True)
+        third.close(generation=third.generation, drained=True)
+        second.close(generation=second.generation, drained=True)
+        self.assertEqual(self.arena.stats()["peak_bytes"], 32)
+        self.assertEqual(self.arena.stats()["live_leases"], 0)
+        self.assertEqual(self.arena.stats()["releases"], 3)
+        self.arena.close()
+        with self.assertRaises(ValueError):
+            self.arena.reserve(first.scope, 8)
+
+    def test_only_contiguous_prefix_and_original_generation(self):
+        lease = self.arena.reserve(self.store._source_scope, 9)
+        generation = lease.generation
+        lease.view[:] = b"123456789"
+        with self.assertRaises(PermissionError):
+            lease.seal(self.store, [("a", 0, 2)], generation=generation + 1)
+        with self.assertRaises(PermissionError):
+            lease.seal(self.root.private_request().store, [("a", 0, 2)], generation=generation)
+        for rows in ([("a", 0, 10)], [("a", 0, 0)], [("a", 0, 1), ("b", 2, 1)], [("a", 0, 1), ("a", 1, 1)]):
+            with self.assertRaises(ValueError):
+                lease.seal(self.store, rows, generation=generation)
+        refs = lease.seal(self.store, [("a", 0, 4), ("b", 4, 3)], generation=generation)
+        self.assertEqual(self.kv.groups, [[ref.key for ref in refs]])
+        for start in (0, 6, 8):
+            with self.assertRaises(CommitConflict):
+                lease.seal(self.store, [("c", start, 1)], generation=generation)
+        refs.extend(lease.seal(self.store, [("c", 7, 2)], generation=generation))
+        lease.close(generation=generation, drained=True)
+        self.assertEqual(self.kv.get([r.key for r in refs]), [b"1234", b"567", b"89"])
+        self.assertEqual(self.store.query_commits([r.op_id for r in refs]), refs)
+        with self.assertRaises(ValueError):
+            self.store.publish_manifest("page", {"kv": refs[0]}, op_id="publish")
+
+    def test_seal_inflight_keeps_lease_and_owner_alive(self):
+        lease = self.arena.reserve(self.store._source_scope, 8)
+        begin, finish = threading.Event(), threading.Event()
+        self.kv.delay_reads = begin, finish
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(lease.seal, self.store, [("a", 0, 4)], generation=lease.generation)
+            try:
+                self.assertTrue(begin.wait(2))
+                with self.assertRaises(BufferError):
+                    self.req.close()
+                with self.assertRaises(BufferError):
+                    lease.close(generation=lease.generation, drained=True)
+                with self.assertRaises(BufferError):
+                    lease.seal(self.store, [("a", 0, 4)], generation=lease.generation)
+                self.assertEqual(self.arena.stats()["live_leases"], 1)
+            finally:
+                finish.set()
+            self.assertEqual(pending.result(timeout=2)[0].size, 4)
+        lease.close(generation=lease.generation, drained=True)
+
+    def test_lost_reply_and_partial_failure_remain_reclaimable(self):
+        entries = [("p0", memoryview(b"page")), ("p1", memoryview(b"abcd"))]
+        self.kv.fail_write = ".data3."
+        with self.assertRaises(TimeoutError):
+            self.store.commit_append_batch(entries)
+        self.assertEqual(len(self.kv.values), 1)
+        self.assertEqual(self.store.window_used, 0)
+        with self.assertRaises(CommitConflict):
+            self.store.commit_append_batch([("p1", memoryview(b"wrong"))])
+        send = self.kv.set_immutable_group
+
+        def lost(*args, **kwargs):
+            send(*args, **kwargs)
+            raise TimeoutError("reply lost")
+
+        with patch.object(self.kv, "set_immutable_group", lost):
+            refs = self.store.commit_append_batch(entries)
+        self.assertEqual([self.kv.values[r.key] for r in refs], [b"page", b"abcd"])
+        self.assertEqual(self.root.profile_snapshot()["append_reconciled_objects"], 2)
+        self.kv.fail_write = ".data3."
+        with self.assertRaises(TimeoutError):
+            self.store.commit_append_batch([("p2", memoryview(b"e")), ("p3", memoryview(b"f"))])
+        self.assertEqual(len(self.kv.values), 3)
+        self.req.close(batch_size=2)
+        self.assertFalse(self.kv.values)
+
+    def test_explicit_denial_cannot_recover_an_old_receipt(self):
+        entries = [("p0", memoryview(b"existing"))]
+        self.store.commit_append_batch(entries)
+        with patch.object(self.store, "commit_sealed_batch", side_effect=PermissionError), \
+                patch.object(self.store, "query_commits", side_effect=AssertionError), \
+                self.assertRaises(PermissionError):
+            self.store.commit_append_batch(entries)
+        self.assertEqual(self.store.window_used, 0)
+
+    def test_quarantined_while_submitting_does_not_publish(self):
+        lease = self.arena.reserve(self.store._source_scope, 9)
+        original = self.kv.set_immutable
+
+        def lost_completion(*args, **kwargs):
+            original(*args, **kwargs)
+            with self.assertRaises(BufferError):
+                lease.close(generation=lease.generation, drained=False)
+
+        with patch.object(self.kv, "set_immutable", lost_completion), self.assertRaises(BufferError):
+            lease.seal(self.store, [("one", 0, 1)], generation=lease.generation)
+        self.assertEqual(len(self.kv.values), 1)
+        self.assertEqual(self.arena.stats()["quarantined_slots"], 1)
+        lease.close(generation=lease.generation, drained=True)
+
+    def test_receipt_order_and_post_reservation_mutation(self):
+        original = self.store.commit_sealed_batch
+        data = bytearray(b"payload")
+
+        def mutate(leases, **kwargs):
+            data[0] += 1
+            return original(leases, **kwargs)
+
+        def reorder(leases, **kwargs):
+            return original(leases, **kwargs)[::-1]
+
+        with patch.object(self.store, "commit_sealed_batch", mutate), self.assertRaises(CommitConflict):
+            self.store.commit_append_batch([("first", memoryview(data).toreadonly())])
+        self.assertFalse(self.kv.writes)
+        with patch.object(self.store, "commit_sealed_batch", reorder), self.assertRaises(CommitConflict):
+            self.store.commit_append_batch([("second", memoryview(b"a")), ("third", memoryview(b"b"))])
+        self.assertEqual(self.store.window_used, 0)
+        self.assertEqual(len(self.kv.values), 2)
+
+    def test_bad_inputs_never_publish_or_leak_budget(self):
+        for buf in (bytes(32), memoryview(self.backing)[::2], bytearray(35)):
+            with self.assertRaises(ValueError):
+                PrivateAppendArena(buf, slot_bytes=16)
+        for scope, n in (("unauthorized", 3), (self.store._source_scope, True), (self.store._source_scope, 17)):
+            with self.assertRaises(ValueError):
+                self.arena.reserve(scope, n)
+        data = memoryview(b"abc")
+        for items in ([], [("x", data), ("x", data)], [("q", memoryview(bytearray(1)))]):
+            with self.assertRaises(ValueError):
+                self.store.commit_append_batch(items)
+        with self.assertRaises(ReadWindowFull):
+            self.store.commit_append_batch([("z", memoryview(bytes(30))), ("y", data)])
+        self.assertEqual(self.store.window_used, 0)
+        self.assertFalse(self.kv.writes)
+        restored = self.root.private_request(self.req.secret)
+        with self.assertRaises(ValueError):
+            restored.store.commit_append_batch([("x", data)])
+        restored.store.purge_offline([])
 
 
 class BoundPrivateCommitTest(unittest.TestCase):
