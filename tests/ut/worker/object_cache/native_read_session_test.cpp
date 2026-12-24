@@ -305,9 +305,114 @@ TEST_F(NativeReadSessionTest, BatchGrantRetiresOnlySelectedLastReferences)
     EXPECT_FALSE(grants.Held("a"));
 }
 
+TEST_F(NativeReadSessionTest, SharedMembershipSurvivesGrowthAndDeletes)
+{
+    auto &sets = session.grants;
+    sets.Add("first", { "shared" });
+    for (int i = 0; i < 5000; ++i) {
+        sets.Add("other", { "shared", std::to_string(i) });
+    }
+    EXPECT_TRUE(sets.Contains("first", "shared"));
+    EXPECT_TRUE(sets.LastHolders("first").empty());
+    EXPECT_EQ(sets.Keys(), 5001U);
+    sets.Forget("other");
+    EXPECT_TRUE(sets.Sole("first"));
+    EXPECT_EQ(sets.LastHolders("first"), std::vector<std::string>{ "shared" });
+    sets.Forget("first");
+    EXPECT_EQ(sets.Keys(), 0U);
+}
+
+TEST_F(NativeReadSessionTest, LastGroupClearPreservesTransportAndRejectsStaleWork)
+{
+    session.id = "session";
+    session.mode = "client";
+    session.grants.Add("single", { "x" });
+    session.UpdateGauge();
+    ASSERT_TRUE(session.CanClear("single"));
+    EXPECT_FALSE(session.CanClear("missing"));
+    session.grants.Add("alias", { "x" });
+    EXPECT_FALSE(session.CanClear("single"));
+    session.grants.Forget("alias");
+    session.bindings["lazy"].set_size(512);
+    session.UpdateGauge();
+    EXPECT_FALSE(session.CanClear("single"));
+    session.bindings.erase("lazy");
+    session.UpdateGauge();
+    session.pendingDrops.insert("failed");
+    EXPECT_FALSE(session.CanClear("single"));
+    session.pendingDrops.clear();
+    session.quarantine = slot;
+    EXPECT_FALSE(session.CanClear("single"));
+    session.quarantine.reset();
+    ASSERT_TRUE(session.inbound.Advance(9, Op::CLEAR));
+    session.closed = true;
+    EXPECT_TRUE(Run().IsError());
+    EXPECT_EQ(calls, 0);
+    ASSERT_TRUE(session.CanClear("single"));
+    session.ClearBindings();
+    EXPECT_TRUE(session.bindings.empty());
+    EXPECT_EQ(session.id, "session");
+    EXPECT_EQ(session.grants.Keys(), 0U);
+    EXPECT_FALSE(session.inbound.Advance(8, Op::BIND));
+    EXPECT_TRUE(session.inbound.Advance(10, Op::BIND));
+    EXPECT_FALSE(session.closed);
+    EXPECT_TRUE(Run().IsError());
+    EXPECT_EQ(calls, 0);
+}
+
+TEST_F(NativeReadSessionTest, ProxyClearRetainsPeerFenceAndHandlesMixedLazySet)
+{
+    session.mode = "worker";
+    session.peers["B"] = "peer-session";
+    session.grants.Add("held", { "x" });
+    session.proxyKeys.insert("lazy");
+    session.UpdateGauge();
+    EXPECT_FALSE(session.CanClear("held"));
+    session.proxyKeys = { "x" };
+    EXPECT_TRUE(session.CanClear("held"));
+    ASSERT_TRUE(session.inbound.Advance(1, Op::CLEAR_PROXY));
+    session.ClearBindings();
+    EXPECT_EQ(session.peers.at("B"), "peer-session");
+    EXPECT_FALSE(session.Has("x"));
+    EXPECT_FALSE(session.inbound.Advance(1, Op::READ));
+    EXPECT_TRUE(session.inbound.Advance(2, Op::READ));
+}
+
+TEST_F(NativeReadSessionTest, DetachedRegistrationRejectsEvenNewerDirectOrProxyCommands)
+{
+    GrantFence fence;
+    ASSERT_TRUE(fence.Advance(7, Op::BIND));
+    fence.detached = true;
+    for (auto op : { Op::BIND, Op::RELEASE, Op::DROP, Op::CLEAR, Op::PREPARE, Op::READ, Op::CLEAR_PROXY }) {
+        EXPECT_FALSE(fence.Advance(8, op));
+    }
+    EXPECT_NE(ClientPrefix("abc") + "d", ClientPrefix("ab") + "cd");
+    EXPECT_NE(ClientPrefix("ab"), ClientPrefix("abc").substr(0, ClientPrefix("ab").size()));
+}
+
+TEST_F(NativeReadSessionTest, PrivateTicketIsBinaryAndBoundToOneRegistration)
+{
+    const std::string id(UUID_SIZE, '\0');
+    const std::string registration("r\0x", 3);
+    const auto ticket = RecoveryTicket("immutable", id, registration);
+    NativeReadRequestPb request;
+    std::string key;
+    EXPECT_FALSE(ParseRecovery("", key, request));
+    EXPECT_FALSE(ParseRecovery(RecoveryTicket("x", id, ""), key, request));
+    EXPECT_FALSE(ParseRecovery(RecoveryTicket("x", id, std::string(257, 'z')), key, request));
+    ASSERT_TRUE(ParseRecovery(ticket, key, request));
+    EXPECT_EQ(key, "immutable");
+    request.set_operation(Op::RECOVER);
+    NativeReadRequestPb restored;
+    ASSERT_TRUE(restored.ParseFromString(request.SerializeAsString()));
+    EXPECT_EQ(restored.session(), id);
+    EXPECT_EQ(restored.retired_registration(), registration);
+}
+
 TEST_F(NativeReadSessionTest, GrantControlRoundTrip)
 {
-    for (auto operation : { Op::BIND, Op::PREPARE, Op::TRIM, Op::DROP, Op::RELEASE, Op::CLOSE }) {
+    for (auto operation : { Op::BIND, Op::PREPARE, Op::TRIM, Op::DROP, Op::RELEASE, Op::CLOSE,
+                            Op::CLEAR, Op::CLEAR_PROXY, Op::RECOVER }) {
         NativeReadRequestPb control;
         control.set_operation(operation);
         control.set_session("nonce");

@@ -73,6 +73,9 @@ public:
 
     ~ClientInfo() = default;
 
+    void RetireNativeReads() { nativeRetired_.store(true); }
+    bool AcceptsNativeReads() const { return !nativeRetired_.load(); }
+
     /**
      * @brief Get pipeline h2d device id
      * @return device id.
@@ -281,6 +284,7 @@ public:
     }
 
 private:
+    std::atomic<bool> nativeRetired_{ false };
     std::mutex mutex_;
     int32_t socketFd_;
     ClientKey clientId_;

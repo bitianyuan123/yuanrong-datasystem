@@ -2141,6 +2141,10 @@ Status WorkerOCServiceImpl::RefreshMeta(const ClientKey &clientId)
         LOG(INFO) << FormatString("client id: %s not exist", clientId);
         return Status::OK();
     }
+    if (getProc_) {
+        clientInfo->RetireNativeReads();
+        getProc_->DisconnectNativeReads(clientInfo->GetClientId());
+    }
     // Release the queue lock form client.
     uint32_t lockId;
     const bool holdsLockId = clientInfo->GetLockId(lockId).IsOk();

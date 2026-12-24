@@ -430,6 +430,13 @@ Status ObjectClientImpl::ShutDown(bool &needRollbackState, bool isDestruct)
     if (!needRollbackState) {
         return rc;
     }
+    if (!isDestruct) {
+        std::lock_guard<std::mutex> guard(nativeReader_.mutex);
+        if (!nativeReader_.id.empty() && !nativeReader_.quarantine) {
+            nativeReader_.grants = {};
+            LOG_IF_ERROR(CloseNativeSession(), "Native READ shutdown not confirmed");
+        }
+    }
     std::atomic_store(&controlRpcClient_, std::shared_ptr<client::ObjectControlRpcClient>{});
     hostMemoryPinManager_->MarkClientExiting();
     // When invoked from ~ObjectClientImpl (isDestruct=true), this runs during process
@@ -3423,11 +3430,17 @@ Status CheckPackedReply(const GetRspPb &rsp, const std::vector<RpcMessage> &payl
 }  // namespace
 
 Status ObjectClientImpl::NativeReadRpc(NativeReadRequestPb::Operation op, const std::vector<std::string> &keys,
-                                       const std::vector<ReadRangeParam> &ranges, GetRspPb &response, uint32_t &version)
+                                       const std::vector<ReadRangeParam> &ranges, GetRspPb &response, uint32_t &version,
+                                       const NativeReadRequestPb *recovery)
 {
     NativeReadRequestPb control;
     control.set_operation(op);
-    control.set_session(nativeReader_.id);
+    if (recovery) {
+        control.set_session(recovery->session());
+        control.set_retired_registration(recovery->retired_registration());
+    } else {
+        control.set_session(nativeReader_.id);
+    }
     control.set_sequence(nativeReader_.NextSequence());
     std::shared_ptr<IClientWorkerApi> worker;
     std::unique_ptr<Raii> raii;
@@ -3457,6 +3470,13 @@ Status ObjectClientImpl::NativeReadRpc(NativeReadRequestPb::Operation op, const 
         case NativeReadRequestPb::CLOSE:
             ++nativeReader_.counters["close_rpc_calls"];
             break;
+        case NativeReadRequestPb::CLEAR:
+        case NativeReadRequestPb::CLEAR_PROXY:
+            ++nativeReader_.counters["clear_rpc_calls"];
+            break;
+        case NativeReadRequestPb::RECOVER:
+            ++nativeReader_.counters["recover_rpc_calls"];
+            break;
         case NativeReadRequestPb::TRIM:
             ++nativeReader_.counters["trim_rpc_calls"];
             break;
@@ -3468,7 +3488,7 @@ Status ObjectClientImpl::NativeReadRpc(NativeReadRequestPb::Operation op, const 
     }
     RETURN_IF_NOT_OK(worker->Get(params, version, response, payloads));
     RETURN_IF_NOT_OK(Status(static_cast<StatusCode>(response.last_rc().error_code()), response.last_rc().error_msg()));
-    CHECK_FAIL_RETURN_STATUS(response.has_native_read() && response.native_read().session() == nativeReader_.id
+    CHECK_FAIL_RETURN_STATUS(response.has_native_read() && response.native_read().session() == control.session()
                                  && response.native_read().sequence() == control.sequence()
                                  && payloads.empty() && !response.payload_info_size(), K_NOT_SUPPORTED,
                              "Missing native READ acknowledgement");
@@ -3504,8 +3524,19 @@ Status ObjectClientImpl::ReleaseNativeGrants(const std::string &group, const std
     if (state.id.empty() || !state.grants.Count()) {
         return Status::OK();
     }
-    CHECK_FAIL_RETURN_STATUS(!state.quarantine && !state.closed, K_NOT_READY, "Native reads not drained");
     ApiDeadlineGuard deadline(requestTimeoutMs_);
+    if (keys.empty() && state.CanClear(group)) {
+        state.closed = true;
+        GetRspPb response;
+        uint32_t version = 0;
+        const auto op = state.mode == "worker" ? NativeReadRequestPb::CLEAR_PROXY : NativeReadRequestPb::CLEAR;
+        RETURN_IF_NOT_OK(NativeReadRpc(op, { state.firstKey }, { { state.firstKey, 0, 1 } }, response, version));
+        ++state.counters["grant_clears"];
+        state.counters["dropped_keys"] += state.residentKeys;
+        state.ClearBindings();
+        return Status::OK();
+    }
+    CHECK_FAIL_RETURN_STATUS(!state.quarantine && !state.closed, K_NOT_READY, "Native reads not drained");
     RETURN_IF_NOT_OK(DropNativeKeys(state.grants.LastHolders(group, keys)));
     if (keys.empty()) {
         state.grants.Forget(group);
@@ -3675,6 +3706,7 @@ Status ObjectClientImpl::PrepareNativeReads(const std::string &mode, const std::
     RETURN_IF_NOT_OK(CheckLocalUbNodeAdmission());
     auto &state = nativeReader_;
     std::lock_guard<std::mutex> guard(state.mutex);
+    RETURN_IF_NOT_OK(IsClientReady());
     ApiDeadlineGuard deadline(requestTimeoutMs_);
     const auto start = native_read::Clock::now();
     CHECK_FAIL_RETURN_STATUS(!state.quarantine && !state.closed && (state.mode.empty() || state.mode == mode),
@@ -3721,6 +3753,47 @@ Status ObjectClientImpl::PrepareNativeReads(const std::string &mode, const std::
     state.counters["prebind_ns"] += native_read::Elapsed(start);
     state.counters["prepared_keys"] += cold.size();
     state.counters["prebind_hits"] += keys.size() - cold.size();
+    return Status::OK();
+}
+
+std::string ObjectClientImpl::NativeReadRecoveryTicket(const std::string &anchor)
+{
+    auto &state = nativeReader_;
+    std::lock_guard<std::mutex> guard(state.mutex);
+    if (state.id.empty() && !anchor.empty()) {
+        std::shared_ptr<IClientWorkerApi> worker;
+        std::unique_ptr<Raii> raii;
+        const auto &contextTenant = GetRequestContext()->tenantId;
+        if (IsClientReady().IsError() || CheckValidObjectKey(anchor).IsError()
+            || GetAvailableWorkerApi(worker, raii).IsError()
+            || !state.MatchRegistration(worker->clientId_, contextTenant.empty() ? tenantId_ : contextTenant)) {
+            return {};
+        }
+        state.id = GetBytesUuid();
+        state.mode = "client";
+        state.firstKey = anchor;
+    }
+    if (state.mode != "client" || state.id.empty() || state.principal.empty()) {
+        return {};
+    }
+    return native_read::RecoveryTicket(state.firstKey, state.id, state.principal);
+}
+
+Status ObjectClientImpl::RecoverNativeReads(const std::string &ticket)
+{
+    std::lock_guard<std::mutex> guard(nativeReader_.mutex);
+    RETURN_IF_NOT_OK(IsClientReady());
+    NativeReadRequestPb target;
+    std::string key;
+    CHECK_FAIL_RETURN_STATUS(native_read::ParseRecovery(ticket, key, target) && target.session() != nativeReader_.id,
+                             K_INVALID, "Invalid detached READ ticket");
+    RETURN_IF_NOT_OK(CheckValidObjectKey(key));
+    ApiDeadlineGuard deadline(requestTimeoutMs_);
+    uint32_t version = 0;
+    GetRspPb response;
+    RETURN_IF_NOT_OK(NativeReadRpc(NativeReadRequestPb::RECOVER, { key }, { { key, 0, 1 } }, response, version,
+                                  &target));
+    ++nativeReader_.counters["offline_recoveries"];
     return Status::OK();
 }
 
@@ -3840,6 +3913,7 @@ Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std:
     }
     auto &state = nativeReader_;
     std::lock_guard<std::mutex> guard(state.mutex);
+    RETURN_IF_NOT_OK(IsClientReady());
     if (mode == "client") {
         state.residentKeys = state.bindings.size();
     }
@@ -4238,6 +4312,7 @@ Status ObjectClientImpl::PublishAndBind(const std::string &key, uint64_t size,
                                         CommitGrantTarget &target, const PublishCall &publish)
 {
     std::lock_guard<std::mutex> guard(nativeReader_.mutex);
+    RETURN_IF_NOT_OK(IsClientReady());
     const auto &scope = GetRequestContext()->tenantId;
     CHECK_FAIL_RETURN_STATUS(worker &&
                                  nativeReader_.MatchRegistration(worker->clientId_, scope.empty() ? tenantId_ : scope),

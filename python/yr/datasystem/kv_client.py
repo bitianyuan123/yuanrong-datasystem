@@ -786,6 +786,31 @@ class KVClient:
             if rc.is_error():
                 raise RuntimeError(rc.to_string())
 
+    def native_read_recovery_ticket(self, *, anchor_key: str = "") -> bytes:
+        """Keep private and refresh after session rotation. An extent key reserves the session before BIND."""
+        if not isinstance(anchor_key, str):
+            raise TypeError("Expected an immutable anchor key")
+        if anchor_key:
+            match = _PACKED_MEMORY_KEY.fullmatch(anchor_key)
+            if not match or int(match.group(1)) >= 1 << 64:
+                raise ValueError("Expected a data2 or data3 memory key")
+        ticket = self._client.NativeReadRecoveryTicket(anchor_key)
+        if not ticket:
+            raise RuntimeError("No direct READ registration to recover")
+        return ticket
+
+    def recover_native_reads(self, ticket: bytes, *, dma_fenced: bool):
+        """Release a disconnected direct session on the original worker after external device fencing.
+
+        This affects every request on that session. A lost heartbeat or an expired timer is insufficient.
+        Only use a trusted maintenance client in the same tenant with offline recovery explicitly enabled.
+        """
+        if dma_fenced is not True or not isinstance(ticket, bytes) or not ticket:
+            raise ValueError("Expected an externally fenced native READ session and its private ticket")
+        status = self._client.RecoverNativeReads(ticket)
+        if status.is_error():
+            raise RuntimeError(status.to_string())
+
     def native_read_stats(self):
         """Snapshot the cumulative device and transport counters for this endpoint."""
         return dict(self._client.NativeReadStats())

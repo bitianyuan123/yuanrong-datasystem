@@ -17,10 +17,12 @@
 #include "datasystem/common/ak_sk/hasher.h"
 #include "datasystem/common/flags/flags.h"
 #include "datasystem/common/object_cache/native_read.h"
+#include "datasystem/worker/client_manager/client_info.h"
 #include "datasystem/worker/object_cache/packed_intervals.h"
 
 DS_DECLARE_uint32(native_read_pool_mb);
 DS_DECLARE_bool(native_read_trusted_client);
+DS_DECLARE_bool(native_read_offline_recovery);
 
 namespace datasystem {
 namespace object_cache {
@@ -44,17 +46,68 @@ inline Status VerifyCommit(std::string_view key, const char *payload, uint64_t s
 
 class Exports {
 public:
+    void Disconnect(const std::string &registration)
+    {
+        const auto prefix = ClientPrefix(registration);
+        size_t sessions = 0;
+        size_t keys = 0;
+        uint64_t bytes = 0;
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            for (auto &[id, pins] : sessions_) {
+                if (id.compare(0, prefix.size(), prefix) != 0) {
+                    continue;
+                }
+                fences_.at(id).detached = true;
+                ++sessions;
+                keys += pins.size();
+                for (const auto &item : pins) {
+                    bytes += item.second.grant.size();
+                }
+            }
+        }
+        if (sessions) {
+            LOG(WARNING) << "Native READ quarantined after disconnect: sessions=" << sessions << " keys=" << keys
+                         << " bytes=" << bytes << ". External DMA fencing required before offline recovery.";
+        }
+    }
+
+    Status Recover(const std::string &tenant, const NativeReadRequestPb &request)
+    {
+        CHECK_FAIL_RETURN_STATUS(FLAGS_native_read_trusted_client && FLAGS_native_read_offline_recovery
+                                     && !request.retired_registration().empty()
+                                     && request.retired_registration().size() <= 256, K_NOT_SUPPORTED,
+                                 "External DMA fencing and trusted offline recovery required");
+        auto id = ClientPrefix(request.retired_registration()) + tenant + request.session();
+        std::unordered_map<std::string, Pinned> retired;
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            auto fence = fences_.find(id);
+            CHECK_FAIL_RETURN_STATUS(fence != fences_.end() && fence->second.detached, K_NOT_READY,
+                                     "Native session is not a detached registration in this tenant");
+            Detach(id, nullptr, retired);
+        }
+        LOG(WARNING) << "Native READ externally fenced, reclaimed keys=" << retired.size();
+        return Status::OK();
+    }
+
     Status Apply(ObjectTable &objects, const HostPort &address, bool latch, const std::string &principal,
                  const NativeReadRequestPb &request, const std::vector<std::string> &keys,
-                 const std::vector<uint64_t> &versions, NativeReadReplyPb &reply, bool verifyCommit = false)
+                 const std::vector<uint64_t> &versions, NativeReadReplyPb &reply, bool verifyCommit = false,
+                 const std::shared_ptr<worker::ClientInfo> &client = nullptr)
     {
         CHECK_FAIL_RETURN_STATUS(request.session().size() == UUID_SIZE && !principal.empty(), K_INVALID,
                                  "Missing native reader identity");
         auto id = principal + request.session();
         reply.set_session(request.session());
         reply.set_sequence(request.sequence());
-        if (request.operation() == Op::RELEASE || request.operation() == Op::DROP) {
-            return Release(id, request, keys);
+        if (request.operation() == Op::RELEASE || request.operation() == Op::DROP
+            || request.operation() == Op::CLEAR) {
+            std::unordered_map<std::string, Pinned> retired;
+            std::lock_guard<std::mutex> guard(mutex_);
+            RETURN_IF_NOT_OK(Advance(id, request, client));
+            Detach(id, request.operation() == Op::DROP ? &keys : nullptr, retired);
+            return Status::OK();
         }
         CHECK_FAIL_RETURN_STATUS(request.operation() == Op::BIND && FLAGS_native_read_pool_mb && IsUrmaEnabled()
                                      && IsRegisterWholeArenaEnabled(), K_NOT_SUPPORTED,
@@ -63,7 +116,7 @@ public:
                                  K_INVALID, "Invalid native bind count");
         {
             std::lock_guard<std::mutex> guard(mutex_);
-            RETURN_IF_NOT_OK(Advance(id, request));
+            RETURN_IF_NOT_OK(Advance(id, request, client));
         }
         std::string instance;
         RETURN_IF_NOT_OK(GetLocalTransportInstanceId(instance));
@@ -92,7 +145,7 @@ public:
             extra += size;
         }
         std::lock_guard<std::mutex> guard(mutex_);
-        RETURN_IF_NOT_OK(Advance(id, request));
+        RETURN_IF_NOT_OK(Advance(id, request, client));
         auto found = sessions_.find(id);
         size_t newKeys = 0;
         for (const auto &key : keys) {
@@ -127,8 +180,10 @@ public:
     }
 
 private:
-    Status Advance(const std::string &id, const NativeReadRequestPb &request)
+    Status Advance(const std::string &id, const NativeReadRequestPb &request,
+                   const std::shared_ptr<worker::ClientInfo> &client)
     {
+        CHECK_FAIL_RETURN_STATUS(!client || client->AcceptsNativeReads(), K_NOT_READY, "Native client retired");
         CHECK_FAIL_RETURN_STATUS(fences_.count(id) || fences_.size() < MAX_KEYS, K_OUT_OF_MEMORY,
                                  "Native session fence budget exhausted");
         CHECK_FAIL_RETURN_STATUS(fences_[id].Advance(request.sequence(), request.operation()), K_INVALID,
@@ -136,32 +191,27 @@ private:
         return Status::OK();
     }
 
-    Status Release(const std::string &id, const NativeReadRequestPb &request, const std::vector<std::string> &keys)
+    void Detach(const std::string &id, const std::vector<std::string> *keys,
+                std::unordered_map<std::string, Pinned> &retired)
     {
-        std::unordered_map<std::string, Pinned> retired;
-        {
-            std::lock_guard<std::mutex> guard(mutex_);
-            RETURN_IF_NOT_OK(Advance(id, request));
-            auto entry = sessions_.find(id);
-            if (entry == sessions_.end()) {
-                return Status::OK();
-            }
-            if (request.operation() == Op::DROP) {
-                for (const auto &key : keys) {
-                    retired.insert(entry->second.extract(key));
-                }
-            } else {
-                retired.swap(entry->second);
-            }
-            if (entry->second.empty()) {
-                sessions_.erase(entry);
-            }
-            keys_ -= retired.size();
-            for (const auto &item : retired) {
-                bytes_ -= item.second.grant.size();
-            }
+        auto entry = sessions_.find(id);
+        if (entry == sessions_.end()) {
+            return;
         }
-        return Status::OK();
+        if (keys != nullptr) {
+            for (const auto &key : *keys) {
+                retired.insert(entry->second.extract(key));
+            }
+        } else {
+            retired.swap(entry->second);
+        }
+        if (entry->second.empty()) {
+            sessions_.erase(entry);
+        }
+        keys_ -= retired.size();
+        for (const auto &item : retired) {
+            bytes_ -= item.second.grant.size();
+        }
     }
 
     std::unordered_map<std::string, GrantFence> fences_;

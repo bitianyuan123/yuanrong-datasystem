@@ -65,3 +65,40 @@ class CommitAndBindTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, message):
                 self.client.set_immutable_batch_and_bind([("a", b"x"), ("b", b"y")], **self.options)
         self.client._client.SetImmutableBatch.assert_not_called()
+
+
+class NativeRecoveryTest(unittest.TestCase):
+    def setUp(self):
+        self.client = KVClient.__new__(KVClient)
+        self.client._client = Mock(spec=["NativeReadRecoveryTicket", "RecoverNativeReads"])
+
+    def test_fencing_confirmation_is_mandatory(self):
+        for ticket, flag in ((b"", True), ("x", True), (b"secret", 1), (b"secret", False)):
+            with self.subTest(ticket=ticket, flag=flag), self.assertRaises(ValueError):
+                self.client.recover_native_reads(ticket, dma_fenced=flag)
+        self.client._client.RecoverNativeReads.assert_not_called()
+
+    def test_reserve_before_first_bind(self):
+        with self.assertRaises(ValueError):
+            self.client.native_read_recovery_ticket(anchor_key="not-a-memory-key")
+        self.client._client.NativeReadRecoveryTicket.assert_not_called()
+        digest = "a" * 64
+        key = f"hs1.{digest}.m.data3.{digest}.4096.{digest}"
+        self.client._client.NativeReadRecoveryTicket.return_value = b"private"
+        self.assertEqual(self.client.native_read_recovery_ticket(anchor_key=key), b"private")
+        self.client._client.NativeReadRecoveryTicket.assert_called_once_with(key)
+
+    def test_private_ticket_round_trip_and_server_refusal(self):
+        self.client._client.NativeReadRecoveryTicket.return_value = b""
+        with self.assertRaises(RuntimeError):
+            self.client.native_read_recovery_ticket()
+        self.client._client.NativeReadRecoveryTicket.return_value = b"opaque\0ticket"
+        ticket = self.client.native_read_recovery_ticket()
+        status = self.client._client.RecoverNativeReads.return_value
+        status.is_error.return_value = True
+        status.to_string.return_value = "session still active"
+        with self.assertRaisesRegex(RuntimeError, "still active"):
+            self.client.recover_native_reads(ticket, dma_fenced=True)
+        status.is_error.return_value = False
+        self.client.recover_native_reads(ticket, dma_fenced=True)
+        self.client._client.RecoverNativeReads.assert_called_with(b"opaque\0ticket")

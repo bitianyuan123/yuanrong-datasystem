@@ -98,6 +98,7 @@ ds_cc_library(
         "worker_query_and_get_impl.h",
     ],
     deps = [
+        "//src/datasystem/worker/client_manager",
         "//src/datasystem/worker/object_cache:interval_owner_hints",
         "//src/datasystem/worker/object_cache:packed_intervals",
         ":worker_oc_service_append_impl",
@@ -270,6 +271,7 @@ ds_cc_library(
         "worker_oc_service_publish_impl.h",
     ],
     deps = [
+        "//src/datasystem/worker/client_manager",
         "//src/datasystem/worker/object_cache:packed_intervals",
         ":worker_oc_service_append_impl",
         ":worker_oc_service_publish_impl_header",
