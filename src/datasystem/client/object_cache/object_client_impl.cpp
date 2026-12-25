@@ -1501,18 +1501,7 @@ Status ObjectClientImpl::PreRegisterDeviceMemory(const std::vector<void *> &data
     auto session = std::atomic_load(&hixl_);
     RETURN_RUNTIME_ERROR_IF_NULL(session);
     std::lock_guard<std::mutex> lock(preRegisteredDeviceMemoryMutex_);
-    preRegisteredDeviceMemoryAddrs_.reserve(preRegisteredDeviceMemoryAddrs_.size() + data.size());
-    for (size_t i = 0; i < data.size(); ++i) {
-        auto rc = session->transport.RegisterMemory(data[i], dataSize[i]);
-        if (rc.IsError()) {
-            while (i > 0) {
-                LOG_IF_ERROR(session->transport.UnregisterMemory(data[--i]), "HIXL pre-registration rollback");
-            }
-            return rc;
-        }
-    }
-    preRegisteredDeviceMemoryAddrs_.insert(preRegisteredDeviceMemoryAddrs_.end(), data.begin(), data.end());
-    return Status::OK();
+    return session->transport.RegisterDeviceMemories(data, dataSize, preRegisteredDeviceMemoryAddrs_);
 #endif
 }
 
@@ -6391,9 +6380,11 @@ Status ObjectClientImpl::GetWithLocalPreference(const std::vector<std::string> &
                                                 bool isRH2DSupported, int32_t requestTimeoutMs, bool traceEnabled)
 {
     auto rc = GetFromLocalWorker(objectKeys, subTimeoutMs, buffers, queryL2Cache, isRH2DSupported, requestTimeoutMs);
+    const bool workerAdmissionRejected =
+        client::IsWorkerNotReady(rc) || client::IsWorkerDrainingForScaleIn(rc);
     const bool shouldFallback =
         rc.IsError() && (ShouldRefreshRoutingAfterFailure(rc.GetCode()) || IsUbGetUnavailable(rc.GetCode())
-                        || IsRoutingEvictionFailure(rc));
+                        || IsRoutingEvictionFailure(rc) || workerAdmissionRejected);
     if (isRH2DSupported || !shouldFallback) {
         return rc;
     }
@@ -6410,7 +6401,10 @@ Status ObjectClientImpl::GetWithLocalPreference(const std::vector<std::string> &
     }
     auto routing = std::atomic_load(&routing_);
     if (routing != nullptr && workerApi_ != nullptr) {
-        routing->UpdateState(workerApi_->hostPort_, rc.GetCode());
+        // A not-ready or draining ingress Worker cannot serve this client; report it like a disconnect so the
+        // broken-worker filter briefly isolates it while the routed retry below excludes it explicitly.
+        routing->UpdateState(workerApi_->hostPort_, workerAdmissionRejected ? K_CLIENT_WORKER_DISCONNECT
+                                                                            : rc.GetCode());
     }
     LogLocalWorkerFallback("Get", rc);
     std::vector<std::shared_ptr<Buffer>> routedBuffers(missingKeys.size());
