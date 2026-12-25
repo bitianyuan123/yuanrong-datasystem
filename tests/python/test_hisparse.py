@@ -2049,6 +2049,62 @@ class BatchedHandoffTest(unittest.TestCase):
         self.assertEqual(self.d.profile_snapshot()["handoff_release_scopes"], 256)
         self.finish(held)
 
+    def test_offline_purge_bounds_groups_and_checks_the_whole_group_before_cleanup(self):
+        self.prepare(256)
+        self.open()
+        held = self.d.adopt_handoffs(self.children().values())
+        self.root_claim.ack()
+        self.root.finish_handoff("request")
+        self.p.finish_adopted_handoffs(self.owners)
+        held["0"].release()
+        previous = dict(self.kv.values)
+        with self.assertRaises(BufferError):
+            self.p.purge_handoffs_offline(["missing", "request", "0", "1"])
+        self.assertEqual(previous, self.kv.values)
+        self.d.release_adopted_handoffs(held.values())
+        with patch.object(self.p, "_owner_records", wraps=self.p._owner_records) as records, \
+                patch.object(self.kv, "delete", wraps=self.kv.delete) as delete:
+            self.p.purge_handoffs_offline(iter([*held, "request", "0", "request"]))
+        self.assertEqual([len(c.args) for c in records.call_args_list], [512, 256, 2, 1])
+        self.assertEqual(delete.call_count, 4)
+        self.assertEqual(self.p.profile_snapshot()["handoff_purge_batches"], 2)
+        self.assertEqual(self.p.profile_snapshot()["handoff_purge_scopes"], 257)
+        self.assertFalse(self.kv.values)
+
+    def test_offline_purge_recovers_partial_journals_controls_and_final_cleanup(self):
+        self.prepare()
+        self.open()
+        held = self.d.adopt_handoffs(self.children().values())
+        self.root_claim.ack()
+        self.root.finish_handoff("request")
+        self.p.finish_adopted_handoffs(self.owners)
+        self.d.release_adopted_handoffs(held.values())
+        tickets = [*held, "request"]
+        self.kv.fail_write = self.p._key("handoff-gc", "1")
+        with self.assertRaises(TimeoutError):
+            self.p.purge_handoffs_offline(tickets)
+        self.assertTrue(all(self.kv.exist([self.p._key("handoff-owner", t) for t in tickets])))
+        self.kv.fail_delete = self.p._key("handoff-gate", "1")
+        with self.assertRaises(RuntimeError):
+            self.p.purge_handoffs_offline(tickets)
+        keys = [self.p._key("handoff-gc", t) for t in tickets]
+        self.assertTrue(all(self.kv.exist(keys)))
+        self.assertNotIn(self.p._key("handoff-owner", "0"), self.kv.values)
+        self.assertNotIn(self.owners["0"].store._retired_key, self.kv.values)
+        restarted = HiSparseStore(self.kv, 8192)
+        data = self.kv.values[keys[0]]
+        self.kv.values[keys[0]] = json.dumps({"fence": keys[2], "retired": keys[1]}).encode()
+        with self.assertRaises(CommitConflict):
+            restarted.purge_handoffs_offline(tickets)
+        self.kv.values[keys[0]] = data
+        self.kv.fail_delete = keys[2]
+        with self.assertRaises(RuntimeError):
+            restarted.purge_handoffs_offline(tickets)
+        self.assertEqual(set(self.kv.values), set(keys[2:]))
+        restarted.purge_handoffs_offline(tickets)
+        restarted.purge_handoffs_offline(tickets)
+        self.assertFalse(self.kv.values)
+
     def test_group_release_waits_for_drain_and_retries_failed_stages(self):
         self.prepare()
         self.open()
