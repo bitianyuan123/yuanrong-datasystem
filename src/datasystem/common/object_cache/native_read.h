@@ -197,6 +197,24 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
     reply.set_pipeline_cap(stats.pipelineCap);
     reply.set_chain_limit(stats.chainLimit);
     reply.set_credit_stalls(stats.creditStalls);
+    if (stats.trace) {
+        reply.set_trace_batches(1);
+        reply.set_trace_chains(stats.trace->chains);
+        reply.set_trace_windows(stats.trace->intervals.count);
+        reply.set_trace_overlap_batches(stats.trace->overlapNs != 0);
+        reply.set_trace_overlap_ns(stats.trace->overlapNs);
+        reply.set_trace_post_call_ns(stats.trace->postCallNs);
+        reply.set_trace_post_to_poll_ns(stats.trace->postToPollNs);
+        reply.set_trace_poll_to_notify_ns(stats.trace->pollToNotifyNs);
+        reply.set_trace_notify_to_return_ns(stats.trace->notifyToReturnNs);
+        reply.set_trace_ready_backlog_ns(stats.trace->readyBacklogNs);
+        reply.set_trace_wait_ready(stats.trace->waitReady);
+        reply.set_trace_wait_pending(stats.trace->waitPending);
+        reply.set_trace_pending_ns(stats.trace->pendingNs);
+        reply.set_trace_early_cqe(stats.trace->earlyCqe);
+        reply.set_trace_credit_wait_ns(stats.trace->creditWaitNs);
+        reply.set_trace_lane_acquire_ns(stats.trace->laneAcquireNs);
+    }
     if (stats.autoBatches == 0) {
         return;
     }
@@ -216,6 +234,24 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
     total.set_pipeline_cap(part.pipeline_cap());
     total.set_chain_limit(part.chain_limit());
     total.set_credit_stalls(total.credit_stalls() + part.credit_stalls());
+    if (part.trace_batches()) {
+        total.set_trace_batches(total.trace_batches() + part.trace_batches());
+        total.set_trace_chains(total.trace_chains() + part.trace_chains());
+        total.set_trace_windows(total.trace_windows() + part.trace_windows());
+        total.set_trace_overlap_batches(total.trace_overlap_batches() + part.trace_overlap_batches());
+        total.set_trace_overlap_ns(total.trace_overlap_ns() + part.trace_overlap_ns());
+        total.set_trace_post_call_ns(total.trace_post_call_ns() + part.trace_post_call_ns());
+        total.set_trace_post_to_poll_ns(total.trace_post_to_poll_ns() + part.trace_post_to_poll_ns());
+        total.set_trace_poll_to_notify_ns(total.trace_poll_to_notify_ns() + part.trace_poll_to_notify_ns());
+        total.set_trace_notify_to_return_ns(total.trace_notify_to_return_ns() + part.trace_notify_to_return_ns());
+        total.set_trace_ready_backlog_ns(total.trace_ready_backlog_ns() + part.trace_ready_backlog_ns());
+        total.set_trace_wait_ready(total.trace_wait_ready() + part.trace_wait_ready());
+        total.set_trace_wait_pending(total.trace_wait_pending() + part.trace_wait_pending());
+        total.set_trace_pending_ns(total.trace_pending_ns() + part.trace_pending_ns());
+        total.set_trace_early_cqe(total.trace_early_cqe() + part.trace_early_cqe());
+        total.set_trace_credit_wait_ns(total.trace_credit_wait_ns() + part.trace_credit_wait_ns());
+        total.set_trace_lane_acquire_ns(total.trace_lane_acquire_ns() + part.trace_lane_acquire_ns());
+    }
     if (part.auto_batches() == 0) {
         return;
     }
@@ -347,6 +383,7 @@ struct Session {
     bool closed = false;
     uint64_t residentKeys = 0;
     std::shared_ptr<void> quarantine;
+    std::unique_ptr<urma_read::TraceHistory> traceHistory;
     std::array<std::shared_ptr<void>, MAX_CONCURRENT_READS - 1> additionalHolds;
     size_t additionalCount = 0;
     void Quarantine(const std::shared_ptr<void> &destination)
@@ -422,6 +459,7 @@ struct Session {
 
     void ClearBindings()
     {
+        traceHistory.reset();
         residentKeys = 0;
         counters["resident_keys"] = 0;
         proxyKeys.clear();
@@ -471,6 +509,24 @@ struct Session {
         counters["credit_stalls"] += stats.credit_stalls();
         counters["pipeline_cap"] = stats.pipeline_cap();
         counters["chain_limit"] = stats.chain_limit();
+        if (stats.trace_batches()) {
+            counters["trace_batches"] += stats.trace_batches();
+            counters["trace_chains"] += stats.trace_chains();
+            counters["trace_windows"] += stats.trace_windows();
+            counters["trace_overlap_batches"] += stats.trace_overlap_batches();
+            counters["trace_overlap_ns"] += stats.trace_overlap_ns();
+            counters["trace_post_call_ns"] += stats.trace_post_call_ns();
+            counters["trace_post_to_poll_ns"] += stats.trace_post_to_poll_ns();
+            counters["trace_poll_to_notify_ns"] += stats.trace_poll_to_notify_ns();
+            counters["trace_notify_to_return_ns"] += stats.trace_notify_to_return_ns();
+            counters["trace_ready_backlog_ns"] += stats.trace_ready_backlog_ns();
+            counters["trace_wait_ready"] += stats.trace_wait_ready();
+            counters["trace_wait_pending"] += stats.trace_wait_pending();
+            counters["trace_pending_ns"] += stats.trace_pending_ns();
+            counters["trace_early_cqe"] += stats.trace_early_cqe();
+            counters["trace_credit_wait_ns"] += stats.trace_credit_wait_ns();
+            counters["trace_lane_acquire_ns"] += stats.trace_lane_acquire_ns();
+        }
         if (stats.auto_batches()) {
             counters["peak_active_reads"] = std::max(counters["peak_active_reads"], stats.peak_active_reads());
             counters["auto_batches"] += stats.auto_batches();
@@ -636,6 +692,12 @@ Status Execute(Session &state, const Ranges &ranges, Key key, Offset offset, Len
     reply.set_dst_sges(stats.dstSges);
     reply.set_post_ns(stats.postNs);
     reply.set_wait_ns(stats.waitNs);
+    if (stats.trace && stats.posts > 0 && stats.trace->chains == stats.posts) {
+        if (!state.traceHistory) {
+            state.traceHistory = std::make_unique<urma_read::TraceHistory>();
+        }
+        state.traceHistory->Record(*stats.trace);
+    }
     RecordSchedule(stats, reply);
     reply.set_bytes(total);
     reply.set_wrs(stats.wrs);

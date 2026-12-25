@@ -18,6 +18,7 @@
  * Description: Defines the worker client base class to communicate with the worker service.
  */
 #include "datasystem/client/object_cache/client_worker_api/client_worker_base_api.h"
+#include "datasystem/common/object_cache/native_row_plan.h"
 #include "datasystem/common/util/validator.h"
 #include "datasystem/common/inject/inject_point.h"
 
@@ -421,26 +422,36 @@ Status ClientWorkerBaseApi::PreGet(const GetParam &getParam, int64_t subTimeoutM
         req.mutable_read_interval_counts()->Reserve(static_cast<int>(objectKeys.size()));
     }
     req.mutable_object_keys()->Reserve(static_cast<int>(objectKeys.size()));
-    if (!readParams.empty()) {
-        req.mutable_read_offset_list()->Reserve(static_cast<int>(readParams.size()));
-        req.mutable_read_size_list()->Reserve(static_cast<int>(readParams.size()));
-    }
-    size_t index = 0;
-    for (const auto &key : objectKeys) {
-        req.add_object_keys(key);
-        if (packed) {
-            const size_t start = index;
-            while (index < readParams.size() && readParams[index].key == key) {
-                ++index;
-            }
-            CHECK_FAIL_RETURN_STATUS(index > start, K_INVALID, "Missing packed intervals for object");
-            req.add_read_interval_counts(static_cast<uint32_t>(index - start));
+    if (getParam.nativePlan) {
+        const auto &plan = *getParam.nativePlan;
+        CHECK_FAIL_RETURN_STATUS(getParam.nativeRead && getParam.nativeRead->operation() == NativeReadRequestPb::READ
+                                     && &objectKeys == &plan.keys && readParams.empty(),
+                                 K_INVALID, "Invalid native row request");
+        req.mutable_read_offset_list()->Reserve(static_cast<int>(plan.ranges.size()));
+        req.mutable_read_size_list()->Reserve(static_cast<int>(plan.ranges.size()));
+        native_rows::AppendIntervals(plan, req);
+    } else {
+        if (!readParams.empty()) {
+            req.mutable_read_offset_list()->Reserve(static_cast<int>(readParams.size()));
+            req.mutable_read_size_list()->Reserve(static_cast<int>(readParams.size()));
         }
-    }
-    CHECK_FAIL_RETURN_STATUS(!packed || index == readParams.size(), K_INVALID, "Ungrouped intervals");
-    for (const auto &param : readParams) {
-        req.add_read_offset_list(param.offset);
-        req.add_read_size_list(param.size);
+        size_t index = 0;
+        for (const auto &key : objectKeys) {
+            req.add_object_keys(key);
+            if (packed) {
+                const size_t start = index;
+                while (index < readParams.size() && readParams[index].key == key) {
+                    ++index;
+                }
+                CHECK_FAIL_RETURN_STATUS(index > start, K_INVALID, "Missing packed intervals for object");
+                req.add_read_interval_counts(static_cast<uint32_t>(index - start));
+            }
+        }
+        CHECK_FAIL_RETURN_STATUS(!packed || index == readParams.size(), K_INVALID, "Ungrouped intervals");
+        for (const auto &param : readParams) {
+            req.add_read_offset_list(param.offset);
+            req.add_read_size_list(param.size);
+        }
     }
     req.set_no_query_l2cache(!getParam.queryL2Cache);
     req.set_sub_timeout(ClientGetRequestTimeout(subTimeoutMs));

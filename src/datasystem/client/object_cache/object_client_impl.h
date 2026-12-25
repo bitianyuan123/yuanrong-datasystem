@@ -89,6 +89,9 @@
 #include "datasystem/common/object_cache/native_read.h"
 
 namespace datasystem {
+namespace native_rows {
+struct Plan;
+}
 namespace object_cache {
 
 class WorkerFailover;
@@ -337,6 +340,7 @@ public:
 
     Status Read(const std::vector<ReadRangeParam> &readParams, std::vector<Optional<Buffer>> &buffers);
 
+    Status ReadNativePlan(const std::string &mode, const native_rows::Plan &plan, native_read::Window &window);
     Status ReadNativeIntervals(const std::string &mode, const std::vector<ReadRangeParam> &intervals,
                                native_read::Window &window);
     Status PrepareNativeReads(const std::string &mode, const std::string &group, const std::vector<std::string> &keys);
@@ -765,12 +769,16 @@ private:
     Status WarmNativeGrants(const std::vector<std::string> &keys);
     Status CheckNativeCapacity(const std::vector<std::string> &keys);
     Status DropNativeKeys(const std::vector<std::string> &keys);
+    Status ReadNativeImpl(const std::string &mode, const std::vector<ReadRangeParam> &ranges,
+                          native_read::Window &window, const native_rows::Plan *plan);
     Status NativeReadRpc(NativeReadRequestPb::Operation op, const std::vector<std::string> &keys,
                          const std::vector<ReadRangeParam> &ranges, GetRspPb &response, uint32_t &version,
-                         const NativeReadRequestPb *recovery = nullptr, native_read::SessionAccess *access = nullptr);
+                         const NativeReadRequestPb *recovery = nullptr, native_read::SessionAccess *access = nullptr,
+                         const native_rows::Plan *plan = nullptr);
     Status PullNativeRanges(const std::vector<std::string> &keys, const std::vector<ReadRangeParam> &ranges,
                             uint64_t total, native_read::Window &window, NativeReadReplyPb &summary,
-                            native_read::SessionAccess &access, native_read::ClientReadProfile::Sample *sample);
+                            native_read::SessionAccess &access, native_read::ClientReadProfile::Sample *sample,
+                            const native_rows::Plan *plan);
     Status BuildSetRouteContext(const HostPort &worker, SetRouteContext &routeContext);
     std::vector<HostPort> MergeWriteTargetExclusions(const std::vector<HostPort> &excludedWorkers) const;
 

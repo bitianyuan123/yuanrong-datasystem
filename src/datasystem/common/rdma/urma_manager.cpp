@@ -1303,6 +1303,25 @@ Status UrmaManager::PerfThreadMain()
     return Status::OK();
 }
 
+bool UrmaManager::TraceNativeReads()
+{
+    static const bool enabled = GetUint32FromEnv("DS_NATIVE_READ_TRACE", 0) == 1;
+    return enabled;
+}
+
+int UrmaManager::PollCompletions(urma_jfc_t *jfc, uint32_t count, urma_cr_t *records)
+{
+    if (!TraceNativeReads()) {
+        return ds_urma_poll_jfc(jfc, count, records);
+    }
+    nativePoll_.begin = urma_read::TraceNowNs();
+    const int n = ds_urma_poll_jfc(jfc, count, records);
+    if (n > 0) {
+        nativePoll_.end = urma_read::TraceNowNs();
+    }
+    return n;
+}
+
 Status UrmaManager::ServerEventHandleThreadMain()
 {
     auto traceGuard = Trace::Instance().SetTraceNewID(Trace::GenerateComponentTraceId("UrmaPollJfc"));
@@ -1373,6 +1392,7 @@ Status UrmaManager::CheckAndNotify(const UrmaWriteTrace &pollTrace)
             }
             // Business completion is independent from lane/WR accounting, which was already
             // settled by local_id while classifying this CQE.
+            event->ObserveReadCompletion(nativePoll_);
             const auto disposition = event->NotifyAllAndGetDisposition();
             event->CompleteReadGroup();
             const bool retainedTimeout = disposition == UrmaEvent::CompletionDisposition::RETAINED_TIMEOUT;
@@ -1581,13 +1601,16 @@ Status UrmaManager::CreateEvent(uint64_t requestId, const std::shared_ptr<UrmaCo
             connection != nullptr, K_RUNTIME_ERROR,
             FormatString("[urma_request_id:%zu] Urma connection is null, remoteAddress=%s, op=%s", requestId,
                          remoteAddress, UrmaEvent::OperationTypeName(operationType)));
-        mapAccessor->second = std::make_shared<UrmaEvent>(requestId, laneLease, remoteAddress,
-                                                          connection->GetUrmaJfrInfo().uniqueInstanceId, dataSize,
-                                                          operationType, srcChipInflightCounter, std::move(waiter),
-                                                          std::move(lateCompletionContext),
-                                                          observeGatherInflightDrain);
-        if (batch && batch->group) {
+        const bool grouped = batch && batch->group;
+        mapAccessor->second = std::make_shared<UrmaEvent>(
+            requestId, laneLease, grouped ? std::string{} : remoteAddress,
+            grouped ? std::string{} : connection->GetUrmaJfrInfo().uniqueInstanceId, dataSize, operationType,
+            srcChipInflightCounter, std::move(waiter), std::move(lateCompletionContext), observeGatherInflightDrain);
+        if (grouped) {
             mapAccessor->second->AttachReadGroup(batch->group, index);
+        }
+        if (batch && batch->trace) {
+            mapAccessor->second->AttachReadTrace(batch->trace, index);
         }
         if (event != nullptr) {
             *event = mapAccessor->second;
@@ -2272,7 +2295,7 @@ Status UrmaManager::DrainJfcCompletions(urma_jfc_t *jfc, UrmaWriteTrace &pollTra
     int completionCount = 0;
     do {
         Timer pollTimer;
-        completionCount = ds_urma_poll_jfc(jfc, URMA_COMPLETION_POLL_BATCH_SIZE, records.data());
+        completionCount = PollCompletions(jfc, URMA_COMPLETION_POLL_BATCH_SIZE, records.data());
         pollTimer.Stop();
         CHECK_FAIL_RETURN_STATUS(completionCount >= 0
                                      && static_cast<uint32_t>(completionCount) <= URMA_COMPLETION_POLL_BATCH_SIZE,
@@ -2344,7 +2367,7 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
                       << "us, cpuid: " << sched_getcpu() << ", suggest: " << URMA_ELAPSED_THREAD_SCHED_SUGGEST;
         }
         Timer timer;
-        cnt = ds_urma_poll_jfc(urmaJfc, URMA_COMPLETION_POLL_BATCH_SIZE, completeRecords.data());
+        cnt = PollCompletions(urmaJfc, URMA_COMPLETION_POLL_BATCH_SIZE, completeRecords.data());
         timer.Stop();
         auto pollElapsedUs = timer.ElapsedMicroSecond();
         pollLastStartUs_ = pollStartUs;
@@ -3181,14 +3204,17 @@ Status UrmaManager::UrmaWritePayloadImpl(const UrmaRemoteAddrPb &urmaInfo, const
 
 namespace {
 struct ReadWork {
-    std::array<urma_sge_t, urma_read::CHAIN> sources{};
-    std::array<urma_sge_t, urma_read::CHAIN> destinations{};
-    std::array<urma_jfs_wr_t, urma_read::CHAIN> wrs{};
+    std::array<urma_sge_t, urma_read::CHAIN> sources;
+    std::array<urma_sge_t, urma_read::CHAIN> destinations;
+    std::array<urma_jfs_wr_t, urma_read::CHAIN> wrs;
     size_t numWr = 0;
 
     Status Prepare(const urma_read::Piece *pieces, size_t count, const UrmaConnection &connection,
                    urma_target_seg_t *local, size_t dstSgeLimit, uint64_t maxBytes)
     {
+        std::fill_n(sources.begin(), count, urma_sge_t{});
+        std::fill_n(destinations.begin(), count, urma_sge_t{});
+        std::fill_n(wrs.begin(), count, urma_jfs_wr_t{});
         std::array<urma_read::Piece, urma_read::CHAIN> sorted;
         if (dstSgeLimit > 1 && count > 1) {
             auto bySource = [](const auto &a, const auto &b) {
@@ -3294,11 +3320,18 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
                                   std::min<uint64_t>(MaxNativeReadBytes(), UINT32_MAX)));
     count = work.numWr;
     if (peer.groupWait && count > 1) {
-        out.group = std::make_shared<urma_read::CompletionGroup<Event>>(count);
+        out.group = std::make_shared<urma_read::CompletionGroup<Event>>(count, peer.address, peer.instanceId);
+    }
+    if (peer.trace) {
+        out.trace = std::make_shared<urma_read::ChainTrace>(count);
     }
     std::shared_ptr<UrmaJetty> jetty;
     urma_target_jetty_t *target = nullptr;
+    const auto acquireStart = out.trace ? urma_read::TraceNowNs() : 0;
     RETURN_IF_NOT_OK(AcquireSendLaneFromConnection(connection, jetty, target));
+    if (out.trace) {
+        out.trace->laneAcquire = urma_read::TraceNowNs() - acquireStart;
+    }
     auto lease = std::make_shared<UrmaSendLaneLease>(jetty, requestId_.load(std::memory_order_relaxed), connection);
     auto rc = urmaResource_->RegisterActiveSendLane(lease);
     if (rc.IsError()) {
@@ -3339,7 +3372,13 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     }
     urma_jfs_wr_t *bad = nullptr;
     ++posts;
+    if (out.trace) {
+        out.trace->postBegin = urma_read::TraceNowNs();
+    }
     const auto code = ds_urma_post_jetty_send_wr(raw, work.wrs.data(), &bad);
+    if (out.trace) {
+        out.trace->postEnd = urma_read::TraceNowNs();
+    }
     out.count = urma_read::Accepted(work.wrs.data(), count, bad, code == URMA_SUCCESS);
     for (size_t i = 0; i < out.count; ++i) {
         out.bytes += work.wrs[i].rw.src.sge->len;

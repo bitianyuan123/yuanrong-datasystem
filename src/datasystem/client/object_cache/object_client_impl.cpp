@@ -15,6 +15,7 @@
  * Description: Data system Object Client implementation.
  */
 
+#include "datasystem/common/object_cache/native_row_plan.h"
 #include "datasystem/client/object_cache/object_client_impl.h"
 
 #include "datasystem/client/object_cache/worker_failover.h"
@@ -3423,7 +3424,8 @@ Status CheckPackedReply(const GetRspPb &rsp, const std::vector<RpcMessage> &payl
 
 Status ObjectClientImpl::NativeReadRpc(NativeReadRequestPb::Operation op, const std::vector<std::string> &keys,
                                        const std::vector<ReadRangeParam> &ranges, GetRspPb &response, uint32_t &version,
-                                       const NativeReadRequestPb *recovery, native_read::SessionAccess *access)
+                                       const NativeReadRequestPb *recovery, native_read::SessionAccess *access,
+                                       const native_rows::Plan *plan)
 {
     NativeReadRequestPb control;
     control.set_operation(op);
@@ -3446,6 +3448,7 @@ Status ObjectClientImpl::NativeReadRpc(NativeReadRequestPb::Operation op, const 
     }
     GetParam params{ .objectKeys = keys, .subTimeoutMs = 0, .readParams = ranges, .queryL2Cache = false };
     params.nativeRead = &control;
+    params.nativePlan = plan;
     std::vector<RpcMessage> payloads;
     ++nativeReader_.counters["rpc_calls"];
     switch (op) {
@@ -3827,7 +3830,7 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
                                          const std::vector<ReadRangeParam> &ranges, uint64_t total,
                                          native_read::Window &window, NativeReadReplyPb &summary,
                                          native_read::SessionAccess &access,
-                                         native_read::ClientReadProfile::Sample *sample)
+                                         native_read::ClientReadProfile::Sample *sample, const native_rows::Plan *plan)
 {
 #ifndef USE_URMA
     (void)keys;
@@ -3837,6 +3840,7 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
     (void)summary;
     (void)access;
     (void)sample;
+    (void)plan;
     RETURN_STATUS(K_NOT_SUPPORTED, "Native client READ requires URMA");
 #else
     auto &state = nativeReader_;
@@ -3908,9 +3912,16 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
         stats = {};
         return read();
     };
-    auto rc = native_read::Execute(state, ranges, [](const auto &r) -> const std::string & { return r.key; },
-                                   [](const auto &r) { return r.offset; }, [](const auto &r) { return r.size; },
-                                   total, window.owner, summary, submit, &access);
+    Status rc;
+    if (plan) {
+        rc = native_read::Execute(state, plan->ranges, [&](const auto &r) -> const std::string & { return keys[r.key]; },
+                                  [](const auto &r) { return r.offset; }, [](const auto &r) { return r.length; },
+                                  total, window.owner, summary, submit, &access);
+    } else {
+        rc = native_read::Execute(state, ranges, [](const auto &r) -> const std::string & { return r.key; },
+                                  [](const auto &r) { return r.offset; }, [](const auto &r) { return r.size; },
+                                  total, window.owner, summary, submit, &access);
+    }
     if (refreshed) {
         ++state.counters["refreshes"];
     }
@@ -3927,6 +3938,18 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
 Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std::vector<ReadRangeParam> &ranges,
                                              native_read::Window &window)
 {
+    return ReadNativeImpl(mode, ranges, window, nullptr);
+}
+
+Status ObjectClientImpl::ReadNativePlan(const std::string &mode, const native_rows::Plan &plan,
+                                        native_read::Window &window)
+{
+    return ReadNativeImpl(mode, {}, window, &plan);
+}
+
+Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vector<ReadRangeParam> &ranges,
+                                        native_read::Window &window, const native_rows::Plan *plan)
+{
     using Profile = native_read::ClientReadProfile;
     static const bool profile = GetUint64FromEnv("DS_NATIVE_READ_PROFILE", 0) == 1;
     std::optional<Profile::Sample> sample;
@@ -3935,10 +3958,19 @@ Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std:
     }
     RETURN_IF_NOT_OK(IsClientReady());
     RETURN_IF_NOT_OK(CheckLocalUbNodeAdmission());
-    std::vector<std::string> keys;
+    std::vector<std::string> expanded;
     window = {};
     uint64_t total = 0;
-    RETURN_IF_NOT_OK(BuildPackedRead(ranges, keys, window.sizes, &total));
+    if (plan) {
+        CHECK_FAIL_RETURN_STATUS(native_rows::ValidReadPlan(*plan)
+                                     && Validator::IsBatchSizeUnderLimit(plan->ranges.size()),
+                                 K_INVALID, "Invalid native row plan");
+        total = plan->size;
+        window.sizes = plan->sizes;
+    } else {
+        RETURN_IF_NOT_OK(BuildPackedRead(ranges, expanded, window.sizes, &total));
+    }
+    const auto &keys = plan ? plan->keys : expanded;
     RETURN_IF_NOT_OK(CheckValidObjectKeyVector(keys));
     if (sample) {
         sample->Mark(Profile::BUILD);
@@ -3969,7 +4001,7 @@ Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std:
     if (mode == "worker") {
         GetRspPb result;
         uint32_t version = 0;
-        auto rc = NativeReadRpc(NativeReadRequestPb::READ, keys, ranges, result, version, nullptr, &guard);
+        auto rc = NativeReadRpc(NativeReadRequestPb::READ, keys, ranges, result, version, nullptr, &guard, plan);
         if (rc.IsError()) {
             for (const auto &key : keys) {
                 if (!state.Has(key)) {
@@ -4004,7 +4036,7 @@ Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std:
         window.mapping = mapping;
         summary.Swap(result.mutable_native_read());
     } else {
-        RETURN_IF_NOT_OK(PullNativeRanges(keys, ranges, total, window, summary, guard, sample ? &*sample : nullptr));
+        RETURN_IF_NOT_OK(PullNativeRanges(keys, ranges, total, window, summary, guard, sample ? &*sample : nullptr, plan));
     }
     if (sample) {
         sample->Mark(mode == "worker" ? Profile::PROXY_MAP : Profile::DIRECT_EXECUTE);
@@ -4015,6 +4047,11 @@ Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std:
                                  && summary.bytes() == total && summary.wrs() && summary.completed() == summary.wrs(),
                              K_RUNTIME_ERROR, "Native result size or completion mismatch");
     state.Record(summary);
+    if (plan) {
+        ++state.counters["compact_plan_batches"];
+        state.counters["compact_plan_keys"] += plan->keys.size();
+        state.counters["compact_plan_ranges"] += plan->ranges.size();
+    }
     if (summary.binds()) {
         state.UpdateGauge();
     }

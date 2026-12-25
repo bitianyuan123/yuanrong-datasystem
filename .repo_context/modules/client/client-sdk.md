@@ -1437,7 +1437,7 @@ vector+set per failover call.
 - SelectNativeRows snapshots a contiguous signed int64 matrix of slot, logical row and destination.
   The framework resolves each selected page in its live page table. Private tails are handled locally.
 - HiSparseStore.acquire_native_rows checks every scope and slice and pins each private parent once.
-  PlanNativeRows binds ordered keys and builds exact spans. ReadNativeRows uses ReadNativeIntervals
+  PlanNativeRows binds ordered keys and builds exact spans. ReadNativeRows uses ReadNativePlan
   under a released GIL. Release the single receive lease only after all consumers have drained.
 - Standard integrity with scoped native READ is required. Older wheels, strict reads, secondary
   caches and Python sharding keep the prior path. A decline can only precede submission.
@@ -1452,9 +1452,19 @@ vector+set per failover call.
   uses one base and a bitmap. Scattered or heterogeneous chunks expand locally. Framework writes,
   aliases and teardown must update or remove the corresponding entries.
 - HiSparseStore.new_row_index validates grants on installation. acquire_indexed_rows snapshots
-  selected pages in C++, checks live slices and pins one permit per grant before ReadNativeIntervals.
+  selected pages in C++, checks live slices and pins one permit per grant before ReadNativePlan.
   The domain mutex never spans I/O. Close and last-parent retirement reject live permits. Drain
   the existing ReadLease after DMA before closing or transferring ownership. Physical BIND and
   remote release remain in the native reader session.
 - Run NativeRowIndex GTests and tests/python/test_hisparse_row_scope.py. Set HISPARSE_NATIVE_INDEX=0
   to return to the original native row planner. No wire or persistent format changes.
+
+### Compact submission and receive windows
+
+- ReadNativePlan validates the ordered parent keys and byte intervals. The synchronous proxy Get
+  borrows the plan and serializes the original packed v1 fields. The direct client submits the same
+  offsets through Execute. DS_NATIVE_READ_COMPACT_PLAN=0 restores the expanded submission in a fresh client.
+- An exclusive row window is charged until lease release, including exceptions. Joined reads still
+  use shared futures. Run NativeRowsTest and native_row_plan_test before enabling this on an issuer.
+- Optional DS_NATIVE_READ_TRACE=1 records software post, poll and notification times on the issuing
+  process. Keep it off in timing runs. No coverage of physical DMA overlap is implied.

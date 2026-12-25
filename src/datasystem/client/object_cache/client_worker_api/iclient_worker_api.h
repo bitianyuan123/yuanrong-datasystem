@@ -59,6 +59,9 @@
 #include "datasystem/common/os_transport_pipeline/os_transport_pipeline_types.h"
 
 namespace datasystem {
+namespace native_rows {
+struct Plan;
+}
 enum class AccessTransportKind : uint8_t;
 namespace object_cache {
 
@@ -120,6 +123,7 @@ struct GetParam {
     int32_t requestTimeoutMs = 0;  // Optional per-call RPC budget; 0 uses the configured business timeout.
     int32_t hixlPhysicalDevice = -1;
     const NativeReadRequestPb *nativeRead = nullptr;
+    const native_rows::Plan *nativePlan = nullptr;
 };
 
 struct PiplnRh2dParam {

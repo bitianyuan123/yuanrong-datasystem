@@ -559,6 +559,112 @@ TEST(NativeReadPlan, InitialSubmissionsAcrossThreadsUseAllRails)
     }
 }
 
+TEST(NativeReadPlan, GroupRetainsPeerIdentityAcrossSlotReuse)
+{
+    std::string address(96, 'a');
+    std::string instance(96, 'b');
+    auto posted = std::make_shared<CompletionGroup<MockSignal>>(CHAIN, address, instance);
+    auto late = posted;
+    address.clear();
+    instance.clear();
+    posted.reset();
+    EXPECT_EQ(late->Address(), std::string(96, 'a'));
+    EXPECT_EQ(late->Instance(), std::string(96, 'b'));
+}
+
+TEST(NativeReadPlan, TraceUsesLastDistinctCqeAndOnlyAfterDrain)
+{
+    ChainTrace chain(3);
+    chain.Complete(2, { 1, 2 });
+    chain.Complete(0, { 2, 3 });
+    chain.Complete(2, { 3, 4 });
+    EXPECT_NE(chain.pending, 0U);
+    EXPECT_EQ(chain.notify, 0U);
+    BatchTrace result;
+    chain.postBegin = 1;
+    chain.postEnd = 2;
+    result.Observe(chain, 3, 100);
+    EXPECT_EQ(result.chains, 0U);
+    chain.Complete(1, { 6, 7 });
+    chain.Complete(0, { 8, 9 });
+    ASSERT_EQ(chain.pending, 0U);
+    ASSERT_EQ(chain.poll.begin, 6U);
+    EXPECT_EQ(chain.poll.end, 7U);
+    EXPECT_GE(chain.notify, chain.poll.end);
+    result.Observe(chain, 3, chain.notify + 5);
+    ASSERT_EQ(result.chains, 1U);
+    EXPECT_EQ(result.waitPending, 1U);
+    EXPECT_EQ(result.pendingNs + result.notifyToReturnNs, chain.notify + 2);
+    EXPECT_EQ(result.postCallNs, 1U);
+    EXPECT_EQ(result.postToPollNs, 5U);
+    EXPECT_EQ(result.pollToNotifyNs, chain.notify - 7);
+    EXPECT_EQ(result.intervals.count, 1U);
+}
+
+TEST(NativeReadPlan, TraceDoesNotInferTransferFromPendingWaitOrLateNotification)
+{
+    ChainTrace chain(1);
+    chain.pending = 0;
+    chain.postBegin = 5;
+    chain.postEnd = 10;
+    chain.poll = { 7, 9 };
+    chain.notify = 90;
+    BatchTrace result;
+    result.Observe(chain, 100, 108);
+    EXPECT_EQ(result.earlyCqe, 1U);
+    EXPECT_EQ(result.postToPollNs, 0U);
+    EXPECT_EQ(result.pollToNotifyNs, 81U);
+    EXPECT_EQ(result.waitReady, 1U);
+    EXPECT_EQ(result.readyBacklogNs, 10U);
+    EXPECT_EQ(result.notifyToReturnNs, 8U);
+    EXPECT_EQ(result.intervals.count, 0U);
+    chain.poll = { 10, 12 };
+    result.Observe(chain, 11, 108);
+    EXPECT_EQ(result.waitPending, 1U);
+    EXPECT_EQ(result.intervals.count, 0U);
+}
+
+TEST(NativeReadPlan, TraceRejectsIntraBatchPipelineAndCountsReversedReturnsOnce)
+{
+    TraceHistory history;
+    BatchTrace later;
+    later.intervals.values[0] = { 30, 50 };
+    later.intervals.values[1] = { 32, 70 };
+    later.intervals.count = 2;
+    history.Record(later);
+    EXPECT_EQ(later.overlapNs, 0U);
+    BatchTrace earlier;
+    earlier.intervals.values[0] = { 20, 40 };
+    earlier.intervals.count = 1;
+    history.Record(earlier);
+    EXPECT_EQ(earlier.overlapNs, 10U);
+    for (auto window : { TraceWindows::Window{ 70, 80 }, TraceWindows::Window{ 10, 20 } }) {
+        BatchTrace next;
+        next.intervals.values[0] = window;
+        next.intervals.count = 1;
+        history.Record(next);
+        EXPECT_EQ(next.overlapNs, 0U);
+    }
+}
+
+TEST(NativeReadPlan, TraceBoundsWindowsWithoutDroppingTotals)
+{
+    BatchTrace batch;
+    ChainTrace chain(1);
+    chain.pending = 0;
+    for (size_t i = 0; i < 256; ++i) {
+        chain.postBegin = 5 + i;
+        chain.postEnd = 6 + i;
+        chain.poll = { 8 + i, 10 + i };
+        chain.notify = 12 + i;
+        batch.Observe(chain, 11 + i, 14 + i);
+    }
+    EXPECT_EQ(batch.chains, 256U);
+    EXPECT_EQ(batch.intervals.count, TraceWindows::MAX_WINDOWS);
+    EXPECT_EQ(batch.waitPending, batch.chains);
+    EXPECT_EQ(batch.pendingNs + batch.notifyToReturnNs, 3 * batch.chains);
+}
+
 TEST(NativeReadPlan, ProviderBadWrMustBelongToSubmittedList)
 {
     int chain[4]{};

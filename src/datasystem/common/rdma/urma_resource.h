@@ -108,6 +108,19 @@ public:
         readIndex_ = index;
     }
 
+    void AttachReadTrace(const std::shared_ptr<urma_read::ChainTrace> &trace, size_t index)
+    {
+        readTrace_ = trace;
+        readIndex_ = index;
+    }
+
+    void ObserveReadCompletion(const urma_read::PollTiming &timing)
+    {
+        if (readTrace_) {
+            readTrace_->Complete(readIndex_, timing);
+        }
+    }
+
     void CompleteReadGroup()
     {
         if (readGroup_) {
@@ -288,7 +301,7 @@ public:
 
     const std::string &GetRemoteAddress() const
     {
-        return remoteAddress_;
+        return readGroup_ ? readGroup_->Address() : remoteAddress_;
     }
 
     uint64_t GetDataSize() const
@@ -298,7 +311,7 @@ public:
 
     const std::string &GetRemoteInstanceId() const
     {
-        return remoteInstanceId_;
+        return readGroup_ ? readGroup_->Instance() : remoteInstanceId_;
     }
 
     OperationType GetOperationType() const
@@ -401,6 +414,7 @@ public:
 
 private:
     std::shared_ptr<urma_read::CompletionGroup<Event>> readGroup_;
+    std::shared_ptr<urma_read::ChainTrace> readTrace_;
     size_t readIndex_ = 0;
 
     enum class Lifecycle : uint8_t { WAITING, TIMED_OUT_RETAINED, TIMED_OUT_DISCARD, COMPLETED };
