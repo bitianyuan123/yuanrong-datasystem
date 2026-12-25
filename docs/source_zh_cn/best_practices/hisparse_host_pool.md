@@ -495,6 +495,36 @@ new_owner.close()
 
 首次源冻结结果未知时，P 的同一存活句柄保留原始冻结记录。用原票据执行 `cancel_handoff` 可补写未落盘的冻结记录和预约，再参与互斥取消。已有记录与源、票据、摘要冲突或源已由其他写者重新打开时停止，不删除对方记录。进程丢失且存储端没有任何冻结证据时，不能凭空恢复源清单。
 
+### 跨私有域批量准入
+
+vLLM 的每个独占页可能拥有不同的写入域。一个工作单元可合并同一请求的 1–256 个不同私有域。一个域内仍可有许多角色和对象。SGLang 已使用单一源时沿用单票接口。
+
+```python
+# owners 和 shards 按同一批随机票据索引，root 是独立的空私有域
+entries = {t: (owners[t], shards[t], metadata[t]) for t in owners}
+p.seal_handoffs(entries, parent_ticket=root_ticket)
+root.seal_handoff(root_ticket, {}, {"parts": list(entries)})
+received = d.claim_handoff(root_ticket, nonce)
+claims = d.claim_handoffs(received.metadata["parts"], nonce, parent_ticket=root_ticket)
+# 由框架校验角色、顺序、布局并准备读授权和 Indexer
+held = d.adopt_handoffs(claims.values())
+received.ack()
+# P 已观察到根 ack，完成本地卸责
+p.finish_adopted_handoffs(owners)
+root.finish_handoff(root_ticket)
+# 在 D 排空所有在途访问与授权后
+for holder in held.values():
+    holder.release()
+```
+
+- 超过 256 个域时上层按批切分。P 先处理所有子批，最后发布一个根。D 先领取这个根，全部子批完成后才确认该根。请求身份、子域顺序、引用摘要、布局和有效长度由上层校验。示例只展示 SDK 生命周期。
+- P 批量验证已提交的回执或意图，合并冻结记录、归属预留以及回读。每个私有 offer 仍用单独的 `set_immutable(dependencies=...)` 保护引用。可选 `executor` 仅并行这些独立的发布操作，建议由调用者提供 2 或 4 线程的专用池。不要在同一个线程池内调用阻塞的 seal。失败也会等候已提交操作结束。
+- D 每批一起读取 offer、终态及预留，校验父票据后发布领取记录。接管时联合读取各自的冻结清单，按最多 10000 键一组持有逻辑引用并校验存活，再按域拆开可独立释放的持有者。物理读授权和 DMA 排空由读传输层单独完成。P 核实各源的接管回执后可以批量结束原责任。
+- 多项易失元数据优先用 `set_immutable_group`，只有本地批处理绑定时用 `set_immutable_batch`，无相应能力时按键 NX。前者在固定 Worker 做多键发布，后者在 C++ 逐键执行。两者都要逐项核对，不提供跨键事务。每次批量读取或提交也不等于一次底层网络请求。开启 profile 时分别观察 `handoff_group_sets`、`handoff_batch_sets`、`handoff_single_sets`、`handoff_record_keys` 和 `handoff_offer_sets`。
+- 私有源锁或已领取句柄锁按稳定的进程内对象顺序取得。子域领取先锁根，不在注册表锁内发 RPC。接管回执部分成功或响应未知时，用同一会话、票据、nonce 与原句柄重试。已开始接管的句柄 `adoption_started` 为真，只可继续 adopt 并在确认后 release。若应用层收到部分结果，应逐项恢复并排空，退回未接管项，最后再结束根。不能用超时或任意新会话决定回收。
+- 单源唯一依赖超过 10000 时，按 10000 键拆成中间不可变记录，各自持有子依赖，顶层只引用中间记录。取消或退役按顶层、中间层、原私有对象依次清理。分片不切割主 KV。源操作清单和角色映射仍需整体编码，内存及单记录大小需独立评估。升级交接双方和回收端后启用。回滚前先结束存量请求，尤其是带中间记录的超大源。
+- `HISPARSE_PD_REUSE_COMMIT=1` 允许新建 D1 私有写者在 standard 模式、显式固定 expected_owner_id、同一进程、原始 ObjectRef 实例且已有完整写回校验时，跳过 P 冻结阶段的第二次整对象读回。仅适用于受信任的不可变存储，不能检测首次完整校验后相同长度的原地破坏。仍核对意图或绑定、目录长度和固定 owner，位置查询每次至多 64 个键。恢复句柄、反序列化副本、未知写入结果等保留完整检查。默认不开启。用 `handoff_reused_commit_bytes` 与 `handoff_reverified_bytes` 分离两种流量。标记只弱引用实际返回的对象，随本机操作记录退役，不缓存 KV 字节。
+
 ### 免复制接管私有历史
 
 D 继续使用源 KV 时，用 `adopt` 代替上例中的导入和 ACK。P 冻结前先排空本地所有读写，D 可在领取后为本次允许的对象预先建立读租约。接管保留相同的 `claim.store` 和对象键，不重新写入历史数据。D 只在自己的新私有域追加。公共页仍由 D 独立解析和持有，不能依赖 `metadata` 中的前缀键保护数据。

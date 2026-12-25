@@ -756,6 +756,38 @@ class TestKVClientMethods(unittest.TestCase):
         finally:
             req.close(batch_size=64)
 
+    def test_hisparse_group_handoff_adopts_original_private_sources(self):
+        producer = KVClient(self.host, self.port, enable_cross_node_connection=False)
+        decoder = KVClient(self.host, self.port, enable_cross_node_connection=False)
+        producer.init()
+        decoder.init()
+        ns = self.random_str()
+        p = HiSparseStore(producer, 8192, namespace=ns, profile=True)
+        d = HiSparseStore(decoder, 8192, namespace=ns, profile=True)
+        root = p.private_request()
+        owners = {str(i): p.private_request() for i in range(8)}
+        refs = {k: s.put("source", k.encode() * 4096) for k, s in owners.items()}
+        p.seal_handoffs({k: (s, {"kv": refs[k]}, {}) for k, s in owners.items()}, parent_ticket="request")
+        root.seal_handoff("request", {}, {"tickets": list(owners)})
+        receiver = d.claim_handoff("request", "decoder")
+        claims = d.claim_handoffs(receiver.metadata["tickets"], "decoder", parent_ticket="request")
+        held = d.adopt_handoffs(claims.values())
+        receiver.ack()
+        p.finish_adopted_handoffs(owners)
+        root.finish_handoff("request")
+        try:
+            self.assertEqual(p.profile_snapshot()["handoff_group_sets"], 2)
+            self.assertEqual(d.profile_snapshot()["handoff_group_sets"], 2)
+            for name, handle in held.items():
+                self.assertEqual(handle.shards["kv"], refs[name])
+                with handle.store.acquire_read(refs[name]) as lease:
+                    self.assertEqual(bytes(lease.view), name.encode() * 4096)
+        finally:
+            for handle in held.values():
+                handle.release()
+        self.assertEqual(producer.query_object_sizes([r.key for r in refs.values()]), [0] * len(refs))
+        p.purge_handoffs_offline([*owners, "request"])
+
     def test_hisparse_adopted_handoff_keeps_original_payload(self):
         producer = KVClient(self.host, self.port, enable_cross_node_connection=False)
         decoder = KVClient(self.host, self.port, enable_cross_node_connection=False)

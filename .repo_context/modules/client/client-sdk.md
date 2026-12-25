@@ -300,6 +300,15 @@
   together. Retrying cancellation on the original source reconciles an uncertain freeze
   using its exact in-memory fence and owner reservation. Never repair a conflicting fence.
   See `AdoptedHandoffTest` and `TestKVClientMethods.test_hisparse_adopted_handoff_keeps_original_payload`.
+- Request admission batches at most 256 private scopes in `seal_handoffs`, `claim_handoffs`,
+  `adopt_handoffs` and `finish_adopted_handoffs`. Acquire the root lock before child claim
+  locks, sort peer locks by object identity, and never hold the registry mutex across RPC.
+  Grouped NX does not guarantee atomicity. Preserve every pending receiver until its
+  original decision is confirmed. Single-source dependency lists beyond 10000 keys use
+  immutable intermediate records, removed after the offer and before source deletion.
+  `HISPARSE_PD_REUSE_COMMIT=1` skips a second P payload scan only for verified original
+  D1 standard references on a fresh fixed-owner writer. Check `BatchedHandoffTest` and
+  `TestKVClientMethods.test_hisparse_group_handoff_adopts_original_private_sources`.
 - `resolve_snapshot(...).retain_independent(keys)` batches acquisition and validation and returns
   independent logical owners per distinct manifest. Cross-page dependency aliases fall back to
   individual retains. The payload is still protected by a separate physical lease while reading.

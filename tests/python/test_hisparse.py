@@ -1974,6 +1974,264 @@ class LiveManifestTest(unittest.TestCase):
         self.assertEqual((stats["resolve_manifest_get_keys"], stats["resolve_manifest_get_calls"]), (1, 1))
 
 
+class BatchedHandoffTest(unittest.TestCase):
+    def setUp(self):
+        self.kv = GroupMemoryKV()
+        self.p = HiSparseStore(self.kv, 8192, profile=True)
+        self.d = HiSparseStore(self.kv, 8192, profile=True)
+
+    def prepare(self, count=4):
+        self.root = self.p.private_request()
+        self.entries = {}
+        for i in range(count):
+            owner = self.p.private_request()
+            ref = owner.put("row", bytes([i % 256]))
+            self.entries[str(i)] = (owner, {"kv": ref, "alias": ref}, {"part": i})
+        self.owners = {t: o for t, (o, _, _) in self.entries.items()}
+
+    def open(self):
+        self.p.seal_handoffs(self.entries, parent_ticket="request")
+        self.root.seal_handoff("request", {}, {"children": list(self.entries)})
+        self.root_claim = self.d.claim_handoff("request", "D")
+
+    def children(self):
+        return self.d.claim_handoffs(self.entries, "D", parent_ticket="request")
+
+    def finish(self, adopted):
+        self.root_claim.ack()
+        self.root.finish_handoff("request")
+        with patch.object(self.p, "_owner_records", wraps=self.p._owner_records) as records:
+            self.p.finish_adopted_handoffs(self.owners)
+        self.assertEqual(records.call_count, 1)
+        self.p.finish_adopted_handoffs(self.owners)
+        for hold in adopted.values():
+            hold.release()
+        self.p.purge_handoffs_offline([*self.entries, "request"])
+        self.assertFalse(any(self.kv.references.values()))
+        self.assertFalse(self.kv.values)
+
+    def test_group_nx_single_lookup_each_phase_and_independent_release(self):
+        self.prepare(256)
+        self.open()
+        self.assertEqual([len(group) for group in self.kv.groups], [256, 256])
+        with patch.object(self.d, "_owner_records", wraps=self.d._owner_records) as records:
+            claims = self.children()
+            self.assertEqual(records.call_count, 1)
+            self.assertEqual(len(records.call_args.args), 3 * len(claims))
+            with patch.object(self.kv, "increase_refs", wraps=self.kv.increase_refs) as holds:
+                adopted = self.d.adopt_handoffs(claims.values())
+                self.assertEqual(holds.call_count, 1)
+                self.assertEqual(len(holds.call_args.args[0]), len(claims))
+            self.assertEqual(records.call_count, 2)
+        self.assertEqual([len(group) for group in self.kv.groups], [256] * 4)
+        self.assertEqual(self.d.profile_snapshot()["handoff_group_sets"], 2)
+        self.assertEqual(self.p.profile_snapshot()["handoff_offer_sets"], 257)
+        self.assertEqual(list(adopted), list(self.entries))
+        self.assertFalse(self.kv.reads)
+        adopted["1"].release()
+        self.assertEqual(self.p.handoff_status("1"), "released")
+        with adopted["2"].store.acquire_read(adopted["2"].shards["kv"]) as lease:
+            self.assertEqual(bytes(lease.view), bytes([2]))
+        self.finish(adopted)
+
+    def test_partial_gate_and_receipt_responses_recover_without_repinning(self):
+        self.prepare()
+        self.open()
+        self.kv.fail_write = self.d._key("handoff-gate", "1")
+        with self.assertRaises(TimeoutError):
+            self.children()
+        self.assertEqual(self.p.handoff_status("1"), "claimed")
+        self.assertEqual(self.p.handoff_status("2"), "offered")
+        claims = self.children()
+        self.kv.fail_before_write = self.d._key("handoff-end", "2")
+        with self.assertRaises(TimeoutError):
+            self.d.adopt_handoffs(claims.values())
+        with self.assertRaises(BufferError):
+            self.p.finish_adopted_handoffs(self.owners)
+        self.assertTrue(all(c.adoption_started and c.adoption_pending for c in claims.values()))
+        with self.assertRaises(CommitConflict):
+            claims["0"].abort()
+        claims["0"].adopt()
+        self.assertTrue(claims["0"].adoption_started)
+        self.assertFalse(claims["0"].adoption_pending)
+        first = self.d.adopt_handoffs(claims.values())
+        self.assertEqual(self.d.adopt_handoffs(claims.values()), first)
+        self.assertEqual(set(self.kv.references.values()), {1})
+        self.finish(first)
+
+    def test_group_provider_rejects_partially_existing_nx_keys(self):
+        self.prepare()
+        self.open()
+        self.kv.fail_write = self.d._key("handoff-gate", "2")
+        with self.assertRaises(TimeoutError):
+            self.children()
+        with patch.object(self.kv, "set_immutable_group", side_effect=RuntimeError("existing NX keys")):
+            claims = self.children()
+            with self.assertRaisesRegex(RuntimeError, "existing NX keys"):
+                self.d.adopt_handoffs(claims.values())
+        self.assertEqual(self.d.profile_snapshot()["handoff_repair_sets"], 1)
+        self.finish(self.d.adopt_handoffs(claims.values()))
+
+    def test_group_claim_needs_exact_root_and_all_owners(self):
+        self.prepare()
+        self.open()
+        with self.assertRaises(ValueError):
+            self.d.claim_handoffs(["1", "1"], "D", parent_ticket="request")
+        with self.assertRaises(ValueError):
+            self.d.claim_handoffs([str(i) for i in range(257)], "D", parent_ticket="request")
+        with self.assertRaises(CommitConflict):
+            self.d.claim_handoffs(self.owners, "D", parent_ticket="absent")
+        with self.assertRaises(CommitConflict):
+            self.d.claim_handoffs(self.owners, "other", parent_ticket="request")
+        with self.assertRaises(KeyError):
+            self.d.claim_handoffs(["1", "missing"], "D", parent_ticket="request")
+        self.assertEqual(self.p.handoff_status("1"), "offered")
+        claims = self.children()
+        with self.assertRaises(ValueError):
+            self.d.adopt_handoffs([claims["1"], claims["1"]])
+        with self.assertRaises(ValueError):
+            self.p.adopt_handoffs(claims.values())
+        with self.assertRaises(ValueError):
+            self.d.adopt_handoffs([self.root_claim, claims["1"]])
+        with self.assertRaises(ValueError):
+            self.d.finish_adopted_handoffs(self.owners)
+        self.finish(self.d.adopt_handoffs(claims.values()))
+
+    def test_concurrent_overlapping_claims_and_adoptions_are_idempotent(self):
+        self.prepare(12)
+        self.open()
+
+        def work(i):
+            order = list(self.owners)
+            if i % 2:
+                order.reverse()
+            claims = self.d.claim_handoffs(order, "D", parent_ticket="request")
+            return self.d.adopt_handoffs(claims.values())
+
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(work, range(8)))
+        for other in results[1:]:
+            self.assertEqual(results[0], other)
+        self.assertEqual(set(self.kv.references.values()), {1})
+        self.finish(results[0])
+
+    def test_failed_partial_logical_pin_drops_every_group_and_retries(self):
+        self.prepare()
+        self.open()
+        claims = self.children()
+
+        def partial(keys):
+            self.kv.references.update(keys[:-1])
+            return keys[-1:]
+
+        with patch.object(self.kv, "increase_refs", side_effect=partial):
+            with self.assertRaises(PrefixUnavailableError):
+                self.d.adopt_handoffs(claims.values())
+        self.assertFalse(any(self.kv.references.values()))
+        self.assertFalse(any(c.adoption_started for c in claims.values()))
+        ref = claims["2"].shards["kv"]
+        saved = self.kv.values.pop(ref.key)
+        with self.assertRaises(PrefixUnavailableError):
+            self.d.adopt_handoffs(claims.values())
+        self.assertFalse(any(self.kv.references.values()))
+        self.kv.values[ref.key] = saved
+        self.finish(self.d.adopt_handoffs(claims.values()))
+
+    def test_partial_freeze_replayed_by_each_original_source(self):
+        self.prepare()
+        self.kv.fail_before_write = self.owners["1"].store._fence_key
+        with self.assertRaises(TimeoutError):
+            self.p.seal_handoffs(self.entries, parent_ticket="request")
+        for ticket, owner in self.owners.items():
+            self.assertTrue(owner.cancel_handoff(ticket))
+            owner.finish_handoff(ticket)
+        self.p.purge_handoffs_offline(self.owners)
+        self.assertFalse(self.kv.values)
+
+    def test_parallel_seal_drains_submissions_on_failure(self):
+        self.prepare()
+        self.kv.fail_write = self.p._key("handoff-offer", "1")
+        with ThreadPoolExecutor(2) as pool:
+            with self.assertRaises(TimeoutError):
+                self.p.seal_handoffs(self.entries, parent_ticket="request", executor=pool)
+            self.assertTrue(all(self.p.handoff_status(k) == "offered" for k in self.owners))
+            self.p.seal_handoffs(self.entries, parent_ticket="request", executor=pool)
+        self.root.seal_handoff("request", {}, {})
+        self.root_claim = self.d.claim_handoff("request", "D")
+        self.finish(self.d.adopt_handoffs(self.children().values()))
+
+    def test_large_single_source_dependency_tree_and_auth_batches(self):
+        owner = self.p.private_request()
+        refs = {str(i): owner.put(str(i), b"x") for i in range(10001)}
+        owner.seal_handoff("request", refs, {})
+        links = self.kv.dependencies[self.p._key("handoff-offer", "request")]
+        self.assertEqual(len(links), 2)
+        self.assertEqual(sorted(len(self.kv.dependencies[key]) for key in links), [1, 10000])
+        self.assertEqual({r.key for r in refs.values()}, set().union(*(self.kv.dependencies[k] for k in links)))
+        with patch.object(self.kv, "increase_refs", wraps=self.kv.increase_refs) as holds:
+            adopted = self.d.claim_handoff("request", "D").adopt()
+            self.assertEqual([len(call.args[0]) for call in holds.call_args_list], [10000, 1])
+        owner.finish_handoff("request")
+        adopted.release()
+        self.p.purge_handoffs_offline(["request"])
+        self.assertFalse(self.kv.values)
+        self.assertFalse(any(self.kv.references.values()))
+
+    def test_lost_dependency_response_recovered_by_restored_producer(self):
+        owner = self.p.private_request()
+        refs = {str(i): owner.put(str(i), b"x") for i in range(5)}
+        with patch("yr.datasystem.hisparse._NATIVE_GET_LIMIT", 3):
+            self.kv.fail_write = "handoff-link"
+            with self.assertRaises(TimeoutError):
+                owner.seal_handoff("request", refs, {})
+            resumed = self.p.private_request(owner.secret)
+            self.assertTrue(resumed.cancel_handoff("request"))
+            resumed.finish_handoff("request")
+            self.p.purge_handoffs_offline(["request"])
+        self.assertFalse(self.kv.values)
+
+    def test_opt_in_commit_reuse_checks_original_identity_owner_and_length(self):
+        with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT="1", HISPARSE_PD_REUSE_COMMIT="1"):
+            self.p = HiSparseStore(self.kv, 8192, profile=True, integrity_mode="standard", expected_owner_id="owner")
+            self.d = HiSparseStore(self.kv, 8192, integrity_mode="standard", expected_owner_id="owner")
+        self.prepare(6)
+        _, refs, _ = self.entries["1"]
+        duplicate = replace(refs["kv"])
+        refs.update(kv=duplicate, alias=duplicate)
+        with patch.object(self.kv, "get_object_locations", return_value=[(1, ["other"])] * 6):
+            with self.assertRaisesRegex(RuntimeError, "fixed owner"):
+                self.p.seal_handoffs(self.entries, parent_ticket="request")
+        with patch.object(self.kv, "get_object_locations", return_value=[(2, ["owner"])] * 6):
+            with self.assertRaises(CommitConflict):
+                self.p.seal_handoffs(self.entries, parent_ticket="request")
+        self.kv.reads.clear()
+        self.open()
+        stats = self.p.profile_snapshot()
+        self.assertEqual(stats["handoff_reused_commit_bytes"], 5)
+        self.assertEqual(stats["handoff_reverified_bytes"], 1)
+        self.assertEqual(self.kv.reads, [duplicate.key])
+        self.finish(self.d.adopt_handoffs(self.children().values()))
+        self.assertTrue(all(o.store._verified_writes is None for o in self.owners.values()))
+
+    def test_opt_in_never_reuses_unknown_write_or_discarded_op(self):
+        with patch.dict("os.environ", HISPARSE_PRIVATE_DATA_RECEIPT="1", HISPARSE_PD_REUSE_COMMIT="1"):
+            root = HiSparseStore(self.kv, 8192, integrity_mode="standard", expected_owner_id="owner")
+        owner = root.private_request()
+        old = owner.put("old", b"abc")
+        owner.discard(old)
+        self.assertFalse(owner.store._verified_writes)
+        self.kv.fail_write = ".m.data3."
+        with self.assertRaises(TimeoutError):
+            owner.put("r", b"test")
+        ref = owner.store.query_commit("r")
+        self.kv.values[ref.key] = b"bad!"
+        with self.assertRaises(CommitConflict):
+            owner.seal_handoff("q", {"r": ref}, {})
+        self.kv.values[ref.key] = b"test"
+        owner.close()
+        self.assertFalse(self.kv.values)
+
+
 class AdoptedHandoffTest(unittest.TestCase):
     def setUp(self):
         self.kv = MemoryKV()
