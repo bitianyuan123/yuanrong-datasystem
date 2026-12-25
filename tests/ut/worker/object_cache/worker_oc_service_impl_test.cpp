@@ -113,6 +113,7 @@ using namespace datasystem::object_cache;
 
 DS_DECLARE_string(health_check_path);
 DS_DECLARE_bool(enable_reconciliation);
+DS_DECLARE_bool(hisparse_direct_read_partition);
 DS_DECLARE_bool(enable_transport_fallback);
 DS_DECLARE_uint32(arena_per_tenant);
 
@@ -1300,6 +1301,136 @@ static void CaptureSubscriptionTimer(std::function<void()> &callback)
         .WillOnce(testing::DoAll(testing::SaveArg<1>(&callback), Return(Status::OK())));
 }
 
+TEST_F(WorkerOcServiceImplWithAllocatorTest, MultiCreateChargesEachAggregateOnce)
+{
+    MultiCreateReqPb req;
+    req.set_skip_check_existence(true);
+    constexpr int count = 80;
+    constexpr uint64_t size = 400 * 1024;
+    for (int i = 0; i < count; ++i) {
+        req.add_object_key(std::to_string(i));
+        req.add_data_size(size);
+    }
+    MultiCreateRspPb resp;
+    // Five objects share a 2 MiB allocation. Rounding each object separately would exceed 32 MiB.
+    DS_ASSERT_OK(impl_->createProc_->CheckMultiCreateCapacity(req, {}, resp));
+}
+
+static std::string IndexedPartitionKey(uint64_t bytes)
+{
+    const std::string digest(64, 'a');
+    return "hs1." + digest + ".m.data3." + digest + "." + std::to_string(bytes) + "." + digest;
+}
+
+TEST_F(WorkerOcServiceImplWithAllocatorTest, MultiCreateChargesReadPartitionsOutsideAggregates)
+{
+    ScopedRequestContext ctx;
+    GetRequestContext()->reqTimeoutDuration.Init(5000);
+    const bool saved = FLAGS_hisparse_direct_read_partition;
+    Raii restore([saved] { FLAGS_hisparse_direct_read_partition = saved; });
+    auto param = MakeCrudParam();
+    param.metadataSize = 64;
+    WorkerOcServiceCreateImpl create(param, requestAuthenticator_, localAddress_);
+    for (const auto size : { 512 * 1024UL, 400 * 1024UL }) {
+        const auto bytes = size - param.metadataSize;
+        const int count = size == 512 * 1024UL ? 64 : 80;
+        MultiCreateReqPb req;
+        MultiCreateRspPb resp;
+        std::vector<std::string> keys;
+        for (int i = 0; i < count; ++i) {
+            keys.push_back(i == 0 ? IndexedPartitionKey(bytes) : std::to_string(i));
+            req.add_object_key(keys.back());
+            req.add_data_size(bytes);
+            resp.add_exists(false);
+        }
+        req.set_skip_check_existence(true);
+        FLAGS_hisparse_direct_read_partition = false;
+        DS_ASSERT_OK(create.CheckMultiCreateCapacity(req, keys, resp));
+        // 512 KiB exhausts logical space. At 400 KiB only the extra jemalloc rounding exceeds the pool.
+        FLAGS_hisparse_direct_read_partition = true;
+        EXPECT_EQ(create.CheckMultiCreateCapacity(req, keys, resp).GetCode(), K_NO_SPACE);
+        req.set_skip_check_existence(false);
+        EXPECT_EQ(create.CheckMultiCreateCapacity(req, keys, resp).GetCode(), K_NO_SPACE);
+        ASSERT_NO_FATAL_FAILURE(AddReadableObject(keys.front(), 1, bytes));
+        DS_ASSERT_OK(create.CheckMultiCreateCapacity(req, keys, resp));
+        EXPECT_TRUE(resp.exists(0));
+    }
+}
+
+TEST_F(WorkerOcServiceImplWithAllocatorTest, MultiCreateDoesNotPackIsolatedPayloads)
+{
+    ScopedRequestContext ctx;
+    GetRequestContext()->reqTimeoutDuration.Init(5000);
+    const bool saved = FLAGS_hisparse_direct_read_partition;
+    Raii restore([saved] { FLAGS_hisparse_direct_read_partition = saved; });
+    FLAGS_hisparse_direct_read_partition = true;
+    auto param = MakeCrudParam();
+    param.metadataSize = 64;
+    WorkerOcServiceCreateImpl create(param, requestAuthenticator_, localAddress_);
+    MultiCreateReqPb req;
+    MultiCreateRspPb resp;
+    constexpr uint64_t bytes = 37440;
+    req.add_object_key("first");
+    req.add_object_key(IndexedPartitionKey(bytes));
+    req.add_object_key("last");
+    for (int i = 0; i < req.object_key_size(); ++i) {
+        req.add_data_size(bytes);
+    }
+    std::vector<std::shared_ptr<ShmOwner>> owners;
+    std::vector<uint32_t> mapping(req.object_key_size(), UINT32_MAX);
+    DS_ASSERT_OK(create.AggregateAllocateHelper(req, resp, req.object_key(0), owners, mapping));
+    ASSERT_EQ(owners.size(), 1u);
+    EXPECT_EQ(mapping, (std::vector<uint32_t>{ 0, UINT32_MAX, 0 }));
+}
+
+TEST_F(WorkerOcServiceImplWithAllocatorTest, MultiCreateRechecksPublishedNXKey)
+{
+    ScopedRequestContext ctx;
+    GetRequestContext()->reqTimeoutDuration.Init(5000);
+    const std::vector<std::string> keys{ "published", "missing" };
+    MultiCreateReqPb req;
+    req.set_client_id("nx-client");
+    req.set_request_timeout(5000);
+    MultiCreateRspPb resp;
+    for (const auto &key : keys) {
+        req.add_object_key(key);
+        resp.add_exists(false);
+    }
+    req.add_data_size(K_REMOTE_GET_TEST_MEMORY_SIZE + 1);
+    req.add_data_size(1024);
+    ASSERT_NO_FATAL_FAILURE(AddReadableObject(keys.front()));
+    DS_ASSERT_OK(impl_->createProc_->MultiCreateImpl(req, keys, resp));
+    EXPECT_TRUE(resp.exists(0));
+    EXPECT_FALSE(resp.exists(1));
+    ASSERT_EQ(resp.results_size(), 2);
+    EXPECT_FALSE(resp.results(1).shm_id().empty());
+}
+
+TEST_F(WorkerOcServiceImplWithAllocatorTest, MultiCreateStopsNXRecheckBeforeLockedKey)
+{
+    ScopedRequestContext ctx;
+    const std::vector<std::string> keys{ "missing", "locked" };
+    MultiCreateReqPb req;
+    MultiCreateRspPb resp;
+    for (const auto &key : keys) {
+        req.add_object_key(key);
+        resp.add_exists(false);
+    }
+    req.add_data_size(K_REMOTE_GET_TEST_MEMORY_SIZE + 1);
+    req.add_data_size(K_REMOTE_GET_TEST_MEMORY_SIZE + 1);
+    ASSERT_NO_FATAL_FAILURE(AddReadableObject(keys.back()));
+    std::shared_ptr<SafeObjType> entry;
+    DS_ASSERT_OK(objectTable_->Get(keys.back(), entry));
+    DS_ASSERT_OK(entry->WLock());
+    Raii unlock([&entry]() { entry->WUnlock(); });
+    GetRequestContext()->reqTimeoutDuration.Init(100);
+    EXPECT_EQ(impl_->createProc_->CheckMultiCreateCapacity(req, keys, resp).GetCode(), K_NO_SPACE);
+
+    req.set_data_size(0, 1024);
+    GetRequestContext()->reqTimeoutDuration.Init(10);
+    EXPECT_EQ(impl_->createProc_->CheckMultiCreateCapacity(req, keys, resp).GetCode(), K_RPC_DEADLINE_EXCEEDED);
+}
+
 TEST_F(WorkerOcServiceImplWithAllocatorTest, GetTimerReturnsPartialHitDespiteExpiredThreadDeadline)
 {
     DS_ASSERT_OK(evictionManager_->Init(globalRefTable_));
@@ -1889,7 +2020,10 @@ TEST_F(WorkerOcRemoteGetAdmissionTest, BatchAdmissionPinsRequestToTcpBeforeLaneA
     BINEXPECT_CALL(&datasystem::AcquireUrmaSendLane, (_, _)).Times(0);
     BINEXPECT_CALL(&datasystem::UrmaWritePayload, (_, _, _, _, _, _, _, _, _, _, _, _, _, _)).Times(0);
     BINEXPECT_CALL(&datasystem::UrmaWritePayloadWithLane, (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _)).Times(0);
-    BINEXPECT_CALL(&datasystem::UrmaGatherWrite, (_, _, _, _, _, _)).Times(0);
+    using GatherWrite = Status (*)(const RemoteSegInfo &, const std::vector<LocalSgeInfo> &, bool,
+                                   std::vector<uint64_t> &, std::optional<UrmaLateCompletionContext>,
+                                   const UrmaRemoteAddrPb *);
+    BINEXPECT_CALL(static_cast<GatherWrite>(&datasystem::UrmaGatherWrite), (_, _, _, _, _, _)).Times(0);
     BINEXPECT_CALL(&datasystem::UrmaGatherWriteWithLane, (_, _, _, _, _, _)).Times(0);
     WorkerWorkerOCServiceImpl remoteService(
         impl_, topologyRuntime_.Engine()->Membership(), []() { return true; },
