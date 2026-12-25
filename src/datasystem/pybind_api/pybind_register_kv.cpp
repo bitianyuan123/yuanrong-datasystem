@@ -28,7 +28,7 @@
 
 #include "datasystem/kv_client.h"
 #include "datasystem/client/mmap_manager/shm_mmap_table_entry.h"
-#include "datasystem/common/object_cache/native_row_plan.h"
+#include "datasystem/common/object_cache/native_row_index.h"
 #include "datasystem/client/object_cache/object_client_impl.h"
 #include "datasystem/common/log/log.h"
 #include "datasystem/common/log/access_recorder.h"
@@ -448,8 +448,7 @@ using NativeLayout = std::tuple<uint64_t, uint64_t, std::vector<native_rows::Seg
 using NativeSelection = native_rows::Selection;
 using NativePlan = native_rows::Plan;
 
-std::shared_ptr<NativeSelection> SelectNativeRows(ObjectClientImpl &, const py::buffer &input, uint64_t pageRows,
-                                                   uint64_t capacity)
+std::vector<native_rows::Row> CopyNativeRows(const py::buffer &input)
 {
     static_assert(sizeof(native_rows::Row) == 3 * sizeof(int64_t));
     const auto info = input.request();
@@ -460,6 +459,13 @@ std::shared_ptr<NativeSelection> SelectNativeRows(ObjectClientImpl &, const py::
     }
     std::vector<native_rows::Row> rows(info.shape[0]);
     std::memcpy(rows.data(), info.ptr, rows.size() * sizeof(native_rows::Row));
+    return rows;
+}
+
+std::shared_ptr<NativeSelection> SelectNativeRows(ObjectClientImpl &, const py::buffer &input, uint64_t pageRows,
+                                                   uint64_t capacity)
+{
+    auto rows = CopyNativeRows(input);
     py::gil_scoped_release release;
     return native_rows::Select(rows, pageRows, capacity);
 }
@@ -506,6 +512,23 @@ std::pair<Status, std::shared_ptr<NativeReadPage>> ReadNativeRows(
         throw std::runtime_error("Incomplete native row window");
     }
     return { rc, std::make_shared<NativeReadPage>(NativeReadPage{ window, window->data, plan.size }) };
+}
+
+std::shared_ptr<native_rows::Indexed> PlanIndexedRows(
+    ObjectClientImpl &, const std::shared_ptr<native_rows::Domain> &domain, const py::buffer &input,
+    const native_rows::Tables &layers, const NativeLayout &source, const NativeLayout &target,
+    const std::vector<uint64_t> &bounds, uint64_t capacity)
+{
+    auto rows = CopyNativeRows(input);
+    py::gil_scoped_release release;
+    auto selected = native_rows::Select(rows, std::get<0>(source), capacity);
+    return native_rows::Lookup(domain, *selected, layers, RowLayout(source), RowLayout(target), bounds);
+}
+
+std::pair<Status, std::shared_ptr<NativeReadPage>> ReadIndexedRows(
+    ObjectClientImpl &client, const std::string &mode, native_rows::Indexed &index)
+{
+    return ReadNativeRows(client, mode, index.plan->keys, *index.plan);
 }
 
 template <bool packed>
@@ -585,6 +608,33 @@ PybindDefineRegisterer g_pybind_define_f_ReadOnlyMemoryViewBuffer(
                 return py::bytes(reinterpret_cast<const char *>(plan.spans.data()),
                                  plan.spans.size() * sizeof(native_rows::Row));
             });
+        using namespace native_rows;
+        (void)py::class_<Domain, std::shared_ptr<Domain>>(*m, "_RowDomain")
+            .def("scope", [](std::shared_ptr<Domain> domain) { return std::make_shared<Scope>(domain); })
+            .def("table", [](std::shared_ptr<Domain> domain, uint64_t rows) {
+                return std::make_shared<Table>(domain, rows);
+            });
+        (void)py::class_<Scope, std::shared_ptr<Scope>>(*m, "_RowScope")
+            .def("close", &Scope::Close)
+            .def("parent", [](std::shared_ptr<Scope> scope, std::string key, uint64_t size, uint64_t pageBytes) {
+                return std::make_shared<Grant>(scope, std::move(key), size, pageBytes);
+            });
+        (void)py::class_<Grant, std::shared_ptr<Grant>>(*m, "_RowGrant")
+            .def("retire", &Grant::Retire)
+            .def("revoke", &Grant::Revoke);
+        (void)py::class_<Table, std::shared_ptr<Table>>(*m, "_RowTable")
+            .def("set", &Table::Set)
+            .def("erase", &Table::Erase)
+            .def("clear", &Table::Clear)
+            .def_property_readonly("storage_bytes", &Table::StorageBytes);
+        (void)py::class_<Indexed, std::shared_ptr<Indexed>>(*m, "_IndexedRows")
+            .def_readonly("plan", &Indexed::plan)
+            .def_readonly("tails", &Indexed::tails)
+            .def_readonly("count", &Indexed::count)
+            .def_readonly("scopes", &Indexed::scopes)
+            .def_readonly("pages", &Indexed::pages)
+            .def_property_readonly("keys", [](const Indexed &index) { return index.plan->keys.size(); })
+            .def("release", &Indexed::Release);
         (void)py::class_<NativeReadPage, std::shared_ptr<NativeReadPage>>(*m, "NativeReadPage", py::buffer_protocol())
             .def("_ShmRegion", &NativeReadPage::Region)
             .def("GetSize", [](const NativeReadPage &page) { return page.size; })
@@ -854,6 +904,9 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
         .def("ReadNativeIntervals", &NativeIntervals, py::call_guard<py::gil_scoped_release>())
         .def("SelectNativeRows", &SelectNativeRows)
         .def("PlanNativeRows", &PlanNativeRows, py::call_guard<py::gil_scoped_release>())
+        .def("NewRowDomain", [](ObjectClientImpl &) { return std::make_shared<native_rows::Domain>(); })
+        .def("PlanIndexedRows", &PlanIndexedRows)
+        .def("ReadIndexedRows", &ReadIndexedRows, py::call_guard<py::gil_scoped_release>())
         .def("ReadNativeRows", &ReadNativeRows, py::call_guard<py::gil_scoped_release>())
         .def("ReadNativeGroups", &NativeGroups)
         .def("PrepareNativeReads", &ObjectClientImpl::PrepareNativeReads, py::call_guard<py::gil_scoped_release>())

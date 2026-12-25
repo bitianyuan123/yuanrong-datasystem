@@ -15,7 +15,7 @@
  */
 
 #include <gtest/gtest.h>
-#include "datasystem/common/object_cache/native_row_plan.h"
+#include "datasystem/common/object_cache/native_row_index.h"
 
 namespace datasystem::native_rows {
 namespace {
@@ -84,6 +84,126 @@ TEST(NativeRows, RefuseFragmentedObjectBeforeIO)
     Layout layout{ 1024, 1024, { { 0, 1, 1 } } };
     auto sel = Select(rows, 1024, 257);
     EXPECT_EQ(Build(*sel, { 1024 }, { { 0, 0 } }, layout, layout, { 1024 }), nullptr);
+}
+
+TEST(NativeRowIndex, GrantIsHeldUntilLastBatchDrains)
+{
+    auto pool = std::make_shared<Domain>();
+    auto owner = std::make_shared<Scope>(pool);
+    auto grant = std::make_shared<Grant>(owner, "extent", 2 * c4.bytes, c4.bytes);
+    auto table = std::make_shared<Table>(pool, 64);
+    table->Set(0, grant, 0, UINT64_MAX);
+    table->Set(1, grant, c4.bytes, UINT64_MAX);
+    auto rows = Select({ { 5, 1, 0 }, { 5, 65, 1 } }, 64, 2);
+    Tables layers{ { { 5, table } } };
+    auto read = [&] { return Lookup(pool, *rows, layers, c4, linear, { 1168 }); };
+    auto a = read();
+    auto b = read();
+    ASSERT_TRUE(a && b);
+    EXPECT_EQ(a->grants.size(), 1U);
+    EXPECT_EQ(a->plan->size, 1168U);
+    EXPECT_FALSE(grant->Retire());
+    EXPECT_FALSE(owner->Close());
+    grant->Revoke(0);
+    EXPECT_FALSE(read());
+    EXPECT_EQ(a->plan->ranges.front().offset, 576U);
+    EXPECT_TRUE(Lookup(pool, *Select({ { 5, 65, 0 } }, 64, 1), layers, c4, linear, { 584 }));
+    a->Release();
+    a->Release();
+    EXPECT_FALSE(grant->Retire());
+    b.reset();
+    EXPECT_TRUE(grant->Retire());
+    EXPECT_TRUE(owner->Close());
+    EXPECT_THROW(table->Set(0, grant, 0, 1), std::invalid_argument);
+}
+
+TEST(NativeRowIndex, LinearChunksExpandOnlyOnScatter)
+{
+    auto pool = std::make_shared<Domain>();
+    auto owner = std::make_shared<Scope>(pool);
+    auto grant = std::make_shared<Grant>(owner, "extent", 64 * c4.bytes, c4.bytes);
+    auto table = std::make_shared<Table>(pool, 64);
+    for (int page = 63; page >= 0; --page) {
+        table->Set(page, grant, page * c4.bytes, UINT64_MAX);
+    }
+    const auto bytes = table->StorageBytes();
+    EXPECT_LT(bytes, 128U);
+    auto rows = Select({ { 0, 1, 0 }, { 0, 63 * 64 + 1, 1 } }, 64, 2);
+    auto read = [&] { return Lookup(pool, *rows, { { { 0, table } } }, c4, linear, { 1168 }); };
+    auto prev = read();
+    ASSERT_TRUE(prev);
+    EXPECT_EQ(prev->plan->size, 1168U);
+    table->Set(0, grant, 63 * c4.bytes, 3);
+    EXPECT_GT(table->StorageBytes(), bytes);
+    auto next = read();
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->plan->size, 584U);
+    EXPECT_EQ(next->plan->copied, 1168U);
+    EXPECT_EQ(prev->plan->ranges.front().offset, 576U);
+    table->Set(0, grant, 0, 1);
+    EXPECT_FALSE(read());
+    table->Erase(0);
+    EXPECT_FALSE(read());
+    table->Clear();
+    EXPECT_EQ(table->StorageBytes(), 0U);
+    EXPECT_FALSE(owner->Close());
+    prev.reset();
+    next.reset();
+    EXPECT_TRUE(owner->Close());
+}
+
+TEST(NativeRowIndex, MixedTailsAndFailureRelease)
+{
+    auto pool = std::make_shared<Domain>();
+    auto owner = std::make_shared<Scope>(pool);
+    auto grant = std::make_shared<Grant>(owner, "page", c4.bytes, c4.bytes);
+    auto table = std::make_shared<Table>(pool, 64);
+    table->Set(0, grant, 0, 7);
+    table->Set(1, nullptr, 0, 1);
+    const auto rows = Select({ { 2, 64, 0 }, { 2, 2, 1 } }, 64, 2);
+    Tables layers{ { { 2, table } }, { { 2, table } } };
+    EXPECT_FALSE(Lookup(std::make_shared<Domain>(), *rows, layers, c4, linear, { 1168, 1168 }));
+    EXPECT_THROW(Lookup(pool, *rows, layers, c4, linear, { 1168, 584 }), std::invalid_argument);
+    EXPECT_EQ(owner->active, 0U);
+    auto both = Lookup(pool, *rows, layers, c4, linear, { 1168, 1168 });
+    ASSERT_TRUE(both);
+    EXPECT_EQ(both->count, 1U);
+    EXPECT_EQ(both->pages, 2U);
+    EXPECT_EQ(both->scopes, 1U);
+    ASSERT_EQ(both->tails.size(), 1U);
+    EXPECT_EQ(std::get<1>(both->tails.front()), 1U);
+    EXPECT_EQ(both->plan->size, 584U);
+    EXPECT_EQ(both->plan->copied, 1168U);
+    auto other = std::make_shared<Table>(pool, 64);
+    other->Set(0, grant, 0, 7);
+    other->Set(1, grant, 0, 1);
+    layers.back()[2] = other;
+    EXPECT_FALSE(Lookup(pool, *rows, layers, c4, linear, { 1168, 1168 }));
+    both.reset();
+    EXPECT_TRUE(owner->Close());
+    EXPECT_FALSE(Lookup(pool, *rows, { layers.back() }, c4, linear, { 1168 }));
+}
+
+TEST(NativeRowIndex, DistinctReadScopesDeduplicateBytesOnly)
+{
+    auto pool = std::make_shared<Domain>();
+    auto a = std::make_shared<Scope>(pool);
+    auto b = std::make_shared<Scope>(pool);
+    auto first = std::make_shared<Table>(pool, 64);
+    auto second = std::make_shared<Table>(pool, 64);
+    first->Set(0, std::make_shared<Grant>(a, "page", 37440, 37440), 0, 1);
+    second->Set(0, std::make_shared<Grant>(b, "page", 37440, 37440), 0, 1);
+    auto rows = Select({ { 2, 0, 0 }, { 5, 0, 1 } }, 64, 2);
+    auto both = Lookup(pool, *rows, { { { 2, first }, { 5, second } } }, c4, linear, { 1168 });
+    ASSERT_TRUE(both);
+    EXPECT_EQ(both->scopes, 2U);
+    EXPECT_EQ(both->plan->keys.size(), 1U);
+    EXPECT_EQ(both->plan->size, 584U);
+    EXPECT_FALSE(a->Close());
+    EXPECT_FALSE(b->Close());
+    both->Release();
+    EXPECT_TRUE(a->Close());
+    EXPECT_TRUE(b->Close());
 }
 }  // namespace
 }  // namespace datasystem::native_rows

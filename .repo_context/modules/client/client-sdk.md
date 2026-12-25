@@ -1442,3 +1442,16 @@ vector+set per failover call.
   read. Worker execution and queue counters are nested and must not be summed with these stages.
 - Run NativeRows GTests, NativeRowsTest and native_read_session_test. On rollback disable
   HISPARSE_NATIVE_ROWS and drain the original session before replacing the Python package or library.
+
+### Indexed native row reads
+
+- native_row_index.h stores a derived per-layer page map in a shared read domain. A linear chunk
+  uses one base and a bitmap. Scattered or heterogeneous chunks expand locally. Framework writes,
+  aliases and teardown must update or remove the corresponding entries.
+- HiSparseStore.new_row_index validates grants on installation. acquire_indexed_rows snapshots
+  selected pages in C++, checks live slices and pins one permit per grant before ReadNativeIntervals.
+  The domain mutex never spans I/O. Close and last-parent retirement reject live permits. Drain
+  the existing ReadLease after DMA before closing or transferring ownership. Physical BIND and
+  remote release remain in the native reader session.
+- Run NativeRowIndex GTests and tests/python/test_hisparse_row_scope.py. Set HISPARSE_NATIVE_INDEX=0
+  to return to the original native row planner. No wire or persistent format changes.
