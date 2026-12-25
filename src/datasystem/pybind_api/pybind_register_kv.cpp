@@ -467,17 +467,22 @@ std::shared_ptr<NativePlan> PlanNativeRows(ObjectClientImpl &, const NativeSelec
 std::pair<Status, std::shared_ptr<NativeReadPage>> ReadNativeRows(
     ObjectClientImpl &client, const std::string &mode, const std::vector<std::string> &keys, const NativePlan &plan)
 {
-    if (keys != plan.keys) {
+    if (&keys != &plan.keys && keys != plan.keys) {
         throw std::invalid_argument("Inconsistent native row parents");
-    }
-    std::vector<NativeRange> params;
-    params.reserve(plan.ranges.size());
-    for (const auto &range : plan.ranges) {
-        params.push_back({ keys.at(range.key), range.offset, range.length });
     }
     TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
     auto window = std::make_shared<object_cache::native_read::Window>();
-    auto rc = client.ReadNativeIntervals(mode, params, *window);
+    Status rc;
+    if (native_rows::CompactPlanEnabled()) {
+        rc = client.ReadNativePlan(mode, plan, *window);
+    } else {
+        std::vector<NativeRange> params;
+        params.reserve(plan.ranges.size());
+        for (const auto &range : plan.ranges) {
+            params.push_back({ keys.at(range.key), range.offset, range.length });
+        }
+        rc = client.ReadNativeIntervals(mode, params, *window);
+    }
     if (!rc.IsOk()) {
         return { rc, nullptr };
     }

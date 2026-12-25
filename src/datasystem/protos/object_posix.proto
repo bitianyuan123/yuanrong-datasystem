@@ -223,6 +223,22 @@ message NativeReadReplyPb {
   uint64 auto_depth_4 = 27;
   uint32 pipeline_cap = 28;
   uint32 chain_limit = 29;
+  uint64 trace_batches = 30;
+  uint64 trace_chains = 31;
+  uint64 trace_windows = 32;
+  uint64 trace_overlap_batches = 33;
+  uint64 trace_overlap_ns = 34;
+  uint64 trace_post_call_ns = 35;
+  uint64 trace_post_to_poll_ns = 36;
+  uint64 trace_poll_to_notify_ns = 37;
+  uint64 trace_notify_to_return_ns = 38;
+  uint64 trace_ready_backlog_ns = 39;
+  uint64 trace_wait_ready = 40;
+  uint64 trace_wait_pending = 41;
+  uint64 trace_pending_ns = 42;
+  uint64 trace_early_cqe = 43;
+  uint64 trace_credit_wait_ns = 44;
+  uint64 trace_lane_acquire_ns = 45;
 }
 
 message GetReqPb {

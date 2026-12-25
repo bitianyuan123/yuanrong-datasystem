@@ -236,6 +236,10 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     CHECK_FAIL_RETURN_STATUS(depth && depth <= urma_read::MAX_PIPELINE && groupWait <= 1 && refill <= 1 && dstSge
                                  && dstSge <= urma_read::MAX_DST_SGE && requireRegistered <= 1 && adaptive <= 1,
                              K_INVALID, "Invalid native READ configuration");
+    endpoint.trace = UrmaManager::TraceNativeReads();
+    if (endpoint.trace) {
+        stats.trace = std::make_shared<urma_read::BatchTrace>();
+    }
     endpoint.groupWait = groupWait != 0;
     endpoint.requireRegistered = requireRegistered != 0;
     endpoint.dstSgeLimit = dstSge;
@@ -284,11 +288,19 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     auto wait = [&](size_t rail, const urma_read::Submitted &submitted, uint64_t &completed) {
         const auto start = std::chrono::steady_clock::now();
         auto rc = manager.PackedRail(rail).WaitNativeReads(submitted, remainingMs, completed);
-        stats.waitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - start).count();
+        const auto end = std::chrono::steady_clock::now();
+        stats.waitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+        if (submitted.trace && rc.IsOk()) {
+            stats.trace->Observe(*submitted.trace,
+                std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count(),
+                std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count());
+        }
         return rc;
     };
     auto rc = urma_read::Execute<Status>(plan, stats, post, wait, chain, depth, refill != 0);
+    if (stats.trace) {
+        stats.trace->creditWaitNs = creditWaitNs;
+    }
     if (stats.creditStalls) {
         LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_PRESSURE] stalls=" << stats.creditStalls
                                << ", posts=" << stats.posts << ", wrs=" << stats.wrs

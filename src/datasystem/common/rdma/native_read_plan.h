@@ -24,8 +24,10 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "datasystem/common/rdma/native_read_trace.h"
 #include "datasystem/common/rdma/packed_rails.h"
 
 namespace datasystem {
@@ -52,6 +54,7 @@ struct NativeReadStats {
     uint64_t postNs = 0;
     uint64_t waitNs = 0;
     bool drained = true;
+    std::shared_ptr<urma_read::BatchTrace> trace;
     std::array<uint64_t, MAX_PACKED_RAILS> railBytes{};
 };
 
@@ -105,6 +108,7 @@ struct Endpoint {
     size_t dstSgeLimit = 1;
     bool groupWait = true;
     bool requireRegistered = false;
+    bool trace = false;
 };
 
 struct Piece {
@@ -118,9 +122,13 @@ struct Piece {
 template <class Signal>
 class CompletionGroup {
 public:
-    explicit CompletionGroup(size_t count) : mask_((uint64_t{ 1 } << count) - 1), signal_(0)
+    explicit CompletionGroup(size_t count, std::string address = {}, std::string instance = {})
+        : mask_((uint64_t{ 1 } << count) - 1), signal_(0), address_(std::move(address)), instance_(std::move(instance))
     {
     }
+
+    const std::string &Address() const { return address_; }
+    const std::string &Instance() const { return instance_; }
 
     void Complete(size_t index, bool failed)
     {
@@ -147,6 +155,8 @@ private:
     const uint64_t mask_;
     std::atomic<uint64_t> bits_{ 0 };
     Signal signal_;
+    const std::string address_;
+    const std::string instance_;
 };
 
 // One B089 send Jetty is shared by all users of a peer. Reserve headroom for non-native operations.
@@ -202,6 +212,7 @@ private:
 };
 
 struct Submitted {
+    std::shared_ptr<ChainTrace> trace;
     size_t blockedCredits = 0;
     bool canDrain = false;
     std::shared_ptr<ReadCredits> credits;

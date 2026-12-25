@@ -10,7 +10,7 @@ package(
 # Header-only target: needed by common_shared_memory (breaks cycle)
 ds_cc_library(
     name="packed_rails",
-    hdrs=["packed_rails.h", "native_read_plan.h"],
+    hdrs=["packed_rails.h", "native_read_plan.h", "native_read_trace.h"],
 )
 
 ds_cc_library(

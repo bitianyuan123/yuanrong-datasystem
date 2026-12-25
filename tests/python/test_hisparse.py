@@ -453,6 +453,63 @@ class NativeRowsTest(unittest.TestCase):
         return self.store.acquire_native_rows(None, [(owner, self.x), (owner, second or self.y)],
                                               layout, layout, [8])
 
+    def test_exclusive_plans_bypass_future_and_drain_after_last_consumer(self):
+        with patch("yr.datasystem.hisparse._Fetch", side_effect=AssertionError("unexpected shared fetch")):
+            leases = [self.acquire() for _ in range(32)]
+            self.assertEqual(self.store.window_used, 128)
+            self.assertIsNone(self.acquire())
+            for lease in leases[:-1]:
+                lease.release()
+            with self.assertRaises(BufferError):
+                self.store.release_native_reads()
+            leases[-1].release()
+            self.assertFalse(self.req.store._active)
+            self.store.release_native_reads()
+            self.assertEqual(self.store.window_used, 0)
+
+    def test_cleanup_error_does_not_return_window_twice(self):
+        scope = self.req.store
+        drop = scope._end_read
+
+        def fail_after_drop(parent):
+            drop(parent)
+            raise RuntimeError("injected after release")
+
+        with patch.object(scope, "_end_read", side_effect=fail_after_drop) as end:
+            lease = self.acquire()
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                lease.release()
+            lease.release()
+            end.assert_called_once()
+        self.assertFalse(scope._active)
+        self.assertEqual(self.store.window_used, 0)
+        self.store.release_native_reads()
+
+    def test_profile_failure_rolls_back_reservation(self):
+        with patch.object(self.store._profile, "add", side_effect=RuntimeError("profile")):
+            with self.assertRaisesRegex(RuntimeError, "profile"):
+                self.acquire()
+        self.assertFalse(self.req.store._active)
+        self.assertEqual(self.store.window_used, 0)
+        self.store.release_native_reads()
+
+    def test_sibling_releases_share_guard_and_drop_parent_once(self):
+        from yr.datasystem.hisparse import ReadLease, _ExtentLoan
+        from concurrent.futures import ThreadPoolExecutor
+
+        done = Mock()
+        parent = ReadLease(memoryview(bytes(32)), done)
+        parent.ranges = ((0, 32),)
+        loan = _ExtentLoan(parent)
+        children = [loan.page(i, 1) for i in range(32)]
+        loan.release()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(lambda lease: lease.release(), children[:-1] * 2))
+        done.assert_not_called()
+        self.assertEqual(bytes(children[-1].view), bytes(1))
+        children[-1].release()
+        done.assert_called_once_with()
+
     def test_pin_parent_once_until_last_read(self):
         lease = self.acquire()
         self.assertEqual(self.req.store._active, {"obj": 1})

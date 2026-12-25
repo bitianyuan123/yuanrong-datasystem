@@ -236,9 +236,9 @@ struct Indexed {
     }
 
     bool Snapshot(const Selection &sel, const Tables &layers, uint64_t bytes, std::vector<size_t> &local,
-                  std::vector<Entry> &entries)
+                  std::vector<Slice> &slices)
     {
-        std::unordered_set<Grant *> unique;
+        std::unordered_map<Grant *, size_t> unique;
         std::lock_guard<std::mutex> lock(domain->mutex);
         for (size_t layer = 0; layer < layers.size(); ++layer) {
             size_t next = 0;
@@ -268,13 +268,14 @@ struct Indexed {
                     || !g->live.test(entry.offset / bytes)) {
                     return false;
                 }
-                entries.push_back(entry);
-                if (unique.insert(g.get()).second) {
+                auto [id, fresh] = unique.try_emplace(g.get(), grants.size());
+                if (fresh) {
                     grants.push_back(g);
                 }
+                slices.push_back({ id->second, entry.offset });
             }
         }
-        if (entries.empty()) {
+        if (slices.empty()) {
             return false;
         }
         for (auto &grant : grants) {
@@ -305,9 +306,9 @@ inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, co
     }
     auto out = std::make_shared<Indexed>(domain);
     std::vector<size_t> local;
-    std::vector<Entry> entries;
-    entries.reserve(sel.pages.size() * layers.size());
-    if (!out->Snapshot(sel, layers, src.bytes, local, entries)) {
+    std::vector<Slice> slices;
+    slices.reserve(sel.pages.size() * layers.size());
+    if (!out->Snapshot(sel, layers, src.bytes, local, slices)) {
         return nullptr;
     }
     std::shared_ptr<Selection> remote;
@@ -321,7 +322,8 @@ inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, co
     }
     std::unordered_set<Scope *> scopes;
     std::unordered_map<std::string_view, size_t> parents;
-    std::unordered_map<Grant *, size_t> ids;
+    std::vector<size_t> ids;
+    ids.reserve(out->grants.size());
     std::vector<uint64_t> lengths;
     std::vector<std::string> keys;
     for (const auto &g : out->grants) {
@@ -333,12 +335,10 @@ inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, co
         } else if (lengths[it->second] != g->size) {
             throw std::invalid_argument("Inconsistent native parent length");
         }
-        ids.emplace(g.get(), it->second);
+        ids.push_back(it->second);
     }
-    std::vector<Slice> slices;
-    slices.reserve(entries.size());
-    for (const auto &entry : entries) {
-        slices.push_back({ ids.at(entry.grant.get()), entry.offset });
+    for (auto &slice : slices) {
+        slice[0] = ids[slice[0]];
     }
     const auto &selected = remote ? *remote : sel;
     out->plan = Build(selected, lengths, slices, src, dst, bounds);

@@ -578,10 +578,10 @@ class _Window:
 class ReadLease:
     """Release only after the last device access to view has drained."""
 
-    def __init__(self, view, release):
+    def __init__(self, view, release, *, lock=None):
         self.view = view
         self._release = release
-        self._lock = threading.Lock()
+        self._lock = lock if lock is not None else threading.Lock()
 
     def shm_region(self):
         """Return (base, size, payload_offset, guard) for a trusted, isolated SHM reader.
@@ -601,8 +601,8 @@ class ReadLease:
         with self._lock:
             if self._release is not None:
                 self.view.release()
-                self._release()
-                self._release = None
+                release, self._release = self._release, None
+                release()
 
     def __enter__(self):
         return self
@@ -612,6 +612,8 @@ class ReadLease:
 
 
 class _ExtentLoan:
+    __slots__ = ("lease", "users", "lock", "ends", "spans")
+
     def __init__(self, lease):
         self.lease = lease
         self.users = 1
@@ -638,16 +640,19 @@ class _ExtentLoan:
             length += n
         if not length:
             raise RuntimeError("missing extent bytes")
-        result = ReadLease(self.lease.view[pos:pos + length], self.release)
+        result = ReadLease(self.lease.view[pos:pos + length], self._release_locked, lock=self.lock)
         result.ranges = tuple(ranges)
         self.users += 1
         return result
 
+    def _release_locked(self):
+        self.users -= 1
+        if not self.users:
+            self.lease.release()
+
     def release(self):
         with self.lock:
-            self.users -= 1
-            if not self.users:
-                self.lease.release()
+            self._release_locked()
 
 
 def _slice_reads(store, entries, scoped):
@@ -1098,6 +1103,7 @@ class _ReadPool:
         self._window = window
         self._profile = profile
         self._pending = {}
+        self._active_plans = 0
         self._lock = threading.Lock()
         self._draining = False
         self._mapping_cache = None
@@ -1121,7 +1127,7 @@ class _ReadPool:
 
     def drain(self, release):
         with self._lock:
-            if self._pending or self._draining:
+            if self._pending or self._active_plans or self._draining:
                 raise BufferError("read session is busy")
             self._draining = True
         try:
@@ -1135,6 +1141,38 @@ class _ReadPool:
         finally:
             with self._lock:
                 self._draining = False
+
+    def reserve_plan(self, size):
+        """Row plans are unique and synchronous. No second reader can join their Future."""
+        with self._lock:
+            if self._draining:
+                raise BufferError("read session is draining")
+            self._window.reserve(size)
+            self._active_plans += 1
+        if self._profile:
+            try:
+                self._profile.add(read_reservations=1, read_requested_refs=1)
+            except BaseException:
+                self._drop_plan(size, None, None)
+                raise
+        return True
+
+    def _drop_plan(self, size, release, keepalive):
+        try:
+            if release is not None:
+                release()
+        finally:
+            with self._lock:
+                self._window.release(size)
+                self._active_plans -= 1
+
+    def acquire_plan(self, size, load, release):
+        try:
+            buffer, view = load()
+            return ReadLease(view, partial(self._drop_plan, size, release, buffer))
+        except BaseException:
+            self._drop_plan(size, release, None)
+            raise
 
     def reserve(self, refs):
         with self._lock:
@@ -2874,7 +2912,7 @@ class HiSparseStore:
             if profile:
                 profile.add(read_index_declines=1)
             return None
-        entries = None
+        admitted = False
         try:
             tails = batch.tails
             if tails and (prepare_local is None or not prepare_local(tails)):
@@ -2882,15 +2920,15 @@ class HiSparseStore:
             plan = batch.plan
             planned = perf_counter_ns() if profile else 0
             try:
-                entries, _ = self._reads.reserve((plan,))
+                admitted = self._reads.reserve_plan(plan.size)
             except ReadWindowFull:
                 return None
         finally:
-            if entries is None:
+            if not admitted:
                 batch.release()
         reserved = perf_counter_ns() if profile else 0
 
-        def load(_):
+        def load():
             status, buffer = backend.ReadIndexedRows(mode, batch)
             if status.is_error():
                 raise RuntimeError(status.to_string())
@@ -2903,7 +2941,7 @@ class HiSparseStore:
             return buffer, view
 
         try:
-            lease = self._reads.acquire_one(plan, entries[0][1], True, load, lambda _: batch.release())
+            lease = self._reads.acquire_plan(plan.size, load, batch.release)
         except BaseException:
             if profile:
                 profile.add(**{f"read_native_{mode}_failures": 1})
@@ -2941,10 +2979,10 @@ class HiSparseStore:
             return None
         profile = self._profile
         started = perf_counter_ns() if profile else 0
-        pins, parents, slices, entries = {}, {}, [], None
+        pins, parents, slices, admitted = {}, {}, [], False
         checked = {}
 
-        def release(_):
+        def release():
             while pins:
                 scope, parent = pins.popitem()[1]
                 scope._end_read(parent)
@@ -2980,17 +3018,17 @@ class HiSparseStore:
                 return None
             planned = perf_counter_ns() if profile else 0
             try:
-                entries, _ = self._reads.reserve((plan,))
+                admitted = self._reads.reserve_plan(plan.size)
             except ReadWindowFull:
                 return None
         finally:
-            if entries is None:
-                release(None)
+            if not admitted:
+                release()
 
         mode = self.native_read_mode
         reserved = perf_counter_ns() if profile else 0
 
-        def load(_):
+        def load():
             buffer = self._native_reader.native_read_rows(mode, keys, plan, trusted=self._native_read_trusted)
             view = buffer.immutable_data().cast("B").toreadonly()
             if len(view) != plan.size:
@@ -2999,7 +3037,7 @@ class HiSparseStore:
             return buffer, view
 
         try:
-            lease = self._reads.acquire_one(plan, entries[0][1], True, load, release)
+            lease = self._reads.acquire_plan(plan.size, load, release)
         except BaseException:
             if profile:
                 profile.add(**{f"read_native_{mode}_failures": 1})

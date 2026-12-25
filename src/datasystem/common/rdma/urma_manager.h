@@ -80,6 +80,7 @@ public:
 
     Status CheckNativeReadSegments(const urma_read::Endpoint &peer, const std::vector<urma_read::Piece> &pieces,
                                    size_t begin);
+    static bool TraceNativeReads();
     Status PostNativeReads(const urma_read::Endpoint &peer, const urma_read::Piece *pieces, size_t count,
                            urma_read::Submitted &out, uint64_t &posts);
     Status WaitNativeReads(const urma_read::Submitted &submitted, const std::function<int64_t()> &remainingMs,
@@ -679,6 +680,8 @@ private:
     Status RemoveRemoteResources(const std::string &connectionKey, bool removeLocalJfr);
 
     // Polling thread
+    int PollCompletions(urma_jfc_t *jfc, uint32_t count, urma_cr_t *records);
+    urma_read::PollTiming nativePoll_;
     bool jfcNeedsRearm_{ false };
     std::unique_ptr<Thread> serverEventThread_{ nullptr };
     std::unique_ptr<std::thread> perfThread_{ nullptr };

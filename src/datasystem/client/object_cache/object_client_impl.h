@@ -75,6 +75,9 @@
 #include "datasystem/common/object_cache/native_read.h"
 
 namespace datasystem {
+namespace native_rows {
+struct Plan;
+}
 namespace object_cache {
 using TbbGlobalRefTable = tbb::concurrent_hash_map<std::string, int>;
 using GlobalRefInfo = std::pair<int, std::shared_ptr<TbbGlobalRefTable::accessor>>;
@@ -381,6 +384,7 @@ public:
      */
     Status Read(const std::vector<ReadParam> &readParams, std::vector<Optional<Buffer>> &buffers);
 
+    Status ReadNativePlan(const std::string &mode, const native_rows::Plan &plan, native_read::Window &window);
     Status ReadNativeIntervals(const std::string &mode, const std::vector<ReadParam> &intervals,
                                native_read::Window &window);
     Status PrepareNativeReads(const std::string &mode, const std::string &group, const std::vector<std::string> &keys);
@@ -785,12 +789,16 @@ private:
     Status WarmNativeGrants(const std::vector<std::string> &keys);
     Status CheckNativeCapacity(const std::vector<std::string> &keys);
     Status DropNativeKeys(const std::vector<std::string> &keys);
+    Status ReadNativeImpl(const std::string &mode, const std::vector<ReadParam> &ranges,
+                          native_read::Window &window, const native_rows::Plan *plan);
     Status NativeReadRpc(NativeReadRequestPb::Operation op, const std::vector<std::string> &keys,
                          const std::vector<ReadParam> &ranges, GetRspPb &response, uint32_t &version,
-                         const NativeReadRequestPb *recovery = nullptr, native_read::SessionAccess *access = nullptr);
+                         const NativeReadRequestPb *recovery = nullptr, native_read::SessionAccess *access = nullptr,
+                         const native_rows::Plan *plan = nullptr);
     Status PullNativeRanges(const std::vector<std::string> &keys, const std::vector<ReadParam> &ranges,
                             uint64_t total, native_read::Window &window, NativeReadReplyPb &summary,
-                            native_read::SessionAccess &access, native_read::ClientReadProfile::Sample *sample);
+                            native_read::SessionAccess &access, native_read::ClientReadProfile::Sample *sample,
+                            const native_rows::Plan *plan);
     friend Buffer;
     friend DeviceBuffer;
     friend ClientDeviceObjectManager;

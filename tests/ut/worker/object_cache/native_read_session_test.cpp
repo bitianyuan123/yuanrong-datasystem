@@ -18,6 +18,7 @@
 #include <thread>
 #include <gtest/gtest.h>
 #include "datasystem/common/object_cache/native_read.h"
+#include "datasystem/common/object_cache/native_row_plan.h"
 
 namespace datasystem {
 namespace object_cache {
@@ -97,6 +98,105 @@ protected:
     bool drained = true;
     unsigned complete = 2;
 };
+
+TEST_F(NativeReadSessionTest, CompactPlanProxyWireAndDirectAuthorization)
+{
+    native_rows::Plan plan;
+    plan.keys = { "x" };
+    plan.ranges = { { 0, 1152, 576 }, { 0, 36880, 8 } };
+    plan.size = 584;
+    plan.sizes = { 584 };
+    ASSERT_TRUE(native_rows::ValidReadPlan(plan));
+    GetReqPb wire;
+    native_rows::AppendIntervals(plan, wire);
+    GetReqPb decoded;
+    ASSERT_TRUE(decoded.ParseFromString(wire.SerializeAsString()));
+    ASSERT_EQ(decoded.object_keys_size(), 1);
+    ASSERT_EQ(decoded.read_interval_counts_size(), 1);
+    ASSERT_EQ(decoded.read_offset_list_size(), 2);
+    ASSERT_EQ(decoded.read_size_list_size(), 2);
+    EXPECT_EQ(decoded.object_keys(0), "x");
+    EXPECT_EQ(decoded.read_interval_counts(0), 2);
+    auto post = [&](const std::vector<NativeReadSpan> &spans, NativeReadStats &stats) {
+        ++calls;
+        EXPECT_EQ(spans.size(), 2U);
+        for (size_t i = 0; i < spans.size(); ++i) {
+            EXPECT_EQ(spans[i].offset, decoded.read_offset_list(i));
+            EXPECT_EQ(spans[i].length, decoded.read_size_list(i));
+            EXPECT_EQ(spans[i].instanceId, "B");
+        }
+        stats.drained = true;
+        stats.bytes = plan.size;
+        stats.wrs = stats.completed = spans.size();
+        return Status::OK();
+    };
+    auto read = [&]() {
+        return Execute(session, plan.ranges, [&](const auto &p) -> const auto & { return plan.keys.at(p.key); },
+                       [](const auto &p) { return p.offset; }, [](const auto &p) { return p.length; },
+                       plan.size, slot, output, post);
+    };
+    ASSERT_TRUE(read().IsOk());
+    session.bindings.at("x").set_size(36887);
+    EXPECT_TRUE(read().IsError());
+    session.bindings.clear();
+    EXPECT_TRUE(read().IsError());
+    EXPECT_EQ(calls, 1U);
+}
+
+TEST_F(NativeReadSessionTest, TraceRequiresTwoSuccessfulSubmissionsToOneSession)
+{
+    auto invoke = [&](uint64_t post, bool ok, NativeReadReplyPb &reply) {
+        auto submit = [&](const auto &, NativeReadStats &stats) {
+            stats.posts = 1;
+            stats.bytes = 584;
+            stats.wrs = stats.completed = 2;
+            stats.trace = std::make_shared<urma_read::BatchTrace>();
+            stats.trace->chains = stats.trace->waitPending = 1;
+            stats.trace->pendingNs = 80;
+            stats.trace->notifyToReturnNs = 10;
+            stats.trace->intervals.values[0] = { post, post + 20 };
+            stats.trace->intervals.count = 1;
+            return ok ? Status::OK() : Status(K_RUNTIME_ERROR, "failed");
+        };
+        return Execute(session, rows, [](const Part &p) -> const std::string & { return p.key; },
+                       [](const Part &p) { return p.offset; }, [](const Part &p) { return p.length; },
+                       584, slot, reply, submit);
+    };
+    NativeReadReplyPb failed;
+    ASSERT_TRUE(invoke(30, false, failed).IsError());
+    EXPECT_FALSE(session.traceHistory);
+    EXPECT_EQ(failed.trace_batches(), 0U);
+    NativeReadReplyPb first;
+    ASSERT_TRUE(invoke(35, true, first).IsOk());
+    EXPECT_EQ(first.trace_overlap_batches(), 0U);
+    NativeReadReplyPb second;
+    ASSERT_TRUE(invoke(25, true, second).IsOk());
+    EXPECT_EQ(second.trace_overlap_batches(), 1U);
+    EXPECT_EQ(second.trace_overlap_ns(), 10U);
+    MergeSchedule(first, output);
+    MergeSchedule(second, output);
+    NativeReadReplyPb wire;
+    ASSERT_TRUE(wire.ParseFromString(output.SerializeAsString()));
+    session.Record(wire);
+    EXPECT_EQ(session.counters.at("trace_batches"), 2U);
+    EXPECT_EQ(session.counters.at("trace_chains"), 2U);
+    EXPECT_EQ(session.counters.at("trace_windows"), 2U);
+    EXPECT_EQ(session.counters.at("trace_overlap_batches"), 1U);
+    EXPECT_EQ(session.counters.at("trace_overlap_ns"), 10U);
+    EXPECT_EQ(session.counters.at("trace_pending_ns"), 160U);
+    EXPECT_EQ(session.counters.at("trace_notify_to_return_ns"), 20U);
+    session.ClearBindings();
+    EXPECT_FALSE(session.traceHistory);
+}
+
+TEST_F(NativeReadSessionTest, TraceInactiveLeavesNoHistoryOrWireCounters)
+{
+    ASSERT_TRUE(Run().IsOk());
+    EXPECT_FALSE(session.traceHistory);
+    EXPECT_EQ(output.trace_batches(), 0U);
+    session.Record(output);
+    EXPECT_EQ(session.counters.count("trace_batches"), 0U);
+}
 
 TEST_F(NativeReadSessionTest, AdaptiveScheduleMergesPeerCountsAndKeepsPeaks)
 {

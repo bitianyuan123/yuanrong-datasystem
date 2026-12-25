@@ -109,6 +109,12 @@ Detailed follow-up docs now exist for:
     while `enable_thp=true` leaves the process THP setting enabled and additionally applies `madvise(...,
 MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when the mapping is not using
     `MAP_HUGETLB`.
+  - Start the issuing process with `DS_NATIVE_READ_TRACE=1` for native READ timing. Disabled by default.
+    `common/rdma/native_read_trace.h` pairs a successful post return with the poll that observed the final CQE.
+    Each successful transport compares up to 16 valid chain windows with eight recent transports from the same
+    session. A strict intersection proves overlapping post-to-poll intervals, not concurrent DMA on the wire.
+    Partial errors are drained and excluded. `native_read_session_test.cpp` exercises counter aggregation.
+    Grouped events share the completion group's owned copy of the peer address and instance until final release.
   - Native READ uses one CQ poller per rail. In event mode the poller rearms before draining and dispatches each
     batch immediately. `common/rdma/native_read_plan.h` limits each rail to `DS_NATIVE_READ_PIPELINE` chains.
     With depth above one, `DS_NATIVE_READ_REFILL=1` (default) replenishes a free slot without a whole-wave

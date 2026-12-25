@@ -22,6 +22,61 @@ namespace {
 const Layout c4{ 64, 37440, { { 0, 576, 576 }, { 36864, 8, 8 } } };
 const Layout linear{ 1, 584, { { 0, 576, 576 }, { 576, 8, 8 } } };
 
+TEST(NativeRows, DenseAndSparseDestinationsEnforceTheSameConflicts)
+{
+    for (uint64_t capacity : { uint64_t{ 3 }, UINT64_MAX }) {
+        auto sel = Select({ { 4, 67, 2 }, { 4, 67, 2 }, { 1, 67, 0 } }, 64, capacity);
+        EXPECT_EQ(sel->items.size(), 2U);
+        EXPECT_EQ(sel->pages.size(), 2U);
+        EXPECT_THROW(Select({ { 4, 67, 2 }, { 1, 67, 2 } }, 64, capacity), std::invalid_argument);
+    }
+}
+
+TEST(NativeRows, CompactReadPreservesWireGroupsAndChecksBounds)
+{
+    struct Wire {
+        std::vector<std::string> names;
+        std::vector<uint64_t> offsets, sizes;
+        std::vector<uint32_t> counts;
+        void add_object_keys(const std::string &key) { names.push_back(key); }
+        void add_read_offset_list(uint64_t n) { offsets.push_back(n); }
+        void add_read_size_list(uint64_t n) { sizes.push_back(n); }
+        void add_read_interval_counts(uint32_t n) { counts.push_back(n); }
+    } wire;
+    Plan p;
+    p.keys = { "a", "b" };
+    p.ranges = { { 0, 5, 2 }, { 0, 12, 4 }, { 1, 0, 2 } };
+    p.sizes = { 6, 2 };
+    p.size = 8;
+    ASSERT_TRUE(ValidReadPlan(p));
+    AppendIntervals(p, wire);
+    EXPECT_EQ(wire.names, p.keys);
+    EXPECT_EQ(wire.offsets, (std::vector<uint64_t>{ 5, 12, 0 }));
+    EXPECT_EQ(wire.sizes, (std::vector<uint64_t>{ 2, 4, 2 }));
+    EXPECT_EQ(wire.counts, (std::vector<uint32_t>{ 2, 1 }));
+    p.ranges[1].offset = 6;
+    EXPECT_FALSE(ValidReadPlan(p));
+    p.ranges[1].offset = UINT64_MAX;
+    EXPECT_FALSE(ValidReadPlan(p));
+    p.ranges[1].offset = 12;
+    p.ranges[2].key = 2;
+    EXPECT_FALSE(ValidReadPlan(p));
+    p.ranges[2].key = 1;
+    p.keys[1] = "a";
+    EXPECT_FALSE(ValidReadPlan(p));
+    p.keys[1] = "b";
+    p.sizes[0] = 3;
+    EXPECT_FALSE(ValidReadPlan(p));
+    p.keys = { "a" };
+    p.ranges.clear();
+    for (size_t i = 0; i <= 256; ++i) {
+        p.ranges.push_back({ 0, i * 2, 1 });
+    }
+    p.sizes = { 257 };
+    p.size = 257;
+    EXPECT_FALSE(ValidReadPlan(p));
+}
+
 TEST(NativeRows, ExactC4DedupAndScatter)
 {
     auto sel = Select({ { 1, 127, 0 }, { 1, 126, 1 }, { 1, 127, 0 }, { 2, 63, 2 } }, 64, 3);

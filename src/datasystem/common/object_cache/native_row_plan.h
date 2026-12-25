@@ -21,12 +21,14 @@
 #include <array>
 #include <cstdint>
 #include <limits>
-#include <map>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
+#include <string_view>
 #include <vector>
 
 namespace datasystem::native_rows {
@@ -48,6 +50,13 @@ struct Selection {
     uint64_t pageRows = 0;
 };
 
+struct PageHash {
+    size_t operator()(const std::pair<uint64_t, uint64_t> &page) const
+    {
+        return std::hash<uint64_t>()(page.first * 0x9e3779b97f4a7c15ULL + page.second);
+    }
+};
+
 inline std::shared_ptr<Selection> Select(const std::vector<Row> &rows, uint64_t pageRows, uint64_t capacity)
 {
     if (!pageRows || pageRows > MAX_BYTES || rows.empty() || rows.size() > MAX_SPANS) {
@@ -56,9 +65,14 @@ inline std::shared_ptr<Selection> Select(const std::vector<Row> &rows, uint64_t 
     auto result = std::make_shared<Selection>();
     result->pageRows = pageRows;
     result->items.reserve(rows.size());
-    std::map<std::pair<uint64_t, uint64_t>, size_t> pages;
-    std::unordered_map<uint64_t, size_t> targets;
-    targets.reserve(rows.size());
+    result->pages.reserve(rows.size());
+    std::unordered_map<std::pair<uint64_t, uint64_t>, size_t, PageHash> pages;
+    pages.reserve(rows.size());
+    std::vector<size_t> dense(capacity <= 4 * rows.size() ? capacity : 0, SIZE_MAX);
+    std::unordered_map<uint64_t, size_t> sparse;
+    if (dense.empty()) {
+        sparse.reserve(rows.size());
+    }
     for (const auto &[slot, source, dest] : rows) {
         if (slot < 0 || source < 0 || dest < 0 || static_cast<uint64_t>(dest) >= capacity) {
             throw std::invalid_argument("Invalid native row address");
@@ -66,14 +80,15 @@ inline std::shared_ptr<Selection> Select(const std::vector<Row> &rows, uint64_t 
         const auto block = source / pageRows;
         const auto row = source % pageRows;
         auto [page, fresh] = pages.emplace(std::make_pair(slot, block), pages.size());
-        auto [target, first] = targets.emplace(dest, result->items.size());
-        if (!first) {
-            const auto &prev = result->items[target->second];
+        auto &position = dense.empty() ? sparse.try_emplace(dest, SIZE_MAX).first->second : dense[dest];
+        if (position != SIZE_MAX) {
+            const auto &prev = result->items[position];
             if (page->second != prev.page || row != prev.row) {
                 throw std::invalid_argument("Conflicting native row destinations");
             }
             continue;
         }
+        position = result->items.size();
         if (fresh) {
             result->pages.emplace_back(slot, block, 0, row);
         }
@@ -154,6 +169,64 @@ struct Plan {
     uint64_t copied = 0;
 };
 
+inline bool CompactPlanEnabled()
+{
+    static const bool enabled = [] {
+        const char *setting = std::getenv("DS_NATIVE_READ_COMPACT_PLAN");
+        return !setting || std::string_view(setting) != "0";
+    }();
+    return enabled;
+}
+
+// Check internal plans before admission, including callers other than the Python binding.
+inline bool ValidReadPlan(const Plan &plan)
+{
+    if (plan.keys.empty() || plan.sizes.size() != plan.keys.size() || plan.ranges.size() > MAX_SPANS
+        || plan.ranges.size() < plan.keys.size() || !plan.size || plan.size > MAX_BYTES) {
+        return false;
+    }
+    std::unordered_set<std::string_view> seen;
+    size_t cursor = 0;
+    uint64_t total = 0;
+    for (size_t i = 0; i < plan.keys.size(); ++i) {
+        if (plan.keys[i].empty() || !seen.emplace(plan.keys[i]).second) {
+            return false;
+        }
+        const size_t begin = cursor;
+        uint64_t end = 0;
+        const auto previous = total;
+        while (cursor < plan.ranges.size() && plan.ranges[cursor].key == i) {
+            const auto &part = plan.ranges[cursor++];
+            if (!part.length || part.offset < end || part.length > plan.size - total
+                || part.offset > UINT64_MAX - part.length) {
+                return false;
+            }
+            end = part.offset + part.length;
+            total += part.length;
+        }
+        if (cursor == begin || cursor - begin > 256 || total - previous != plan.sizes[i]) {
+            return false;
+        }
+    }
+    return cursor == plan.ranges.size() && total == plan.size;
+}
+
+template <typename Request>
+void AppendIntervals(const Plan &plan, Request &request)
+{
+    size_t cursor = 0;
+    for (size_t i = 0; i < plan.keys.size(); ++i) {
+        request.add_object_keys(plan.keys[i]);
+        const size_t begin = cursor;
+        while (cursor < plan.ranges.size() && plan.ranges[cursor].key == i) {
+            const auto &range = plan.ranges[cursor++];
+            request.add_read_offset_list(range.offset);
+            request.add_read_size_list(range.length);
+        }
+        request.add_read_interval_counts(static_cast<uint32_t>(cursor - begin));
+    }
+}
+
 struct Piece {
     size_t key;
     uint64_t source;
@@ -216,6 +289,7 @@ inline std::shared_ptr<Plan> Build(const Selection &selection, const std::vector
     const size_t count = bounds.size() * selection.items.size() * src.segments.size();
     result->sizes.resize(lengths.size());
     result->spans.reserve(count);
+    result->ranges.reserve(count);
     pieces.reserve(count);
     for (size_t layer = 0; layer < bounds.size(); ++layer) {
         if (bounds[layer] > INT64_MAX) {

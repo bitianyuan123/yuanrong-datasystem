@@ -1,0 +1,159 @@
+/**
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef DATASYSTEM_COMMON_RDMA_NATIVE_READ_TRACE_H
+#define DATASYSTEM_COMMON_RDMA_NATIVE_READ_TRACE_H
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+
+namespace datasystem {
+namespace urma_read {
+inline uint64_t TraceNowNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+struct PollTiming {
+    uint64_t begin = 0;
+    uint64_t end = 0;
+};
+
+// The single rail poller writes completion fields before publishing the final event.
+// The posting thread reads them only after a successful drain of every WR in this chain.
+struct ChainTrace {
+    explicit ChainTrace(size_t count) : pending((uint64_t{ 1 } << count) - 1) {}
+
+    void Complete(size_t index, const PollTiming &timing)
+    {
+        const uint64_t bit = uint64_t{ 1 } << index;
+        if (!(pending & bit)) {
+            return;
+        }
+        pending &= ~bit;
+        if (!pending) {
+            poll = timing;
+            notify = TraceNowNs();
+        }
+    }
+
+    uint64_t pending;
+    PollTiming poll;
+    uint64_t notify = 0;
+    uint64_t postBegin = 0;
+    uint64_t postEnd = 0;
+    uint64_t laneAcquire = 0;
+};
+
+struct TraceWindows {
+    struct Window {
+        uint64_t postEnd;
+        uint64_t pollBegin;
+    };
+    static constexpr size_t MAX_WINDOWS = 16;
+    std::array<Window, MAX_WINDOWS> values{};
+    size_t count = 0;
+
+    uint64_t Overlap(const TraceWindows &other) const
+    {
+        size_t a = 0, b = 0;
+        while (a < count && b < other.count) {
+            const auto &left = values[a];
+            const auto &right = other.values[b];
+            const auto end = std::min(left.pollBegin, right.pollBegin);
+            const auto begin = std::max(left.postEnd, right.postEnd);
+            if (left.postEnd != right.postEnd && begin < end) {
+                return end - begin;
+            }
+            if (left.postEnd < right.postEnd) {
+                ++a;
+            } else {
+                ++b;
+            }
+        }
+        return 0;
+    }
+};
+
+struct BatchTrace {
+    TraceWindows intervals;
+    uint64_t chains = 0;
+    uint64_t overlapNs = 0;
+    uint64_t postCallNs = 0;
+    uint64_t postToPollNs = 0;
+    uint64_t pollToNotifyNs = 0;
+    uint64_t notifyToReturnNs = 0;
+    uint64_t readyBacklogNs = 0;
+    uint64_t waitReady = 0;
+    uint64_t waitPending = 0;
+    uint64_t pendingNs = 0;
+    uint64_t earlyCqe = 0;
+    uint64_t creditWaitNs = 0;
+    uint64_t laneAcquireNs = 0;
+
+    void Observe(const ChainTrace &chain, uint64_t waitBegin, uint64_t returned)
+    {
+        if (chain.pending || !chain.postBegin || !chain.poll.begin || chain.postEnd < chain.postBegin
+            || chain.poll.end < chain.postBegin || chain.poll.end < chain.poll.begin || chain.notify < chain.poll.end
+            || returned < chain.notify || waitBegin < chain.postEnd || returned < waitBegin) {
+            return;
+        }
+        ++chains;
+        laneAcquireNs += chain.laneAcquire;
+        postCallNs += chain.postEnd - chain.postBegin;
+        pollToNotifyNs += chain.notify - chain.poll.end;
+        if (chain.postEnd < chain.poll.begin && intervals.count < intervals.values.size()) {
+            intervals.values[intervals.count++] = { chain.postEnd, chain.poll.begin };
+        }
+        if (chain.poll.end > chain.postEnd) {
+            postToPollNs += chain.poll.end - chain.postEnd;
+        } else {
+            ++earlyCqe;
+        }
+        if (chain.notify > waitBegin) {
+            ++waitPending;
+            pendingNs += chain.notify - waitBegin;
+        } else {
+            ++waitReady;
+            readyBacklogNs += waitBegin - chain.notify;
+        }
+        notifyToReturnNs += returned - std::max(chain.notify, waitBegin);
+    }
+};
+
+// Session mutex protected. Compare completed batches in both time orders and never compare siblings.
+class TraceHistory {
+public:
+    void Record(BatchTrace &batch)
+    {
+        for (const auto &prior : recent_) {
+            batch.overlapNs = batch.intervals.Overlap(prior);
+            if (batch.overlapNs) {
+                break;
+            }
+        }
+        recent_[next_] = batch.intervals;
+        next_ = (next_ + 1) % recent_.size();
+    }
+
+private:
+    std::array<TraceWindows, 8> recent_{};
+    size_t next_ = 0;
+};
+}  // namespace urma_read
+}  // namespace datasystem
+#endif
