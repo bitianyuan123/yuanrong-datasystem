@@ -539,6 +539,11 @@
     admitted writes to finish before taking its migration snapshot. This gate is deliberately separate from incoming
     migration admission. Read-only RPCs keep their existing behavior. Worker shutdown always follows the lossless
     topology exit path.
+  - Before allocating shared memory, `MultiCreateImpl` checks logical object capacity (metadata and aggregate padding)
+    and physical pool capacity (jemalloc size class per standalone object or aggregate group). These pool-wide limits
+    do not model per-device FabricMem partitions. Only the oversized-batch NX recheck uses timed read locks to
+    detect concurrent publication before returning `K_NO_SPACE`. Recheck timeouts propagate. Temporary memory
+    pressure still follows the allocation and eviction retry path.
   - Routed Create/MultiCreate requests may carry client-generated allocation UUIDs. The Worker validates each UUID,
     uses it directly as the `shmId`, and reserves it in a short-lived TBB concurrent hash set before allocating memory.
     A completed duplicate returns `K_DUPLICATED`; an in-flight duplicate returns `K_TRY_AGAIN`; neither path allocates a
@@ -673,9 +678,13 @@
 - Mode 4 uses the authenticated Get and one batched lease operation per remote owner.
   With the default snapshot mode each key gets a private zero-padded copy. To export native
   host SHM, set `hisparse_direct_read_partition=true` on B **before** issuing new writes.
-  Eligible indexed objects bypass aggregate allocation. `ReadPartitionLayout` isolates the
-  exact payload on OS pages. The grant requires a matching tenant-qualified key, size, metadata
-  and published version. Ineligible objects fail instead of falling back to a copy.
+  Eligible indexed objects bypass aggregate allocation. `MultiCreate` charges each isolated
+  object its full `ReadPartitionLayout::Plan(...).backing` and its own jemalloc size class.
+  After an NX recheck, recompute aggregate groups from the final miss mask. Cover both
+  cases in `tests/ut/worker/object_cache/worker_oc_service_impl_test.cpp`.
+  `ReadPartitionLayout` isolates the exact payload on OS pages. A grant requires a matching
+  tenant-qualified key, size, metadata and published version. Ineligible objects fail
+  instead of falling back to a copy.
   Keep the backing ShmOwner and ShmGuard until all READ-only segments are revoked.
 - Pre-registration runs on allocation only when `hisparse_direct_read_preregister_bytes` is
   nonzero. The unused reservation budget is separate from the active lease limit. Set
