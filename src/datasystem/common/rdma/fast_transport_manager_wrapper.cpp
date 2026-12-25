@@ -227,13 +227,14 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     urma_read::Endpoint endpoint{ HostPort(peer.host(), peer.port()).ToString(), spans.front().instanceId,
                                     localBase, localSize };
     static const auto chain = GetUint32FromEnv("DS_NATIVE_READ_CHAIN", urma_read::CHAIN);
-    static const auto depth = GetUint32FromEnv("DS_NATIVE_READ_PIPELINE", 1);
+    static const auto adaptive = GetUint32FromEnv("DS_NATIVE_READ_AUTO", 0);
+    static const auto depth = GetUint32FromEnv("DS_NATIVE_READ_PIPELINE", adaptive ? urma_read::MAX_PIPELINE : 1);
     static const auto refill = GetUint32FromEnv("DS_NATIVE_READ_REFILL", 1);
     static const auto groupWait = GetUint32FromEnv("DS_NATIVE_READ_GROUP_WAIT", 1);
     static const auto dstSge = GetUint32FromEnv("DS_NATIVE_READ_DST_SGE", 1);
     static const auto requireRegistered = GetUint32FromEnv("DS_NATIVE_READ_REQUIRE_REGISTERED", 0);
     CHECK_FAIL_RETURN_STATUS(depth && depth <= urma_read::MAX_PIPELINE && groupWait <= 1 && refill <= 1 && dstSge
-                                 && dstSge <= urma_read::MAX_DST_SGE && requireRegistered <= 1,
+                                 && dstSge <= urma_read::MAX_DST_SGE && requireRegistered <= 1 && adaptive <= 1,
                              K_INVALID, "Invalid native READ configuration");
     endpoint.groupWait = groupWait != 0;
     endpoint.requireRegistered = requireRegistered != 0;
@@ -241,12 +242,13 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     static const auto threshold = GetUint64FromEnv("DS_NATIVE_READ_STRIPE_BYTES", urma_read::STRIPE_THRESHOLD);
     CHECK_FAIL_RETURN_STATUS(chain && chain <= urma_read::CHAIN, K_INVALID, "DS_NATIVE_READ_CHAIN must be in [1,32]");
     static urma_read::RailCursor nextRail;
+    urma_read::ReadPressure pressure(adaptive != 0);
     urma_read::Plan plan;
     CHECK_FAIL_RETURN_STATUS(urma_read::Build(spans, destination, capacity, static_cast<uint32_t>(limit), count,
-                                               nextRail.Next(count), plan, threshold),
+                                               nextRail.Next(count), plan, threshold, pressure.Active()),
                              K_INVALID, "Invalid native READ ranges or mixed peer instances");
     // A missing import must be detected before posting any other chain. Only zero-WR failures can refresh.
-    if ((plan.multipleSegments && plan.longest > chain) || (count > 1 && capacity >= threshold)) {
+    if ((plan.multipleSegments && plan.longest > chain) || plan.fanout > 1) {
         bool first = true;
         for (size_t rail = 0; rail < count; ++rail) {
             const auto &list = plan.rails[rail];

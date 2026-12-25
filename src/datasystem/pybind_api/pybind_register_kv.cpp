@@ -309,15 +309,13 @@ struct NativeReadPage {
     }
 };
 
-std::pair<Status, std::vector<std::shared_ptr<NativeReadPage>>> NativeIntervals(
-    ObjectClientImpl &client, const std::string &mode, const std::vector<ByteInterval> &intervals)
+using NativeResult = std::pair<Status, std::vector<std::shared_ptr<NativeReadPage>>>;
+using NativeGroup = std::tuple<std::string, uint64_t, py::tuple>;
+using NativeRange = ReadParam;
+
+NativeResult ReadNativeParams(ObjectClientImpl &client, const std::string &mode, const std::vector<NativeRange> &params)
 {
     TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
-    std::vector<ReadParam> params;
-    params.reserve(intervals.size());
-    for (const auto &[key, offset, size] : intervals) {
-        params.push_back({ key, offset, size });
-    }
     auto window = std::make_shared<object_cache::native_read::Window>();
     auto rc = client.ReadNativeIntervals(mode, params, *window);
     std::vector<std::shared_ptr<NativeReadPage>> pages;
@@ -330,6 +328,91 @@ std::pair<Status, std::vector<std::shared_ptr<NativeReadPage>>> NativeIntervals(
         }
     }
     return { rc, std::move(pages) };
+}
+
+NativeResult NativeIntervals(ObjectClientImpl &client, const std::string &mode,
+                             const std::vector<ByteInterval> &intervals)
+{
+    std::vector<NativeRange> params;
+    params.reserve(intervals.size());
+    for (const auto &[key, offset, size] : intervals) {
+        params.push_back({ key, offset, size });
+    }
+    return ReadNativeParams(client, mode, params);
+}
+
+uint64_t NativeUInt64(PyObject *value)
+{
+    if (!PyLong_CheckExact(value)) {
+        throw py::value_error("Expected a native interval integer");
+    }
+    auto number = PyLong_AsUnsignedLongLong(value);
+    if (number == UINT64_MAX && PyErr_Occurred()) {
+        PyErr_Clear();
+        throw py::value_error("Native interval is outside uint64 range");
+    }
+    return number;
+}
+
+NativeResult NativeGroups(ObjectClientImpl &client, const std::string &mode, const std::vector<NativeGroup> &groups)
+{
+    constexpr size_t maxCount = 10000;
+    constexpr uint64_t maxBytes = 64 * 1024 * 1024;
+    size_t count = 0;
+    for (const auto &group : groups) {
+        const auto n = std::get<2>(group).size();
+        if (n == 0 || n > 256 || n > maxCount - count) {
+            throw py::value_error("Invalid native interval count");
+        }
+        count += n;
+    }
+    std::vector<NativeRange> params;
+    params.reserve(count);
+    struct GroupBounds {
+        size_t endIndex;
+        uint64_t bytes;
+    };
+    std::vector<GroupBounds> bounds;
+    bounds.reserve(groups.size());
+    uint64_t total = 0;
+    for (const auto &group : groups) {
+        const auto start = total;
+        const auto limit = std::get<1>(group);
+        uint64_t end = 0;
+        for (py::handle range : std::get<2>(group)) {
+            if (!PyTuple_CheckExact(range.ptr()) || PyTuple_GET_SIZE(range.ptr()) != 2) {
+                throw py::value_error("Expected a native (offset, length) tuple");
+            }
+            const auto offset = NativeUInt64(PyTuple_GET_ITEM(range.ptr(), 0));
+            const auto size = NativeUInt64(PyTuple_GET_ITEM(range.ptr(), 1));
+            if (offset < end || offset > limit || size == 0 || size > limit - offset || size > maxBytes - total) {
+                throw py::value_error("Invalid native interval order, bounds or byte budget");
+            }
+            total += size;
+            end = offset + size;
+            params.push_back({ {}, offset, size });
+        }
+        bounds.push_back({ params.size(), total - start });
+    }
+    py::gil_scoped_release release;
+    size_t pos = 0;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        while (pos < bounds[i].endIndex) {
+            params[pos++].key = std::get<0>(groups[i]);
+        }
+    }
+    auto result = ReadNativeParams(client, mode, params);
+    if (result.first.IsOk()) {
+        if (result.second.size() != bounds.size()) {
+            throw std::runtime_error("Unexpected native group count");
+        }
+        for (size_t i = 0; i < bounds.size(); ++i) {
+            if (result.second[i]->size != bounds[i].bytes) {
+                throw std::runtime_error("Incomplete native interval group");
+            }
+        }
+    }
+    return result;
 }
 
 template <bool packed>
@@ -644,6 +727,7 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
              })
         .def("ReadIntervals", &ReadIntervals<false>, py::call_guard<py::gil_scoped_release>())
         .def("ReadNativeIntervals", &NativeIntervals, py::call_guard<py::gil_scoped_release>())
+        .def("ReadNativeGroups", &NativeGroups)
         .def("PrepareNativeReads", &ObjectClientImpl::PrepareNativeReads, py::call_guard<py::gil_scoped_release>())
         .def("ReleaseNativeGrants", &ObjectClientImpl::ReleaseNativeGrants, py::arg("group"),
              py::arg("keys") = std::vector<std::string>{}, py::call_guard<py::gil_scoped_release>())

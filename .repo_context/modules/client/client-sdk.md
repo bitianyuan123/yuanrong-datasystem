@@ -327,3 +327,15 @@
   finishes before request guards and window reservations are released. The root drains the pool.
 - See NativeParallelTest and NativeReadSessionTest. Roll back by draining requests, removing the
   Python sharding setting and restarting the private client and proxy with concurrency one.
+
+### Single-caller sparse READ
+
+- A forward batch is normally issued on one host thread. Keep Python sharding at zero for this
+  case. Sparse plans with canonical intervals use KVClient.native_read_groups when supported
+  unless HISPARSE_NATIVE_READ_GROUPS=0. Full object reads keep native_read_intervals.
+- The SDK verifies each slice before translating offsets. The binding validates ordered spans,
+  releases the GIL for native work, and retains one view per physical key. A missing ABI can
+  select the legacy path before submission. Never retry an issued failure through another path.
+- DS_NATIVE_READ_AUTO controls native chain scheduling on the actual issuer. Examine auto_depth_1
+  through auto_depth_4 and peak_chains separately from session peak_inflight. Test NativeGroupsTest,
+  TestReadIntervalBatches and NativeReadSessionTest.

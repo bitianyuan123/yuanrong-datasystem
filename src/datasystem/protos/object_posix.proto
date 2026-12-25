@@ -211,6 +211,18 @@ message NativeReadReplyPb {
   uint64 post_ns = 15;
   uint64 wait_ns = 16;
   uint64 sequence = 17;
+  uint64 auto_batches = 18;
+  uint64 auto_pipelined = 19;
+  uint64 auto_striped = 20;
+  uint64 peak_chains = 21;
+  uint64 peak_active_reads = 22;
+  uint64 credit_stalls = 23;
+  uint64 auto_depth_1 = 24;
+  uint64 auto_depth_2 = 25;
+  uint64 auto_depth_3 = 26;
+  uint64 auto_depth_4 = 27;
+  uint32 pipeline_cap = 28;
+  uint32 chain_limit = 29;
 }
 
 message GetReqPb {

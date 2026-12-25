@@ -47,6 +47,174 @@ struct Result {
     bool IsError() const { return !ok; }
 };
 
+NativeReadStats RunReadPlan(const Plan &plan, size_t ceiling = MAX_PIPELINE, size_t sge = 1)
+{
+    NativeReadStats stats;
+    size_t pending = 0;
+    size_t peak = 0;
+    auto post = [&](size_t, const Piece *list, size_t n, Submitted &out) {
+        ++stats.posts;
+        peak = std::max(peak, ++pending);
+        for (size_t i = 0; i < n;) {
+            i += ScatterCount(list + i, n - i, sge, UINT32_MAX);
+            ++out.count;
+        }
+        out.dstSges = n;
+        for (size_t i = 0; i < n; ++i) {
+            out.bytes += list[i].size;
+        }
+        return Result{};
+    };
+    auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+        EXPECT_GT(pending, 0u);
+        --pending;
+        completed += out.count;
+        return Result{};
+    };
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, CHAIN, ceiling).IsOk());
+    EXPECT_EQ(pending, 0u);
+    EXPECT_EQ(stats.peakChains, peak);
+    EXPECT_TRUE(stats.drained);
+    return stats;
+}
+
+TEST(NativeReadPlan, AutoUsesCompactedMissCountAndActualPayload)
+{
+    for (size_t chains = 1; chains <= MAX_PIPELINE; ++chains) {
+        std::vector<Span> spans;
+        for (size_t i = 0; i < chains * CHAIN; ++i) {
+            spans.push_back({ {}, i * 3, 1 });
+            spans.push_back({ {}, i * 3 + 1, 1 });
+        }
+        Plan plan;
+        ASSERT_TRUE(Build(spans, 5000, 1 << 20, UINT32_MAX, 4, 3, plan, STRIPE_THRESHOLD, 1));
+        ASSERT_EQ(plan.rails[3].size(), chains * CHAIN);
+        auto stats = RunReadPlan(plan);
+        EXPECT_EQ(stats.autoBatches, 1u);
+        EXPECT_EQ(stats.autoPipelined, chains > 1);
+        EXPECT_EQ(stats.autoStriped, 0u);
+        EXPECT_EQ(stats.selectedDepth, chains);
+        EXPECT_EQ(stats.peakChains, chains);
+        EXPECT_EQ(stats.posts, chains);
+        EXPECT_EQ(stats.bytes, spans.size());
+        EXPECT_EQ(stats.wrs, chains * CHAIN);
+        EXPECT_EQ(RunReadPlan(plan, 1).peakChains, 1u);
+    }
+}
+
+TEST(NativeReadPlan, AutoKeepsShortRowsWholeAcrossRotatingRails)
+{
+    std::vector<Span> spans;
+    for (size_t i = 0; i < 33; ++i) {
+        spans.push_back({ {}, i * 1024, 576 });
+    }
+    Plan plan;
+    ASSERT_TRUE(Build(spans, 5000, 33 * 576, UINT32_MAX, 4, 3, plan, STRIPE_THRESHOLD, 1));
+    ASSERT_EQ(plan.rails[3].size(), 17u);
+    ASSERT_EQ(plan.rails[0].size(), 16u);
+    for (const auto &rail : plan.rails) {
+        for (const auto &piece : rail) {
+            ASSERT_EQ(piece.size, 576u);
+            EXPECT_EQ(piece.source, 1032 + (piece.destination - 5000) / 576 * 1024);
+        }
+    }
+    auto stats = RunReadPlan(plan);
+    EXPECT_EQ(stats.autoStriped, 1u);
+    EXPECT_EQ(stats.selectedDepth, 1u);
+    EXPECT_EQ(stats.peakChains, 2u);
+    EXPECT_EQ(stats.wrs, 33u);
+    EXPECT_EQ(stats.bytes, 33 * 576u);
+    Plan fixed;
+    ASSERT_TRUE(Build(spans, 5000, 33 * 576, UINT32_MAX, 4, 3, fixed));
+    auto baseline = RunReadPlan(fixed);
+    EXPECT_EQ(baseline.autoBatches, 0u);
+    EXPECT_EQ(baseline.rails, 4u);
+    EXPECT_EQ(baseline.wrs, 36u);
+    EXPECT_EQ(baseline.bytes, stats.bytes);
+}
+
+TEST(NativeReadPlan, AutoPartitionsIrregularRangesWithoutReadingGapsOrOverwriting)
+{
+    std::vector<Span> spans;
+    std::vector<uint64_t> source;
+    for (size_t i = 0; i < 97; ++i) {
+        size_t bytes = 1 + (i * 37) % 53;
+        size_t offset = ((i * 11) % 97) * 73;
+        spans.push_back({ {}, offset, bytes });
+        for (size_t j = 0; j < bytes; ++j) {
+            source.push_back(1032 + offset + j);
+        }
+    }
+    for (size_t ports = 1; ports <= MAX_PACKED_RAILS; ++ports) {
+        for (uint64_t threshold : { 0, 1, 1024, 2048, 4096 }) {
+            Plan plan;
+            ASSERT_TRUE(Build(spans, 9000, source.size(), 31, ports, ports - 1, plan, threshold, 2));
+            std::vector<uint64_t> actual(source.size());
+            for (const auto &rail : plan.rails) {
+                for (const auto &piece : rail) {
+                    ASSERT_LE(piece.size, 31u);
+                    for (size_t j = 0; j < piece.size; ++j) {
+                        auto &item = actual.at(piece.destination - 9000 + j);
+                        ASSERT_EQ(item, 0u);
+                        item = piece.source + j;
+                    }
+                }
+            }
+            EXPECT_EQ(actual, source);
+        }
+    }
+}
+
+TEST(NativeReadPlan, AutoStopsAndDrainsAfterPartialFirstPost)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 900, 256, 1));
+    plan.activeReads = 1;
+    NativeReadStats stats;
+    auto post = [&](size_t, const Piece *, size_t, Submitted &out) {
+        ++stats.posts;
+        out.count = 3;
+        return Result{ false };
+    };
+    auto wait = [](size_t, const Submitted &out, uint64_t &completed) {
+        completed += out.count;
+        return Result{};
+    };
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, CHAIN, MAX_PIPELINE).IsError());
+    EXPECT_EQ(stats.posts, 1u);
+    EXPECT_EQ(stats.autoPipelined, 0u);
+    EXPECT_EQ(stats.completed, 3u);
+    EXPECT_TRUE(stats.drained);
+}
+
+TEST(NativeReadPlan, AutoSharesOutstandingWrBudgetAfterScatterAndReleasesDemand)
+{
+    ReadPressure disabled(false);
+    EXPECT_EQ(disabled.Active(), 0u);
+    {
+        ReadPressure first(true);
+        EXPECT_EQ(first.Active(), 1u);
+        auto second = std::async(std::launch::async, [] { return ReadPressure(true).Active(); });
+        EXPECT_EQ(second.get(), 2u);
+    }
+    EXPECT_EQ(ReadPressure(true).Active(), 1u);
+    Plan plan;
+    for (size_t i = 0; i < CHAIN * MAX_PIPELINE; ++i) {
+        ASSERT_TRUE(plan.Add(0, 100, 100 + i, 500 + 2 * i, 1, UINT32_MAX));
+    }
+    plan.activeReads = 2;
+    auto single = RunReadPlan(plan);
+    EXPECT_EQ(single.selectedDepth, 2u);
+    EXPECT_EQ(single.peakChains, 2u);
+    auto packed = RunReadPlan(plan, MAX_PIPELINE, 2);
+    EXPECT_EQ(packed.selectedDepth, MAX_PIPELINE);
+    EXPECT_EQ(packed.peakChains, MAX_PIPELINE);
+    EXPECT_EQ(packed.wrs * 2, single.wrs);
+    EXPECT_EQ(packed.bytes, single.bytes);
+    plan.activeReads = 16;
+    EXPECT_EQ(RunReadPlan(plan).selectedDepth, 1u);
+}
+
 TEST(NativeReadPlan, CompactAndFoldButNeverBridgeGaps)
 {
     std::vector<Span> spans{ { {}, 100, 8 }, { {}, 108, 16 }, { {}, 125, 7 }, { {}, 128, 3 } };

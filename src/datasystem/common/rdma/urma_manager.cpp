@@ -1544,11 +1544,14 @@ struct ReadWork {
     {
         std::array<urma_read::Piece, urma_read::CHAIN> sorted;
         if (dstSgeLimit > 1 && count > 1) {
-            std::copy_n(pieces, count, sorted.begin());
-            std::sort(sorted.begin(), sorted.begin() + count, [](const auto &a, const auto &b) {
+            auto bySource = [](const auto &a, const auto &b) {
                 return a.segment == b.segment ? a.source < b.source : a.segment < b.segment;
-            });
-            pieces = sorted.data();
+            };
+            if (!std::is_sorted(pieces, pieces + count, bySource)) {
+                std::copy_n(pieces, count, sorted.begin());
+                std::sort(sorted.begin(), sorted.begin() + count, bySource);
+                pieces = sorted.data();
+            }
         }
         UrmaRemoteSegmentMap::const_accessor current;
         urma_target_seg_t *remote = nullptr;

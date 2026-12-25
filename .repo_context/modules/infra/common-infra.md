@@ -113,7 +113,13 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     batch immediately. `common/rdma/native_read_plan.h` limits each rail to `DS_NATIVE_READ_PIPELINE` chains.
     With depth above one, `DS_NATIVE_READ_REFILL=1` (default) replenishes a free slot without a whole-wave
     barrier. Set it to `0` before process start for comparison. Errors stop new posts and drain accepted prefixes.
-    Multi-rail starts rotate across threads. The single-rail path avoids the shared counter.
+    Multi-rail starts rotate across threads. A single rail bypasses the rotation counter.
+  - `DS_NATIVE_READ_AUTO=1` uses the payload and stripe threshold to size rail fanout and preserves short
+    range boundaries when possible. After the first posts it caps per-rail depth by the remaining chain demand,
+    packed WR counts and simultaneously active AUTO calls in this process. The relaxed caller counter does not
+    grant WR credits. The pipeline setting is then a ceiling (default 4). Fixed mode remains the default
+    with depth 1. Configure the issuing client or proxy worker before its first READ. Peak chains count
+    posted chains awaiting reclamation across rails, including completions not yet observed by the caller.
   - B089 has one shared send Jetty per peer. Native READ reserves at most 192 of its 256 WRs after SGE
     coalescing. On pressure, callers drain their own oldest chain before waiting outside map locks.
     Unconfirmed completions keep their credits until Jetty replacement. Check sampled

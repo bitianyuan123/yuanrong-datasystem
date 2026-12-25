@@ -194,6 +194,44 @@ inline size_t ReadConcurrency(uint64_t requested)
     return requested == 2 || requested == 4 || requested == MAX_CONCURRENT_READS ? requested : 1;
 }
 
+inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &reply)
+{
+    reply.set_peak_chains(stats.peakChains);
+    reply.set_pipeline_cap(stats.pipelineCap);
+    reply.set_chain_limit(stats.chainLimit);
+    reply.set_credit_stalls(stats.creditStalls);
+    if (stats.autoBatches == 0) {
+        return;
+    }
+    reply.set_auto_batches(stats.autoBatches);
+    reply.set_auto_pipelined(stats.autoPipelined);
+    reply.set_auto_striped(stats.autoStriped);
+    reply.set_peak_active_reads(stats.activeReads);
+    reply.set_auto_depth_1(stats.selectedDepth == 1);
+    reply.set_auto_depth_2(stats.selectedDepth == 2);
+    reply.set_auto_depth_3(stats.selectedDepth == 3);
+    reply.set_auto_depth_4(stats.selectedDepth == 4);
+}
+
+inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &total)
+{
+    total.set_peak_chains(std::max(total.peak_chains(), part.peak_chains()));
+    total.set_pipeline_cap(part.pipeline_cap());
+    total.set_chain_limit(part.chain_limit());
+    total.set_credit_stalls(total.credit_stalls() + part.credit_stalls());
+    if (part.auto_batches() == 0) {
+        return;
+    }
+    total.set_peak_active_reads(std::max(total.peak_active_reads(), part.peak_active_reads()));
+    total.set_auto_batches(total.auto_batches() + part.auto_batches());
+    total.set_auto_pipelined(total.auto_pipelined() + part.auto_pipelined());
+    total.set_auto_striped(total.auto_striped() + part.auto_striped());
+    total.set_auto_depth_1(total.auto_depth_1() + part.auto_depth_1());
+    total.set_auto_depth_2(total.auto_depth_2() + part.auto_depth_2());
+    total.set_auto_depth_3(total.auto_depth_3() + part.auto_depth_3());
+    total.set_auto_depth_4(total.auto_depth_4() + part.auto_depth_4());
+}
+
 struct Session {
     std::mutex mutex;
     std::condition_variable ready;
@@ -375,6 +413,20 @@ struct Session {
         counters["dst_sges"] += stats.dst_sges();
         counters["post_ns"] += stats.post_ns();
         counters["wait_ns"] += stats.wait_ns();
+        counters["peak_chains"] = std::max(counters["peak_chains"], stats.peak_chains());
+        counters["credit_stalls"] += stats.credit_stalls();
+        counters["pipeline_cap"] = stats.pipeline_cap();
+        counters["chain_limit"] = stats.chain_limit();
+        if (stats.auto_batches()) {
+            counters["peak_active_reads"] = std::max(counters["peak_active_reads"], stats.peak_active_reads());
+            counters["auto_batches"] += stats.auto_batches();
+            counters["auto_pipelined"] += stats.auto_pipelined();
+            counters["auto_striped"] += stats.auto_striped();
+            counters["auto_depth_1"] += stats.auto_depth_1();
+            counters["auto_depth_2"] += stats.auto_depth_2();
+            counters["auto_depth_3"] += stats.auto_depth_3();
+            counters["auto_depth_4"] += stats.auto_depth_4();
+        }
         ++counters["batches"];
     }
 };
@@ -530,6 +582,7 @@ Status Execute(Session &state, const Ranges &ranges, Key key, Offset offset, Len
     reply.set_dst_sges(stats.dstSges);
     reply.set_post_ns(stats.postNs);
     reply.set_wait_ns(stats.waitNs);
+    RecordSchedule(stats, reply);
     reply.set_bytes(total);
     reply.set_wrs(stats.wrs);
     reply.set_posts(stats.posts);

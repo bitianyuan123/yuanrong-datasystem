@@ -149,15 +149,17 @@ class _IntervalBuffers(list):
     native_calls = 0
 
 
-class _IntervalSlice(ReadOnlyBuffer):
+class _NativeGroupBuffer(ReadOnlyBuffer):
+    def _check_buffer(self):
+        if not isinstance(self._state_val_buffer, getattr(ds, "NativeReadPage", ())):
+            super()._check_buffer()
+
+
+class _IntervalSlice(_NativeGroupBuffer):
     def __init__(self, buffer, start, size):
         super().__init__(buffer)
         self.start = start
         self.end = start + size
-
-    def _check_buffer(self):
-        if not isinstance(self._state_val_buffer, getattr(ds, "NativeReadPage", ())):
-            super()._check_buffer()
 
     def immutable_data(self, with_latch=False, timeout_sec=60):
         view = super().immutable_data(with_latch, timeout_sec)
@@ -747,14 +749,49 @@ class KVClient:
         return all(callable(getattr(self._client, name, None)) for name in
                    ("ReadNativeIntervals", "NativeReadStats", "ReleaseNativeReads"))
 
-    def native_read_intervals(self, mode: str, intervals, *, trusted=False) -> List[ReadOnlyBuffer]:
-        """Require a native worker or trusted client READ. Never retry using ordinary Get."""
+    def supports_native_read_groups(self) -> bool:
+        """Check whether this binding accepts pre-grouped immutable interval plans."""
+        return self.supports_native_reads() and callable(getattr(self._client, "ReadNativeGroups", None))
+
+    def _check_native_mode(self, mode, trusted):
         if mode not in ("worker", "client") or type(trusted) is not bool:
             raise ValueError("Expected native read mode worker or client and a boolean trust setting")
         if mode == "client" and not trusted:
             raise ValueError("Client READ requires explicit trust")
         if not self.supports_native_reads():
             raise RuntimeError("Native READ is unavailable in these bindings")
+
+    def native_read_groups(self, mode: str, groups, *, trusted=False) -> List[ReadOnlyBuffer]:
+        """Read ordered (key, tuple of (offset, length)) groups. Each key owns one compact view."""
+        self._check_native_mode(mode, trusted)
+        read = getattr(self._client, "ReadNativeGroups", None)
+        if not callable(read):
+            raise RuntimeError("Grouped native READ is unavailable in these bindings")
+        seen = set()
+        batch = []
+        count = 0
+        for key, ranges in groups:
+            match = _PACKED_MEMORY_KEY.fullmatch(key) if type(key) is str else None
+            if not match or key in seen or type(ranges) is not tuple or not 0 < len(ranges) <= 256:
+                raise ValueError("Expected unique native object keys with 1 to 256 ordered intervals")
+            length = int(match.group(1))
+            count += len(ranges)
+            if length >= 1 << 64 or count > 10000:
+                raise ValueError("Invalid native object size or too many read intervals")
+            seen.add(key)
+            batch.append((key, length, ranges))
+        if not batch:
+            return []
+        status, buffers = read(mode, batch)
+        if status.is_error():
+            raise RuntimeError(status.to_string())
+        if len(buffers) != len(batch) or any(buffer is None for buffer in buffers):
+            raise RuntimeError("Missing native interval group")
+        return [_NativeGroupBuffer(buffer) for buffer in buffers]
+
+    def native_read_intervals(self, mode: str, intervals, *, trusted=False) -> List[ReadOnlyBuffer]:
+        """Require a native worker or trusted client READ. Never retry using ordinary Get."""
+        self._check_native_mode(mode, trusted)
         groups = {}
         for index, (key, offset, size) in enumerate(intervals):
             if (not isinstance(key, str) or type(offset) is not int or type(size) is not int

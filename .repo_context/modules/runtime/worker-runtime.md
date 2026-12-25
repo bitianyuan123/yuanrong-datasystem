@@ -212,3 +212,12 @@
   control operation or detach fences older reads. Unknown DMA completion quarantines every
   affected destination and prevents grant retirement. Use NativeReadSessionTest for ordering,
   pressure, failed completion and control-plane drain regression.
+
+### Adaptive proxy READ
+
+- For mode worker, configure DS_NATIVE_READ_AUTO and DS_NATIVE_READ_PIPELINE in the A Worker
+  before its first READ. The client cannot change the worker policy at runtime. ReadNativeWindow
+  preserves peer boundaries and aggregates scheduling counters in GetRspPb.native_read.
+- Depth counts apply per physical peer invocation. Peaks are maxima, not additive. pipeline_cap
+  and chain_limit identify the issuer's settings. Legacy replies have zero diagnostics. The same
+  lease, session fencing, CQ drain and SHM ownership rules apply to all policies.

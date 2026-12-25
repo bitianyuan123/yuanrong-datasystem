@@ -198,6 +198,73 @@ class TestReadIntervalBatches(unittest.TestCase):
         self.assertEqual(native.call_count, 2)
         self.client._client.GetReadOnlyBuffers.assert_not_called()
 
+    def test_grouped_native_read_preserves_order_and_page_owner(self):
+        keys = [self.indexed_key().replace(".data2.", ".data4."), self.indexed_key("b").replace(".data2.", ".data3.")]
+        ranges = ((1, 2), (8, 2))
+        groups = [(keys[0], ranges), (keys[1], ((0, 1),))]
+        native = self.client._client.ReadNativeGroups
+        self.assertTrue(self.client.supports_native_read_groups())
+        payload = b"bcij"
+        page = Mock(spec=getattr(ds, "NativeReadPage", ds.StateValueBuffer))
+        page.ImmutableData.return_value = memoryview(payload)
+        page.GetSize.return_value = len(payload)
+        native.return_value = self.status, [page, self.native_buffer(b"A")]
+        for mode in ("worker", "client"):
+            owners = self.client.native_read_groups(mode, iter(groups), trusted=mode == "client")
+            native.assert_called_with(mode, [(key, 16, spans) for key, spans in groups])
+            self.assertIs(native.call_args[0][1][0][2], ranges)
+            first, second = [owner.immutable_data() for owner in owners]
+            self.assertTrue(first.readonly)
+            self.assertIs(first.obj, payload)
+            self.assertEqual((bytes(first), bytes(second)), (payload, b"A"))
+        self.assertEqual(self.client.native_read_groups("worker", []), [])
+        self.assertEqual(native.call_count, 2)
+        self.client._client.ReadNativeIntervals.assert_not_called()
+        self.client._client.GetReadOnlyBuffers.assert_not_called()
+
+    def test_grouped_native_read_rejects_invalid_plans_and_never_retries(self):
+        key = self.indexed_key()
+        ranges = ((0, 1),)
+        good = [(key, ranges)]
+        native = self.client._client.ReadNativeGroups
+        for invalid in (good * 2, [("foreign", ranges)], [(self.indexed_key(size=1 << 64), ranges)],
+                        [(key, ())], [(key, ranges * 257)], [(key, list(ranges))]):
+            with self.assertRaises(ValueError):
+                self.client.native_read_groups("worker", invalid)
+        for mode, trusted in (("client", False), ("client", 1), ("other", False)):
+            with self.assertRaises(ValueError):
+                self.client.native_read_groups(mode, good, trusted=trusted)
+        native.assert_not_called()
+        for response in ([], [None], [None, None]):
+            native.return_value = self.status, response
+            with self.assertRaises(RuntimeError):
+                self.client.native_read_groups("worker", good)
+        self.status.is_error.return_value = True
+        self.status.to_string.return_value = "revoked"
+        with self.assertRaisesRegex(RuntimeError, "revoked"):
+            self.client.native_read_groups("worker", good)
+        self.client._client.ReadNativeGroups = None
+        self.assertFalse(self.client.supports_native_read_groups())
+        self.assertTrue(self.client.supports_native_reads())
+        with self.assertRaises(RuntimeError):
+            self.client.native_read_groups("worker", good)
+        self.client._client.ReadNativeIntervals.assert_not_called()
+        self.client._client.GetReadOnlyBuffers.assert_not_called()
+
+    @unittest.skipUnless(isinstance(ds.KVClient, type) and hasattr(ds.KVClient, "ReadNativeGroups"),
+                         "requires the grouped native binding")
+    def test_native_group_bounds_checked_before_uninitialized_client_io(self):
+        client = KVClient("127.0.0.1", 12345)
+        key = self.indexed_key()
+        for bad in (((15, 2),), ((1, 1), (0, 1)), ((2, 2), (3, 1)), ((-1, 1),), ((1, 0),),
+                    ((True, 1),), ((1, False),), ((1 << 64, 1),), ((1,),), ([0, 1],)):
+            with self.assertRaises(ValueError):
+                client.native_read_groups("worker", [(key, bad)])
+        limit = 64 * 1024 * 1024
+        with self.assertRaises(ValueError):
+            client.native_read_groups("client", [(self.indexed_key(size=limit), ((0, limit),)),
+                                                 (self.indexed_key("b"), ((0, 1),))], trusted=True)
+
     def test_native_read_route_keeps_compact_group_and_never_issues_get(self):
         key, key2 = self.indexed_key(), self.indexed_key("b").replace(".data2.", ".data3.")
         batch = [(key, 1, 2), (key2, 0, 1), (key, 8, 2)]

@@ -367,14 +367,17 @@ def _merge_intervals(intervals):
 def _requested_intervals(ref, ranges):
     intervals = []
     for start, length in ranges:
-        if any(isinstance(n, bool) or not isinstance(n, Integral) for n in (start, length)):
-            raise ValueError("expected integer byte range")
-        start, length = int(start), int(length)
+        if type(start) is not int or type(length) is not int:
+            if any(isinstance(n, bool) or not isinstance(n, Integral) for n in (start, length)):
+                raise ValueError("expected integer byte range")
+            start, length = int(start), int(length)
         if start < 0 or length < 1 or start + length > ref.size:
             raise ValueError("sparse range outside object")
         intervals.append((start, start + length))
     if not intervals:
         raise ValueError("empty sparse read")
+    if len(intervals) == 1:
+        return intervals
     intervals.sort()
     return _merge_intervals(intervals)
 
@@ -495,14 +498,14 @@ def _packed_rounds(plans, batches, singletons=False):
     return interleaved, order
 
 
-def _compact_read(plan, buffers, index, stats):
+def _compact_read(plan, buffers, index, stats, grouped=False):
     if len(plan.ranges) == 1:
         buffer = buffers[index]
         return buffer, _verified_part(plan.ref, buffer, *plan.ranges[0])
     packed = getattr(buffers, "compact_view", None)
-    if callable(packed):
-        owner = packed(index, len(plan.ranges))
-        view = memoryview(owner).cast("B").toreadonly()
+    if grouped or callable(packed):
+        owner = buffers[index] if grouped else packed(index, len(plan.ranges))
+        view = (owner.immutable_data() if grouped else memoryview(owner)).cast("B").toreadonly()
         try:
             if view.nbytes != plan.size:
                 raise ValueError("wrong packed sparse size")
@@ -658,11 +661,11 @@ def _slice_reads(store, entries, scoped):
             scope = store
         scope._check_ref(ref)
         parent = _physical(ref)
+        spans = _requested_intervals(ref, ranges)
         if parent is ref:
             order.append((len(plans), 0, ref.size))
-            plans.append((scope, parent, ranges))
+            plans.append((scope, parent, spans))
             continue
-        spans = _requested_intervals(ref, ranges)
         bucket = groups.setdefault((scope, parent), [])
         for index, offsets in bucket:
             if ref.offset not in offsets or offsets[ref.offset] == (ref.size, spans):
@@ -673,8 +676,14 @@ def _slice_reads(store, entries, scoped):
             bucket.append((index, offsets))
         if ref.offset not in offsets:
             offsets[ref.offset] = (ref.size, spans)
-            plans[index][2].extend((ref.offset + a, b - a) for a, b in spans)
+            plans[index][2].extend((ref.offset + a, ref.offset + b) for a, b in spans)
         order.append((index, ref.offset, ref.size))
+    # Only translate checked half-open page intervals. Reassemble by physical address once per parent.
+    for bucket in groups.values():
+        for index, _ in bucket:
+            scope, parent, spans = plans[index]
+            spans.sort()
+            plans[index] = (scope, parent, _merge_intervals(spans))
     leases, stats = store._acquire_sparse_reads(plans, scoped=True, physical=True)
     result = []
     with ExitStack() as cleanup:
@@ -1775,6 +1784,14 @@ class HiSparseStore:
         if reorder not in ("0", "1"):
             raise ValueError("HISPARSE_PACKED_REORDER must be 0 or 1")
         self._packed_reorder = reorder == "1"
+        self._native_groups = None
+        if self._native_reader is not None:
+            groups = os.getenv("HISPARSE_NATIVE_READ_GROUPS", "1")
+            if groups not in ("0", "1"):
+                raise ValueError("HISPARSE_NATIVE_READ_GROUPS must be 0 or 1")
+            supports = getattr(self._native_reader, "supports_native_read_groups", None)
+            if groups == "1" and callable(supports) and supports() is True:
+                self._native_groups = self._native_reader.native_read_groups
         self._packed_singletons = getattr(self._reader, "packed_singletons", False) is True
         if self._native_reader is not None:
             self._packed_singletons = self._ds_packed = True
@@ -2739,8 +2756,8 @@ class HiSparseStore:
             return max(size for _, _, size in _packed_fragments(ranges))
         return 0
 
-    def _read_plan(self, ref, ranges, supported, stats):
-        requested = _requested_intervals(ref, ranges)
+    def _read_plan(self, ref, ranges, supported, stats, *, physical=False):
+        requested = ranges if physical else _requested_intervals(ref, ranges)
         selected = sum(end - start for start, end in requested)
         stats["sparse_selected_bytes"] += selected
         if selected == ref.size:
@@ -2804,7 +2821,7 @@ class HiSparseStore:
             cached = shared.get(key)
             if cached is None:
                 prior = stats["sparse_selected_bytes"]
-                plan = scope._read_plan(ref, ranges, supported, stats)
+                plan = scope._read_plan(ref, ranges, supported, stats, physical=physical)
                 if key and isinstance(plan, _SparsePlan):
                     shared[key] = (ranges, plan, stats["sparse_selected_bytes"] - prior)
             else:
@@ -2904,32 +2921,54 @@ class HiSparseStore:
         return packed, memoryview(packed).toreadonly()
 
     def _read_interval_batch(self, plans, stats, packed):
-        requests = [(p.ref.key, start, length) for p in plans for start, length in p.ranges]
+        grouped = self._native_groups is not None
         start = perf_counter_ns()
-        buffers = (self._native_batch(requests) if self._native_reader is not None
-                   else self._reader.read_intervals(requests))
-        fetched = perf_counter_ns()
-        if packed and not callable(getattr(buffers, "compact_view", None)):
-            raise RuntimeError("missing packed interval view")
-        calls = getattr(buffers, "native_calls", None if self._ds_packed else 1)
-        keys = len(plans) if self._ds_packed else getattr(buffers, "native_keys", len(requests))
-        max_calls = 1 if self._ds_packed else len(requests)
-        if (len(buffers) != len(requests) or type(calls) is not int or not 1 <= calls <= max_calls
-                or type(keys) is not int or not calls <= keys <= len(requests)):
-            raise RuntimeError("incomplete interval response or invalid native batch count")
+        if grouped:
+            mode = self.native_read_mode
+            groups = [(p.ref.key, p.ranges) for p in plans]
+            try:
+                buffers = self._native_groups(mode, groups, trusted=self._native_read_trusted)
+                if len(buffers) != len(plans):
+                    raise RuntimeError("incomplete native group response")
+            except BaseException:
+                if self._profile:
+                    self._profile.add(**{f"read_native_{mode}_failures": 1})
+                raise
+            calls, keys = 1, len(plans)
+            if self._profile:
+                nranges = sum(len(p.ranges) for p in plans)
+                self._profile.add(read_native_group_calls=1, read_native_group_keys=keys,
+                                  read_native_group_ranges=nranges, **{
+                                      f"read_native_{mode}_calls": 1, f"read_native_{mode}_ranges": nranges,
+                                      f"read_native_{mode}_bytes": sum(p.size for p in plans)})
+            fetched = perf_counter_ns()
+        else:
+            requests = [(p.ref.key, start, length) for p in plans for start, length in p.ranges]
+            nranges = len(requests)
+            buffers = (self._native_batch(requests) if self._native_reader is not None
+                       else self._reader.read_intervals(requests))
+            fetched = perf_counter_ns()
+            if packed and not callable(getattr(buffers, "compact_view", None)):
+                raise RuntimeError("missing packed interval view")
+            calls = getattr(buffers, "native_calls", None if self._ds_packed else 1)
+            keys = len(plans) if self._ds_packed else getattr(buffers, "native_keys", nranges)
+            max_calls = 1 if self._ds_packed else nranges
+            if (len(buffers) != nranges or type(calls) is not int or not 1 <= calls <= max_calls
+                    or type(keys) is not int or not calls <= keys <= nranges):
+                raise RuntimeError("incomplete interval response or invalid native batch count")
         prior_copy = stats["sparse_copy_ns"]
         results = []
         index = size = count = exact = 0
         for plan in plans:
             try:
-                results.append(_compact_read(plan, buffers, index, stats))
+                results.append(_compact_read(plan, buffers, index, stats, grouped))
                 size += plan.size
                 if not plan.ref.chunk_bytes:
                     exact += plan.size
                 count += 1
             except Exception as exc:
                 results.append(exc.with_traceback(None))
-            index += len(plan.ranges)
+            index += 1 if grouped else len(plan.ranges)
         checked = perf_counter_ns() - fetched - (stats["sparse_copy_ns"] - prior_copy)
         stats["native_calls"] += calls
         stats["native_keys"] += keys
@@ -2939,7 +2978,7 @@ class HiSparseStore:
         stats["verified_bytes"] += size - exact
         stats["checksum_ns"] += checked
         if self._profile:
-            if self._packed_singletons and len(requests) == len(plans):
+            if self._packed_singletons and nranges == len(plans):
                 self._profile.add(read_packed_singleton_calls=calls, read_packed_singleton_keys=keys)
             self._profile.add(read_native_calls=calls, read_native_keys=keys, read_native_ns=fetched - start,
                               materializations=count, materialized_bytes=size, read_checksum_ns=checked,
@@ -3310,6 +3349,7 @@ class _PrivateStore(HiSparseStore):
         self._grant_members = {}
         self._native_nx_batch = parent._native_nx_batch
         self._packed_reorder = parent._packed_reorder
+        self._native_groups = parent._native_groups
         self._parent = parent
         self._source_scope = scope
         self._sealed_ticket = None
