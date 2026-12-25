@@ -432,6 +432,61 @@ class NativeGroupedKV(NativeReadKV):
         return self.filter([Buffer(b"".join(self.values[key][a:a+n] for a, n in parts)) for key, parts in groups])
 
 
+class NativeRowsTest(unittest.TestCase):
+    class Plan:
+        size, copied, intervals, spans = 4, 4, 2, bytes(48)
+
+    def setUp(self):
+        self.client = NativeGroupedKV()
+        self.client.supports_native_rows = lambda: True
+        self.client.plan_native_rows = lambda *args: self.Plan()
+        self.client.native_read_rows = lambda *args, **kwargs: Buffer(b"0189")
+        self.store = HiSparseStore(self.client, 128, profile=True, integrity_mode="standard",
+                                   native_read_mode="worker", extent_pages=2)
+        self.req = self.store.private_request()
+        self.x, self.y = self.req.put_extent("obj", [b"01234567", b"89abcdef"])
+        self.addCleanup(self.req.close)
+
+    def acquire(self, second=None):
+        layout = (4, 8, [(0, 2, 2)])
+        owner = self.req.store
+        return self.store.acquire_native_rows(None, [(owner, self.x), (owner, second or self.y)],
+                                              layout, layout, [8])
+
+    def test_pin_parent_once_until_last_read(self):
+        lease = self.acquire()
+        self.assertEqual(self.req.store._active, {"obj": 1})
+        self.assertEqual(bytes(lease.view), b"0189")
+        self.assertEqual(self.store.window_used, 4)
+        with self.assertRaises(BufferError):
+            self.store.release_native_reads()
+        lease.release()
+        lease.release()
+        self.assertEqual(self.store.window_used, 0)
+        self.assertFalse(self.req.store._active)
+        self.assertEqual(self.store.profile_snapshot()["read_native_row_keys"], 1)
+
+    def test_refused_scope_and_preflight_drop_pins(self):
+        other = self.store.private_request()
+        self.addCleanup(other.close)
+        ref, _ = other.put_extent("obj", [b"01234567", b"89abcdef"])
+        with self.assertRaises(ValueError):
+            self.acquire(ref)
+        self.client.plan_native_rows = lambda *args: None
+        self.assertIsNone(self.acquire())
+        self.assertFalse(self.req.store._active)
+        self.assertEqual(self.store.window_used, 0)
+
+    def test_incomplete_submission_never_retried(self):
+        self.client.native_read_rows = lambda *args, **kwargs: Buffer(b"bad")
+        with self.assertRaisesRegex(ValueError, "Incomplete native row"):
+            self.acquire()
+        self.assertEqual(self.store.window_used, 0)
+        self.assertFalse(self.req.store._active)
+        self.assertFalse(self.client.calls)
+        self.assertEqual(self.store.profile_snapshot()["read_native_worker_failures"], 1)
+
+
 class NativeGroupsTest(unittest.TestCase):
     def test_single_producer_extents_in_both_modes(self):
         for mode in ("client", "worker"):

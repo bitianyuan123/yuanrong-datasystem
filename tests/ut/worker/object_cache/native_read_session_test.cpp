@@ -131,6 +131,54 @@ TEST_F(NativeReadSessionTest, AdaptiveScheduleMergesPeerCountsAndKeepsPeaks)
     EXPECT_EQ(session.counters.at("peak_active_reads"), 4U);
 }
 
+TEST(NativeReadProfile, DisjointClientClocksAndSuccessfulBatchesOnly)
+{
+    using Profile = ClientReadProfile;
+    using Ns = std::chrono::nanoseconds;
+    Profile profile;
+    std::unordered_map<std::string, uint64_t> results{ { "read_ns", 123 } };
+    Profile::Sample failed;
+    failed.Mark(Profile::BUILD, failed.previous + Ns(500));
+    profile.Snapshot(results);
+    EXPECT_EQ(results.size(), 1u);
+
+    Profile::Sample proxy;
+    proxy.Mark(Profile::BUILD, proxy.previous + Ns(10));
+    proxy.Mark(Profile::ADMIT, proxy.previous + Ns(20));
+    proxy.Mark(Profile::CAPACITY, proxy.previous + Ns(30));
+    proxy.Mark(Profile::PROXY_RPC, proxy.previous + Ns(40));
+    proxy.Mark(Profile::PROXY_MAP, proxy.previous + Ns(50));
+    proxy.Mark(Profile::FINISH, proxy.previous + Ns(60));
+    profile.Record(proxy);
+    profile.Snapshot(results);
+    EXPECT_EQ(results.at("profile_batches"), 1u);
+    EXPECT_EQ(results.at("client_total_ns"), 210u);
+    EXPECT_EQ(results.at("client_direct_execute_ns"), 0u);
+
+    Profile::Sample direct;
+    direct.Mark(Profile::BUILD, direct.previous + Ns(1));
+    direct.Mark(Profile::ADMIT, direct.previous + Ns(2));
+    direct.Mark(Profile::CAPACITY, direct.previous + Ns(3));
+    direct.Mark(Profile::DIRECT_LOOKUP, direct.previous + Ns(4));
+    direct.Mark(Profile::DIRECT_ALLOC, direct.previous + Ns(5));
+    direct.Mark(Profile::DIRECT_EXECUTE, direct.previous + Ns(6));
+    direct.Mark(Profile::FINISH, direct.previous + Ns(7));
+    profile.Record(direct);
+    profile.Snapshot(results);
+    EXPECT_EQ(results.at("profile_batches"), 2u);
+    EXPECT_EQ(results.at("client_total_ns"), 238u);
+    EXPECT_EQ(results.at("client_build_ns"), 11u);
+    EXPECT_EQ(results.at("client_admit_ns"), 22u);
+    EXPECT_EQ(results.at("client_capacity_ns"), 33u);
+    EXPECT_EQ(results.at("client_proxy_rpc_ns"), 40u);
+    EXPECT_EQ(results.at("client_proxy_map_ns"), 50u);
+    EXPECT_EQ(results.at("client_direct_lookup_ns"), 4u);
+    EXPECT_EQ(results.at("client_direct_alloc_ns"), 5u);
+    EXPECT_EQ(results.at("client_direct_execute_ns"), 6u);
+    EXPECT_EQ(results.at("client_finish_ns"), 67u);
+    EXPECT_EQ(results.at("read_ns"), 123u);
+}
+
 TEST_F(NativeReadSessionTest, OrderedControlFencesOutOfOrderResidentReads)
 {
     EXPECT_EQ(ReadConcurrency(1), 1u);

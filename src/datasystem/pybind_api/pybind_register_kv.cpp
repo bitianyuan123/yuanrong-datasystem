@@ -17,6 +17,7 @@
 /**
  * Description: Register function to python.
  */
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
@@ -27,6 +28,7 @@
 
 #include "datasystem/kv_client.h"
 #include "datasystem/client/mmap_manager/shm_mmap_table_entry.h"
+#include "datasystem/common/object_cache/native_row_plan.h"
 #include "datasystem/client/object_cache/object_client_impl.h"
 #include "datasystem/common/log/log.h"
 #include "datasystem/common/log/access_recorder.h"
@@ -442,6 +444,70 @@ NativeResult NativeGroups(ObjectClientImpl &client, const std::string &mode, con
     return result;
 }
 
+using NativeLayout = std::tuple<uint64_t, uint64_t, std::vector<native_rows::Segment>>;
+using NativeSelection = native_rows::Selection;
+using NativePlan = native_rows::Plan;
+
+std::shared_ptr<NativeSelection> SelectNativeRows(ObjectClientImpl &, const py::buffer &input, uint64_t pageRows,
+                                                   uint64_t capacity)
+{
+    static_assert(sizeof(native_rows::Row) == 3 * sizeof(int64_t));
+    const auto info = input.request();
+    if (info.ndim != 2 || info.shape[0] < 1 || info.shape[0] > static_cast<py::ssize_t>(native_rows::MAX_SPANS)
+        || info.shape[1] != 3 || info.itemsize != 8 || (info.format != "l" && info.format != "q")
+        || info.strides[0] != 24 || info.strides[1] != 8) {
+        throw py::value_error("Expected contiguous native int64 rows [n, 3]");
+    }
+    std::vector<native_rows::Row> rows(info.shape[0]);
+    std::memcpy(rows.data(), info.ptr, rows.size() * sizeof(native_rows::Row));
+    py::gil_scoped_release release;
+    return native_rows::Select(rows, pageRows, capacity);
+}
+
+native_rows::Layout RowLayout(const NativeLayout &layout)
+{
+    return { std::get<0>(layout), std::get<1>(layout), std::get<2>(layout) };
+}
+
+std::shared_ptr<NativePlan> PlanNativeRows(ObjectClientImpl &, const NativeSelection &selection,
+                                           const std::vector<uint64_t> &lengths,
+                                           const std::vector<native_rows::Slice> &slices, const NativeLayout &source,
+                                           const NativeLayout &target, const std::vector<uint64_t> &bounds,
+                                           std::vector<std::string> keys)
+{
+    if (keys.size() != lengths.size()) {
+        throw std::invalid_argument("Invalid native row keys");
+    }
+    auto result = native_rows::Build(selection, lengths, slices, RowLayout(source), RowLayout(target), bounds);
+    if (result) {
+        result->keys = std::move(keys);
+    }
+    return result;
+}
+
+std::pair<Status, std::shared_ptr<NativeReadPage>> ReadNativeRows(
+    ObjectClientImpl &client, const std::string &mode, const std::vector<std::string> &keys, const NativePlan &plan)
+{
+    if (keys != plan.keys) {
+        throw std::invalid_argument("Inconsistent native row parents");
+    }
+    std::vector<NativeRange> params;
+    params.reserve(plan.ranges.size());
+    for (const auto &range : plan.ranges) {
+        params.push_back({ keys.at(range.key), range.offset, range.length });
+    }
+    TraceGuard traceGuard = Trace::Instance().SetRequestTraceUUID();
+    auto window = std::make_shared<object_cache::native_read::Window>();
+    auto rc = client.ReadNativeIntervals(mode, params, *window);
+    if (!rc.IsOk()) {
+        return { rc, nullptr };
+    }
+    if (!window->data || window->sizes != plan.sizes) {
+        throw std::runtime_error("Incomplete native row window");
+    }
+    return { rc, std::make_shared<NativeReadPage>(NativeReadPage{ window, window->data, plan.size }) };
+}
+
 template <bool packed>
 std::pair<Status, std::vector<std::shared_ptr<StateValueBuffer>>> ReadIntervals(
     ObjectClientImpl &client, const std::vector<ByteInterval> &intervals)
@@ -506,6 +572,19 @@ PybindDefineRegisterer g_pybind_define_f_ReadOnlyMemoryViewBuffer(
         (void)py::class_<NativeRegion>(*m, "_NativeRegion")
             .def_readonly("base", &NativeRegion::base)
             .def_readonly("size", &NativeRegion::length);
+        (void)py::class_<NativeSelection, std::shared_ptr<NativeSelection>>(*m, "NativeRows")
+            .def_readonly("pages", &NativeSelection::pages)
+            .def_readonly("page_rows", &NativeSelection::pageRows)
+            .def("split", &native_rows::Split, py::call_guard<py::gil_scoped_release>())
+            .def_property_readonly("count", [](const NativeSelection &sel) { return sel.items.size(); });
+        (void)py::class_<NativePlan, std::shared_ptr<NativePlan>>(*m, "NativeRowPlan")
+            .def_readonly("size", &NativePlan::size)
+            .def_readonly("copied", &NativePlan::copied)
+            .def_property_readonly("intervals", [](const NativePlan &plan) { return plan.ranges.size(); })
+            .def_property_readonly("spans", [](const NativePlan &plan) {
+                return py::bytes(reinterpret_cast<const char *>(plan.spans.data()),
+                                 plan.spans.size() * sizeof(native_rows::Row));
+            });
         (void)py::class_<NativeReadPage, std::shared_ptr<NativeReadPage>>(*m, "NativeReadPage", py::buffer_protocol())
             .def("_ShmRegion", &NativeReadPage::Region)
             .def("GetSize", [](const NativeReadPage &page) { return page.size; })
@@ -773,6 +852,9 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
              })
         .def("ReadIntervals", &ReadIntervals<false>, py::call_guard<py::gil_scoped_release>())
         .def("ReadNativeIntervals", &NativeIntervals, py::call_guard<py::gil_scoped_release>())
+        .def("SelectNativeRows", &SelectNativeRows)
+        .def("PlanNativeRows", &PlanNativeRows, py::call_guard<py::gil_scoped_release>())
+        .def("ReadNativeRows", &ReadNativeRows, py::call_guard<py::gil_scoped_release>())
         .def("ReadNativeGroups", &NativeGroups)
         .def("PrepareNativeReads", &ObjectClientImpl::PrepareNativeReads, py::call_guard<py::gil_scoped_release>())
         .def("ReleaseNativeGrants", &ObjectClientImpl::ReleaseNativeGrants, py::arg("group"),

@@ -229,6 +229,63 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
     total.set_auto_depth_4(total.auto_depth_4() + part.auto_depth_4());
 }
 
+class ClientReadProfile {
+public:
+    enum Stage : size_t {
+        BUILD,
+        ADMIT,
+        CAPACITY,
+        PROXY_RPC,
+        PROXY_MAP,
+        DIRECT_LOOKUP,
+        DIRECT_ALLOC,
+        DIRECT_EXECUTE,
+        FINISH,
+        STAGES
+    };
+    struct Sample {
+        Clock::time_point previous = Clock::now();
+        std::array<uint64_t, STAGES> ns{};
+        void Mark(Stage stage, Clock::time_point now = Clock::now())
+        {
+            ns[stage] = std::chrono::duration_cast<std::chrono::nanoseconds>(now - previous).count();
+            previous = now;
+        }
+    };
+
+    // Publish only completed calls under the client session mutex. I/O measures into a caller-local sample.
+    void Record(const Sample &sample)
+    {
+        ++batches_;
+        for (size_t i = 0; i < STAGES; ++i) {
+            ns_[i] += sample.ns[i];
+        }
+    }
+
+    void Snapshot(std::unordered_map<std::string, uint64_t> &counters) const
+    {
+        if (!batches_) {
+            return;
+        }
+        static constexpr const char *names[] = {
+            "client_build_ns", "client_admit_ns", "client_capacity_ns", "client_proxy_rpc_ns", "client_proxy_map_ns",
+            "client_direct_lookup_ns", "client_direct_alloc_ns", "client_direct_execute_ns", "client_finish_ns"
+        };
+        static_assert(sizeof(names) / sizeof(names[0]) == STAGES);
+        uint64_t total = 0;
+        for (size_t i = 0; i < STAGES; ++i) {
+            counters[names[i]] = ns_[i];
+            total += ns_[i];
+        }
+        counters["profile_batches"] = batches_;
+        counters["client_total_ns"] = total;
+    }
+
+private:
+    std::array<uint64_t, STAGES> ns_{};
+    uint64_t batches_ = 0;
+};
+
 struct Session {
     std::mutex mutex;
     std::condition_variable ready;
