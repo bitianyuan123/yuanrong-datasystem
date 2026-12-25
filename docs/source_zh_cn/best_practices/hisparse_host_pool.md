@@ -513,13 +513,13 @@ received.ack()
 p.finish_adopted_handoffs(owners)
 root.finish_handoff(root_ticket)
 # 在 D 排空所有在途访问与授权后
-for holder in held.values():
-    holder.release()
+d.release_adopted_handoffs(held.values())
 ```
 
 - 超过 256 个域时上层按批切分。P 先处理所有子批，最后发布一个根。D 先领取这个根，全部子批完成后才确认该根。请求身份、子域顺序、引用摘要、布局和有效长度由上层校验。示例只展示 SDK 生命周期。
 - P 批量验证已提交的回执或意图，合并冻结记录、归属预留以及回读。每个私有 offer 仍用单独的 `set_immutable(dependencies=...)` 保护引用。可选 `executor` 仅并行这些独立的发布操作，建议由调用者提供 2 或 4 线程的专用池。不要在同一个线程池内调用阻塞的 seal。失败也会等候已提交操作结束。
 - D 每批一起读取 offer、终态及预留，校验父票据后发布领取记录。接管时联合读取各自的冻结清单，按最多 10000 键一组持有逻辑引用并校验存活，再按域拆开可独立释放的持有者。物理读授权和 DMA 排空由读传输层单独完成。P 核实各源的接管回执后可以批量结束原责任。
+- D 批量退役前先确认同一根下本批所有域已排空，再关闭新读并释放物理授权。逻辑引用每批最多 10000 键，逐项保留失败键。依次删除 offer、中间记录、私有数据及其意图，合并写退役回执，最后清理冻结记录。私有数据清理每批最多 500 个操作。出错时使用原句柄重试，已释放项可重复传入。profile 中的 `handoff_decrease_calls`、`handoff_decrease_keys`、`handoff_release_batches` 和 `handoff_release_scopes` 分别记录返回的逻辑释放调用、尝试的键、完成的批与域。
 - 多项易失元数据优先用 `set_immutable_group`，只有本地批处理绑定时用 `set_immutable_batch`，无相应能力时按键 NX。前者在固定 Worker 做多键发布，后者在 C++ 逐键执行。两者都要逐项核对，不提供跨键事务。每次批量读取或提交也不等于一次底层网络请求。开启 profile 时分别观察 `handoff_group_sets`、`handoff_batch_sets`、`handoff_single_sets`、`handoff_record_keys` 和 `handoff_offer_sets`。
 - 私有源锁或已领取句柄锁按稳定的进程内对象顺序取得。子域领取先锁根，不在注册表锁内发 RPC。接管回执部分成功或响应未知时，用同一会话、票据、nonce 与原句柄重试。已开始接管的句柄 `adoption_started` 为真，只可继续 adopt 并在确认后 release。若应用层收到部分结果，应逐项恢复并排空，退回未接管项，最后再结束根。不能用超时或任意新会话决定回收。
 - 单源唯一依赖超过 10000 时，按 10000 键拆成中间不可变记录，各自持有子依赖，顶层只引用中间记录。取消或退役按顶层、中间层、原私有对象依次清理。分片不切割主 KV。源操作清单和角色映射仍需整体编码，内存及单记录大小需独立评估。升级交接双方和回收端后启用。回滚前先结束存量请求，尤其是带中间记录的超大源。

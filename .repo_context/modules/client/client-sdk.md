@@ -301,7 +301,9 @@
   using its exact in-memory fence and owner reservation. Never repair a conflicting fence.
   See `AdoptedHandoffTest` and `TestKVClientMethods.test_hisparse_adopted_handoff_keeps_original_payload`.
 - Request admission batches at most 256 private scopes in `seal_handoffs`, `claim_handoffs`,
-  `adopt_handoffs` and `finish_adopted_handoffs`. Acquire the root lock before child claim
+  `adopt_handoffs`, `finish_adopted_handoffs` and `release_adopted_handoffs`. Drain all
+  sources before dropping any pins. Decrease once per key, then retire offers, links,
+  payloads, intents and fences in order. Acquire the root lock before child claim
   locks, sort peer locks by object identity, and never hold the registry mutex across RPC.
   Grouped NX does not guarantee atomicity. Preserve every pending receiver until its
   original decision is confirmed. Single-source dependency lists beyond 10000 keys use
