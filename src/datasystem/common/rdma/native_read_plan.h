@@ -38,6 +38,14 @@ struct NativeReadStats {
     uint64_t rails = 0;
     uint64_t completionGroups = 0;
     uint64_t creditStalls = 0;
+    uint64_t autoBatches = 0;
+    uint64_t autoPipelined = 0;
+    uint64_t autoStriped = 0;
+    uint64_t selectedDepth = 0;
+    uint64_t peakChains = 0;
+    uint32_t pipelineCap = 0;
+    uint32_t chainLimit = 0;
+    uint64_t activeReads = 0;
     uint64_t dstSges = 0;
     uint64_t postNs = 0;
     uint64_t waitNs = 0;
@@ -62,6 +70,29 @@ public:
 
 private:
     alignas(64) std::atomic<uint32_t> next_{ 0 };
+};
+
+// Process demand is only a scheduling hint. Transport admission still belongs to each Jetty.
+class ReadPressure {
+public:
+    explicit ReadPressure(bool adaptive) : active_(adaptive ? calls_.fetch_add(1, std::memory_order_relaxed) + 1 : 0)
+    {
+    }
+
+    ~ReadPressure()
+    {
+        if (active_) {
+            calls_.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+
+    ReadPressure(const ReadPressure &) = delete;
+    ReadPressure &operator=(const ReadPressure &) = delete;
+    size_t Active() const { return active_; }
+
+private:
+    alignas(64) inline static std::atomic<uint32_t> calls_{ 0 };
+    const size_t active_;
 };
 
 struct Endpoint {
@@ -144,6 +175,17 @@ struct Plan {
     std::array<std::vector<Piece>, MAX_PACKED_RAILS> rails;
     size_t longest = 0;
     bool multipleSegments = false;
+    size_t activeReads = 0;
+    size_t ports = 1;
+    size_t fanout = 1;
+
+    size_t SelectDepth(size_t chain, size_t ceiling, size_t firstWaveWr) const
+    {
+        const auto sharing = (activeReads * fanout + ports - 1) / ports;
+        const auto chains = (longest + chain - 1) / chain;
+        const auto fairShare = chain * ceiling / std::max<size_t>(1, sharing * firstWaveWr);
+        return std::max<size_t>(1, std::min({ ceiling, chains, fairShare }));
+    }
 
     bool Add(size_t rail, uint64_t segment, uint64_t source, uint64_t destination, uint64_t bytes, uint32_t limit)
     {
@@ -177,7 +219,7 @@ struct Plan {
 
 template <class Span>
 bool Build(const std::vector<Span> &spans, uint64_t destination, uint64_t capacity, uint32_t limit,
-           size_t count, size_t start, Plan &plan, uint64_t threshold = STRIPE_THRESHOLD)
+           size_t count, size_t start, Plan &plan, uint64_t threshold = STRIPE_THRESHOLD, size_t activeReads = 0)
 {
     if (spans.empty() || plan.longest || !count || count > MAX_PACKED_RAILS
         || !destination || capacity > UINT64_MAX - destination || !limit || spans.front().instanceId.empty()) {
@@ -196,8 +238,16 @@ bool Build(const std::vector<Span> &spans, uint64_t destination, uint64_t capaci
         plan.multipleSegments |= remote.seg_va() != spans.front().remote.seg_va();
         total += span.length;
     }
-    const auto stripe = total < threshold ? total : total / count + (total % count != 0);
-    const auto active = total < threshold ? size_t{ 1 } : count;
+    size_t active = total < threshold ? 1 : count;
+    // Near the plan size limit retain the fixed partition so AUTO cannot exhaust a rail's piece capacity.
+    const bool balance = activeReads && active > 1 && spans.size() < MAX_WR / 2 && total / limit < MAX_WR / 2;
+    if (balance && threshold) {
+        active = std::min<uint64_t>(active, total / std::max<uint64_t>(1, threshold / 2));
+    }
+    const auto stripe = total / active + (total % active != 0);
+    plan.activeReads = activeReads;
+    plan.ports = count;
+    plan.fanout = active;
     for (size_t i = 0; i < active; ++i) {
         plan.rails[(start + i) % count].reserve(std::min(MAX_WR, spans.size() / active + 1));
     }
@@ -209,6 +259,10 @@ bool Build(const std::vector<Span> &spans, uint64_t destination, uint64_t capaci
         while (left) {
             size_t rail = (start + current / stripe) % count;
             auto bytes = std::min(left, stripe - current % stripe);
+            // Keep a short row intact when ending at its boundary changes the stripe by at most 1/8.
+            if (balance && left - bytes <= stripe / 8) {
+                bytes = left;
+            }
             if (!plan.Add(rail, base, src, destination + current, bytes, limit)) {
                 return false;
             }
@@ -241,6 +295,12 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
     Result result;
     chain = std::clamp(chain, size_t{ 1 }, CHAIN);
     depth = std::clamp(depth, size_t{ 1 }, MAX_PIPELINE);
+    const auto ceiling = depth;
+    stats.pipelineCap = static_cast<uint32_t>(ceiling);
+    stats.chainLimit = static_cast<uint32_t>(chain);
+    stats.activeReads = plan.activeReads;
+    stats.autoBatches = plan.activeReads != 0;
+    size_t firstWaveWr = 0;
     struct Flight {
         size_t rail;
         Submitted work;
@@ -292,6 +352,10 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                 if (out.count) {
                     ++active[rail];
                     ++size;
+                    stats.peakChains = std::max<uint64_t>(stats.peakChains, size);
+                    if (pos == 0) {
+                        firstWaveWr = std::max(firstWaveWr, out.count);
+                    }
                     stats.rails += pos == 0;
                     stats.wrs += out.count;
                     stats.completionGroups += static_cast<bool>(out.group);
@@ -302,7 +366,14 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                 break;
             }
         }
+        // The first actual post already paid for source ordering and scatter packing.
+        if (pos == 0 && plan.activeReads) {
+            depth = result.IsOk() ? plan.SelectDepth(chain, ceiling, firstWaveWr) : 1;
+        }
     }
+    stats.selectedDepth = depth;
+    stats.autoPipelined = plan.activeReads && depth > 1;
+    stats.autoStriped = plan.activeReads && stats.rails > 1;
     while (size) {
         drain();
     }

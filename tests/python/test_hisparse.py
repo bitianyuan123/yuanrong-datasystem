@@ -417,6 +417,107 @@ class NativeReadKV(PackedKV):
         return {"batches": len(self.requests)}
 
 
+class NativeGroupedKV(NativeReadKV):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def supports_native_read_groups(self):
+        return True
+
+    def native_read_groups(self, mode, groups, *, trusted):
+        self.calls.append((mode, groups, trusted))
+        if self.fail:
+            raise RuntimeError("group failed")
+        return self.filter([Buffer(b"".join(self.values[key][a:a+n] for a, n in parts)) for key, parts in groups])
+
+
+class NativeGroupsTest(unittest.TestCase):
+    def test_single_producer_extents_in_both_modes(self):
+        for mode in ("client", "worker"):
+            client = NativeGroupedKV()
+            store = HiSparseStore(client, 512, native_read_mode=mode, native_read_trusted=mode == "client",
+                                  profile=True, integrity_mode="standard", extent_pages=2)
+            a, b = store.private_request(), store.private_request()
+            x, y = a.put_extent("a", [b"abcdefgh", b"01234567"])
+            z = b.put("b", b"Hello")
+            items = [(a.store, y, ((0, 2),)), (a.store, x, ((2, 1), (6, 1))), (b.store, z, ((1, 2),))]
+            leases, stats = store.acquire_scoped_sparse_reads(items + items[:1])
+            self.assertEqual([bytes(l.view) for l in leases], [b"01", b"cg", b"el", b"01"])
+            self.assertTrue(all(l.view.readonly for l in leases))
+            self.assertEqual((stats["native_calls"], stats["native_keys"], stats["sparse_copy_bytes"]), (1, 2, 0))
+            self.assertEqual(len(client.calls), 1)
+            seen, groups, trust = client.calls[0]
+            self.assertEqual((seen, trust), (mode, mode == "client"))
+            self.assertEqual(dict(groups), {x.parent.key: ((2, 1), (6, 1), (8, 2)), z.key: ((1, 2),)})
+            self.assertEqual(store.profile_snapshot()["read_native_group_ranges"], 4)
+            self.assertFalse(client.requests)
+            for lease in leases:
+                lease.release()
+            self.assertEqual(store.window_used, 0)
+            a.close()
+            b.close()
+            store.release_native_reads()
+
+    def test_mixed_unordered_offsets_and_slice_bounds(self):
+        client = NativeGroupedKV()
+        store = HiSparseStore(client, 512, native_read_mode="worker", integrity_mode="standard", extent_pages=2)
+        a = store.private_request()
+        first, second = a.put_extent("parent", [b"abcdefgh", b"01234567"])
+        solo = a.put("solo", b"ABCDE")
+        for ref, ranges in ((first, [(7, 2)]), (second, [(-1, 2)]), (solo, [(4, 2)]),
+                            (first, [(True, 1)]), (solo, [(1, 1.25)]), (second, [])):
+            with self.assertRaises(ValueError):
+                a.store.acquire_sparse_reads([(first, [(0, 1)]), (ref, ranges)])
+        self.assertFalse(client.calls)
+        items = [(second, [(4, 2), (0, 3), (2, 1)]), (solo, [(4, 1), (0, 1)]), (first, [(7, 1)])]
+        leases, stats = a.store.acquire_sparse_reads(items)
+        self.assertEqual([bytes(v.view) for v in leases], [b"01245", b"AE", b"h"])
+        self.assertEqual(dict(client.calls[0][1]), {first.parent.key: ((7, 4), (12, 2)), solo.key: ((0, 1), (4, 1))})
+        self.assertEqual(stats["exact_bytes"], 8)
+        for lease in leases:
+            lease.release()
+        a.close()
+        store.release_native_reads()
+
+    def test_group_fail_closed_and_chunk_validation(self):
+        client = NativeGroupedKV()
+        store = HiSparseStore(client, 128, native_read_mode="worker", sparse_chunk_bytes=4, profile=True)
+        ref = store.put("a", b"abcdefghijkl")
+        items = [(ref, [(0, 1), (9, 1)])]
+        client.reads.clear()
+        client.filter = lambda groups: []
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            store.acquire_sparse_reads(items)
+        client.filter = lambda groups: [Buffer(b"x")]
+        with self.assertRaisesRegex(ValueError, "size"):
+            store.acquire_sparse_reads(items)
+        client.filter = lambda groups: groups
+        client.values[ref.key] = b"abcdefghijkZ"
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            store.acquire_sparse_reads(items)
+        client.fail = True
+        with self.assertRaisesRegex(RuntimeError, "group failed"):
+            store.acquire_sparse_reads(items)
+        self.assertEqual((len(client.calls), store.window_used), (4, 0))
+        self.assertFalse(client.requests or client.reads)
+        store.release_native_reads()
+
+    def test_legacy_opt_out_and_full_reads(self):
+        for enabled in ("0", "1"):
+            client = NativeGroupedKV()
+            with patch.dict("os.environ", HISPARSE_NATIVE_READ_GROUPS=enabled):
+                store = HiSparseStore(client, 64, native_read_mode="worker", integrity_mode="standard")
+            ref = store.put("a", b"abcdef")
+            leases, _ = store.acquire_sparse_reads([(ref, [(1, 2)])])
+            self.assertEqual(bytes(leases[0].view), b"bc")
+            leases[0].release()
+            with store.acquire_read(ref) as read:
+                self.assertEqual(bytes(read.view), b"abcdef")
+            self.assertEqual((len(client.calls), len(client.requests)), (int(enabled), 2 - int(enabled)))
+            store.release_native_reads()
+
+
 class NativeParallelTest(unittest.TestCase):
     def setup_batch(self, mode, minimum=4, lanes=2):
         reader = NativeReadKV()

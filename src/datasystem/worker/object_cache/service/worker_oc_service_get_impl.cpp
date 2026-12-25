@@ -625,6 +625,7 @@ Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::
         summary->set_dst_sges(summary->dst_sges() + part.dst_sges());
         summary->set_post_ns(summary->post_ns() + part.post_ns());
         summary->set_wait_ns(summary->wait_ns() + part.wait_ns());
+        native_read::MergeSchedule(part, *summary);
         pointer += bytes;
         begin = end;
     }

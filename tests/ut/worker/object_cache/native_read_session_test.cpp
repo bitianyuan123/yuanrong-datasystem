@@ -98,6 +98,39 @@ protected:
     unsigned complete = 2;
 };
 
+TEST_F(NativeReadSessionTest, AdaptiveScheduleMergesPeerCountsAndKeepsPeaks)
+{
+    NativeReadStats stats;
+    stats.autoBatches = 1;
+    stats.autoPipelined = 1;
+    stats.selectedDepth = 3;
+    stats.peakChains = 3;
+    stats.activeReads = 2;
+    stats.creditStalls = 1;
+    NativeReadReplyPb part;
+    RecordSchedule(stats, part);
+    MergeSchedule(part, output);
+    stats.selectedDepth = 1;
+    stats.autoPipelined = 0;
+    stats.autoStriped = 1;
+    stats.peakChains = 2;
+    stats.activeReads = 4;
+    RecordSchedule(stats, part);
+    MergeSchedule(part, output);
+    MergeSchedule(NativeReadReplyPb{}, output);
+    session.Record(output);
+    session.Record(part);
+    EXPECT_EQ(session.counters.at("auto_batches"), 3U);
+    EXPECT_EQ(session.counters.at("auto_depth_1"), 2U);
+    EXPECT_EQ(session.counters.at("auto_depth_3"), 1U);
+    EXPECT_EQ(session.counters.at("auto_depth_4"), 0U);
+    EXPECT_EQ(session.counters.at("auto_pipelined"), 1U);
+    EXPECT_EQ(session.counters.at("auto_striped"), 2U);
+    EXPECT_EQ(session.counters.at("credit_stalls"), 3U);
+    EXPECT_EQ(session.counters.at("peak_chains"), 3U);
+    EXPECT_EQ(session.counters.at("peak_active_reads"), 4U);
+}
+
 TEST_F(NativeReadSessionTest, OrderedControlFencesOutOfOrderResidentReads)
 {
     EXPECT_EQ(ReadConcurrency(1), 1u);
