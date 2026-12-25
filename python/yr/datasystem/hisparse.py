@@ -1048,6 +1048,50 @@ class _NativeReadBatches:
             self._busy.release()
 
 
+class _RowIndex:
+    """Derived page map for one layer. The framework serializes logical page replacement."""
+
+    def __init__(self, store, domain, page_rows):
+        self._store = store
+        self._domain = domain
+        self._table = domain.table(page_rows)
+
+    def set(self, page_id, owner, ref, valid_mask):
+        try:
+            scope = self._store._check_read_scope(owner)
+            if type(ref) in (ObjectRef, PageSlice) and valid_mask:
+                parent = _physical(ref)
+                if not parent.chunk_bytes and not scope.requires_full_verification(parent):
+                    if type(scope) is HiSparseStore:
+                        scope._check_ref(ref)
+                        if scope._public_rows is None:
+                            scope._public_rows = self._domain.scope()
+                        grant = scope._public_rows.parent(ref.key, ref.size, ref.size)
+                        self._table.set(page_id, grant, 0, valid_mask)
+                        return True
+                    if scope._index_page(self._table, page_id, ref, valid_mask):
+                        return True
+        except BaseException:
+            self.erase(page_id)
+            raise
+        self.erase(page_id)
+        return False
+
+    @property
+    def storage_bytes(self):
+        """Table chunk payload, excluding shared grants, container overhead and allocator slack."""
+        return self._table.storage_bytes
+
+    def set_local(self, page_id, valid_mask):
+        self._table.set(page_id, None, 0, valid_mask)
+
+    def erase(self, page_id):
+        self._table.erase(page_id)
+
+    def clear(self):
+        self._table.clear()
+
+
 class _ReadPool:
     def __init__(self, window, profile, *, shard_bytes=0):
         self.parallel = _NativeReadBatches(shard_bytes) if shard_bytes else None
@@ -1057,6 +1101,15 @@ class _ReadPool:
         self._lock = threading.Lock()
         self._draining = False
         self._mapping_cache = None
+        self.row_domain = None
+
+    def index_domain(self, backend):
+        with self._lock:
+            if self._draining:
+                raise BufferError("read session is draining")
+            if self.row_domain is None:
+                self.row_domain = backend.NewRowDomain()
+            return self.row_domain
 
     def mapping_cache(self, factory):
         with self._lock:
@@ -1826,6 +1879,7 @@ class HiSparseStore:
         self._reads = _ReadPool(self._window, self._profile, shard_bytes=shard_bytes)
         self._device_gather_fault = threading.Event()
         self._cached_read_epoch = 0
+        self._public_rows = None
         if type(durable) is not bool:
             raise TypeError("durable must be bool")
         self.durable = durable
@@ -2029,6 +2083,10 @@ class HiSparseStore:
         if isinstance(op_ids, (str, bytes)):
             raise TypeError("supply a collection of operation IDs")
         ops = list(dict.fromkeys(op_ids))
+        if self._public_rows is not None:
+            if not self._public_rows.close():
+                raise BufferError("drain indexed public reads before cleanup")
+            self._public_rows = None
         self._cached_read_epoch += 1
         if self._live_manifests is not None:
             self._live_manifests.invalidate()
@@ -2789,6 +2847,89 @@ class HiSparseStore:
         return (self.integrity_mode == "standard" and self._reads.parallel is None
                 and callable(supports) and supports() is True)
 
+    def supports_native_index(self):
+        return (self.supports_native_rows()
+                and getattr(self._native_reader, "native_row_backend", lambda: None)() is not None)
+
+    def new_row_index(self, page_rows):
+        if not self.supports_native_index():
+            raise RuntimeError("Native row index unavailable")
+        domain = self._reads.index_domain(self._native_reader.native_row_backend())
+        return _RowIndex(self, domain, page_rows)
+
+    def acquire_indexed_rows(self, rows, indexes, source, target, bounds, capacity, *, prepare_local=None):
+        """Snapshot the selected slices and pin their parents until the consumer drains."""
+        domain = self._reads.row_domain
+        if domain is None or not self.supports_native_index():
+            return None
+        mode = self.native_read_mode
+        if mode not in ("client", "worker") or (mode == "client" and not self._native_read_trusted):
+            raise ValueError("untrusted native row read")
+        profile = self._profile
+        started = perf_counter_ns() if profile else 0
+        backend = self._native_reader.native_row_backend()
+        layers = [{slot: table._table for slot, table in layer.items()} for layer in indexes]
+        batch = backend.PlanIndexedRows(domain, rows, layers, source, target, bounds, capacity)
+        if batch is None:
+            if profile:
+                profile.add(read_index_declines=1)
+            return None
+        entries = None
+        try:
+            tails = batch.tails
+            if tails and (prepare_local is None or not prepare_local(tails)):
+                return None
+            plan = batch.plan
+            planned = perf_counter_ns() if profile else 0
+            try:
+                entries, _ = self._reads.reserve((plan,))
+            except ReadWindowFull:
+                return None
+        finally:
+            if entries is None:
+                batch.release()
+        reserved = perf_counter_ns() if profile else 0
+
+        def load(_):
+            status, buffer = backend.ReadIndexedRows(mode, batch)
+            if status.is_error():
+                raise RuntimeError(status.to_string())
+            if buffer is None:
+                raise RuntimeError("Missing indexed read window")
+            view = memoryview(buffer).cast("B").toreadonly()
+            if len(view) != plan.size:
+                view.release()
+                raise ValueError("Incomplete indexed read window")
+            return buffer, view
+
+        try:
+            lease = self._reads.acquire_one(plan, entries[0][1], True, load, lambda _: batch.release())
+        except BaseException:
+            if profile:
+                profile.add(**{f"read_native_{mode}_failures": 1})
+            raise
+        try:
+            received = perf_counter_ns() if profile else 0
+            lease.spans = plan.spans
+            lease.copied = plan.copied
+            lease.indexed_count = batch.count
+            lease.indexed_pages = batch.pages
+            if profile:
+                profile.add(read_native_calls=1, read_native_keys=batch.keys, read_native_ns=received - reserved,
+                            read_native_row_batches=1, read_native_row_keys=batch.keys, read_native_row_pages=batch.pages,
+                            read_native_row_intervals=plan.intervals, read_native_row_bytes=plan.size,
+                            read_index_batches=1, read_index_keys=batch.keys, read_index_pages=batch.pages,
+                            read_index_intervals=plan.intervals, read_index_bytes=plan.size,
+                            read_index_scopes=batch.scopes, read_index_misses=batch.count,
+                            read_index_plan_ns=planned - started, read_index_reserve_ns=reserved - planned,
+                            read_index_native_ns=received - reserved, read_index_result_ns=perf_counter_ns() - received,
+                            **{f"read_native_{mode}_calls": 1, f"read_native_{mode}_ranges": plan.intervals,
+                               f"read_native_{mode}_bytes": plan.size})
+            return lease
+        except BaseException:
+            lease.release()
+            raise
+
     def select_native_rows(self, rows, page_rows, capacity):
         if not self.supports_native_rows():
             raise RuntimeError("Native row selection unavailable")
@@ -3441,6 +3582,7 @@ class _PrivateStore(HiSparseStore):
         self.extent_pages = parent.extent_pages
         self.request_index_format = parent.request_index_format
         self._extents = {}
+        self._indexed_scope = self._indexed_parents = None
         self.native_commit_bind = parent.native_commit_bind
         self._write_grants = None
         self._grant_members = {}
@@ -3470,6 +3612,46 @@ class _PrivateStore(HiSparseStore):
         if self._sealed_ticket is not None:
             raise RuntimeError("source is sealed for a P/D handoff")
 
+    def _index_page(self, table, page_id, ref, valid_mask):
+        domain = self._reads.row_domain
+        if domain is None or type(ref) not in (ObjectRef, PageSlice):
+            return False
+        with self._lock:
+            if self._closed:
+                raise ValueError("private request closed")
+            self._require_mutable()
+            self._check_ref(ref)
+            parent = _physical(ref)
+            if parent.chunk_bytes or self.requires_full_verification(parent):
+                return False
+            if type(self) is _GrantedStore:
+                identity = parent.key, ref.size
+            else:
+                identity = parent.op_id
+                if identity not in self._ops or (type(ref) is ObjectRef and parent in self._extents):
+                    return False
+            if self._indexed_scope is None:
+                self._indexed_scope = domain.scope()
+                self._indexed_parents = {}
+            if identity not in self._indexed_parents:
+                grant = self._indexed_scope.parent(parent.key, parent.size, ref.size)
+                self._indexed_parents[identity] = parent, grant
+            else:
+                entry = self._indexed_parents[identity]
+                if entry is None:
+                    raise BufferError("private row parent is retiring")
+                bound, grant = entry
+                if bound is not parent and bound != parent:
+                    raise CommitConflict("different native row parent for one operation")
+            table.set(page_id, grant, ref.offset if type(ref) is PageSlice else 0, valid_mask)
+            return True
+
+    def _close_row_scope(self):
+        if self._indexed_scope is not None:
+            if not self._indexed_scope.close():
+                raise BufferError("drain indexed reads before releasing the scope")
+            self._indexed_scope = self._indexed_parents = None
+
     def scope_write_snapshot(self):
         """Start on first call and count successful write stages for this private handle only."""
         if self._profile is None:
@@ -3488,12 +3670,17 @@ class _PrivateStore(HiSparseStore):
             self._require_mutable()
 
     def purge_offline(self, op_ids):
+        if isinstance(op_ids, (str, bytes)):
+            raise TypeError("supply a collection of operation IDs")
+        ops = tuple(dict.fromkeys(op_ids))
         with self._lock:
             self._require_mutable()
             if self._active:
                 raise BufferError("private request still has active accesses")
+            self._close_row_scope()
+            self._closed = True
             self._release_all_grants()
-            super().purge_offline(op_ids)
+            super().purge_offline(ops)
             self._delete_existing([self._fence_key])
 
     def _enter_op(self, op_id, *, writing):
@@ -3821,6 +4008,15 @@ class _PrivateStore(HiSparseStore):
     def _discard(self, op_id, expected=None):
         if op_id in self._active:
             raise BufferError("private object still has active accesses")
+        entry = self._indexed_parents.get(op_id) if self._indexed_parents else None
+        if entry is not None:
+            bound, grant = entry
+            if expected is not None and bound != expected:
+                raise CommitConflict("ref does not match the indexed operation")
+            if not grant.retire():
+                raise BufferError("private object still has indexed reads")
+            # A partial DS delete must not allow re-admission before retry.
+            self._indexed_parents[op_id] = None
         if self._cached_versions is not None:
             self._cached_versions.pop(op_id, None)
         intent = self._key("intent", op_id)
@@ -3836,6 +4032,8 @@ class _PrivateStore(HiSparseStore):
         else:
             self._release_ops([op_id])
         self._ops.discard(op_id)
+        if self._indexed_parents:
+            self._indexed_parents.pop(op_id, None)
 
     def discard(self, ref):
         self._check_ref(ref)
@@ -3846,6 +4044,9 @@ class _PrivateStore(HiSparseStore):
                 size, digests, mask = self._extents[ref.parent]
                 remaining = mask & ~(1 << (ref.offset // size))
                 if remaining:
+                    entry = self._indexed_parents.get(ref.op_id) if self._indexed_parents else None
+                    if entry is not None:
+                        entry[1].revoke(ref.offset)
                     self._extents[ref.parent] = size, digests, remaining
                     return
                 self._discard(ref.op_id, ref.parent)
@@ -3884,6 +4085,7 @@ class _PrivateStore(HiSparseStore):
             self._require_mutable()
             if self._active:
                 raise BufferError("private request still has active accesses")
+            self._close_row_scope()
             self._closed = True
             self._release_all_grants()
             ops = tuple(self._ops)
@@ -3948,6 +4150,7 @@ class PrivateRequest:
                 raise CommitConflict("ticket already reserved for different snapshot bytes")
             unique = list(dict.fromkeys(shards.values()))
             store._confirm_handoff(unique)
+            store._close_row_scope()
             store._release_all_grants()
             store._drop_native_keys([ref.key for ref in unique])
             previous = store._sealed_ticket
@@ -4007,6 +4210,7 @@ class PrivateRequest:
                 raise BufferError("handoff has no terminal receipt")
             if store._active:
                 raise BufferError("source has active readers")
+            store._close_row_scope()
             store._closed = True
             if owns_ticket:
                 receipt, gate = parent._owner_records(parent._key("handoff-end", ticket),
@@ -4209,6 +4413,7 @@ class ClaimedHandoff:
             with self._source._lock:
                 if self._source._active:
                     raise BufferError("drain snapshot DMA and release read leases before acknowledging")
+                self._source._close_row_scope()
                 self._source._closed = True
             receipt = {"state": verdict, "claimant": self._gate["claimant"]}
             if self._adoption is not None:
@@ -4300,6 +4505,15 @@ class _Adoption(_SnapshotReader):
     def supports_native_rows(self):
         return self._store.supports_native_rows()
 
+    def supports_native_index(self):
+        return self._store.supports_native_index()
+
+    def new_row_index(self, page_rows):
+        return self._store.new_row_index(page_rows)
+
+    def acquire_indexed_rows(self, *args, **kwargs):
+        return self._store.acquire_indexed_rows(*args, **kwargs)
+
     def select_native_rows(self, rows, page_rows, capacity):
         return self._store.select_native_rows(rows, page_rows, capacity)
 
@@ -4388,6 +4602,7 @@ class _Adoption(_SnapshotReader):
         with self._store._lock:
             if self._store._active:
                 raise BufferError("drain adopted reads and cache guards first")
+            self._store._close_row_scope()
             self._store._closed = True
         self._release_group()
         self._parent._drop_native_keys([r.key for refs in self._private.values() for r in refs])
@@ -4614,6 +4829,8 @@ class _RequestOffer:
                 for store, ref in logical.values():
                     if type(ref) is PageSlice:
                         store._check_ref(ref)
+            for store in scopes.values():
+                store._close_row_scope()
             p._checked_record(self.intent, root)
             status = self.status()
             if status in ("cancelled", "aborted", "acked"):

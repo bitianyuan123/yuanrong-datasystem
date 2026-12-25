@@ -765,6 +765,13 @@ class KVClient:
         return self.supports_native_reads() and all(callable(getattr(self._client, name, None)) for name in
                                                     ("SelectNativeRows", "PlanNativeRows", "ReadNativeRows"))
 
+    def native_row_backend(self):
+        """Return the matching local row-index ABI, never a substitute transport."""
+        if self.supports_native_rows() and all(callable(getattr(self._client, name, None)) for name in
+                                               ("NewRowDomain", "PlanIndexedRows", "ReadIndexedRows")):
+            return self._client
+        return None
+
     def select_native_rows(self, rows, page_rows, capacity):
         """Snapshot a contiguous int64 [slot, logical row, destination row] array."""
         return self._client.SelectNativeRows(rows, page_rows, capacity)
