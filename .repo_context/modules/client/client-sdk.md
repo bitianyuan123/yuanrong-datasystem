@@ -311,6 +311,11 @@
   `HISPARSE_PD_REUSE_COMMIT=1` skips a second P payload scan only for verified original
   D1 standard references on a fresh fixed-owner writer. Check `BatchedHandoffTest` and
   `TestKVClientMethods.test_hisparse_group_handoff_adopts_original_private_sources`.
+- `purge_handoffs_offline` deduplicates tickets and checkpoints up to 256 at a time.
+  Validate all fresh retirement markers before publishing any GC journal in a batch.
+  Confirm the journals before deleting controls, then remove journals last. An existing
+  journal remains the retry anchor if the owner or retirement marker was already deleted.
+  Completed batches are independent. No live namespace cleanup or ticket reuse.
 - `resolve_snapshot(...).retain_independent(keys)` batches acquisition and validation and returns
   independent logical owners per distinct manifest. Cross-page dependency aliases fall back to
   individual retains. The payload is still protected by a separate physical lease while reading.

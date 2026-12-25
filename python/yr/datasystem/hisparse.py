@@ -3114,23 +3114,56 @@ class HiSparseStore:
 
     def purge_handoffs_offline(self, tickets):
         """Reclaim retired control records in a quiesced namespace; tickets cannot be reused."""
-        for ticket in dict.fromkeys(tickets):
-            owner = self._key("handoff-owner", ticket)
-            journal = self._key("handoff-gc", ticket)
-            reservation, cleanup = self._owner_records(owner, journal)
-            if cleanup is None:
-                if reservation is None:
-                    continue
+        pending = iter(dict.fromkeys(tickets))
+        while batch := list(islice(pending, _HANDOFF_MAX_SCOPES)):
+            self._purge_handoff_batch(batch)
+
+    def _purge_handoff_batch(self, tickets):
+        keys = [(self._key("handoff-owner", t), self._key("handoff-gc", t)) for t in tickets]
+        records = iter(self._owner_records(*(key for pair in keys for key in pair)))
+        active, pending = {}, []
+        for ticket, (owner, journal) in zip(tickets, keys, strict=True):
+            reservation, cleanup = next(records), next(records)
+            if reservation is None and cleanup is None:
+                continue
+            if reservation is not None:
                 scope = _PrivateStore(self, reservation["source"])
-                retired, = self._owner_records(scope._retired_key)
-                if retired != {"ticket": _identifier(ticket)}:
-                    raise BufferError("source has not finished retiring the handoff")
-                cleanup = {"retired": scope._retired_key, "fence": scope._fence_key}
-                self._checked_record(journal, cleanup)
-            self._delete_existing([owner, self._key("handoff-offer", ticket),
-                                   self._key("handoff-gate", ticket), self._key("handoff-end", ticket),
-                                   cleanup["retired"], cleanup["fence"]])
-            self._delete_existing([journal])
+                expected = {"retired": scope._retired_key, "fence": scope._fence_key}
+                if cleanup is None:
+                    pending.append((journal, _encode(expected)))
+                    cleanup = expected
+                elif cleanup != expected:
+                    raise CommitConflict("handoff cleanup journal does not match the owner")
+            else:
+                self._check_orphan_journal(cleanup)
+            active[ticket] = owner, journal, cleanup
+        if not active:
+            return
+        markers = self._owner_records(*(c["retired"] for _, _, c in active.values()))
+        prepared = {key for key, _ in pending}
+        controls, journals = [], []
+        for (ticket, (owner, journal, cleanup)), retired in zip(active.items(), markers, strict=True):
+            if (retired is not None or journal in prepared) and retired != {"ticket": _identifier(ticket)}:
+                raise BufferError("source has not finished retiring the handoff")
+            controls.extend((owner, self._key("handoff-offer", ticket), self._key("handoff-gate", ticket),
+                             self._key("handoff-end", ticket), cleanup["retired"], cleanup["fence"]))
+            journals.append(journal)
+        self._handoff_write(pending)
+        self._delete_existing(controls)
+        self._delete_existing(journals)
+        if self._profile:
+            self._profile.add(handoff_purge_batches=1, handoff_purge_scopes=len(active))
+
+    def _check_orphan_journal(self, cleanup):
+        # A previous delete may already have removed both the owner and the retirement marker.
+        retired = cleanup.get("retired") if isinstance(cleanup, dict) else None
+        if not isinstance(retired, str):
+            raise CommitConflict("invalid handoff cleanup journal")
+        scope, _, suffix = retired.rpartition(".handoff.")
+        mode = "p" if self.durable else "m"
+        if (not re.fullmatch(r"hs1\.[0-9a-f]{64}\." + mode, scope) or suffix != _identifier("retired")
+                or cleanup.get("fence") != scope + ".handoff." + _identifier("source")):
+            raise CommitConflict("invalid handoff cleanup targets")
 
     def private_request(self, request_secret=None):
         restoring = request_secret is not None
