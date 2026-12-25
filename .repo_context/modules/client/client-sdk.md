@@ -339,3 +339,17 @@
 - DS_NATIVE_READ_AUTO controls native chain scheduling on the actual issuer. Examine auto_depth_1
   through auto_depth_4 and peak_chains separately from session peak_inflight. Test NativeGroupsTest,
   TestReadIntervalBatches and NativeReadSessionTest.
+
+### Native row selection
+
+- SelectNativeRows snapshots a contiguous signed int64 matrix of slot, logical row and destination.
+  The framework resolves each selected page in its live page table. Private tails are handled locally.
+- HiSparseStore.acquire_native_rows checks every scope and slice and pins each private parent once.
+  PlanNativeRows binds ordered keys and builds exact spans. ReadNativeRows uses ReadNativeIntervals
+  under a released GIL. Release the single receive lease only after all consumers have drained.
+- Standard integrity with scoped native READ is required. Older wheels, strict reads, secondary
+  caches and Python sharding keep the prior path. A decline can only precede submission.
+- DS_NATIVE_READ_PROFILE=1 adds client phase counters for successful calls. Enable before the first
+  read. Worker execution and queue counters are nested and must not be summed with these stages.
+- Run NativeRows GTests, NativeRowsTest and native_read_session_test. On rollback disable
+  HISPARSE_NATIVE_ROWS and drain the original session before replacing the Python package or library.

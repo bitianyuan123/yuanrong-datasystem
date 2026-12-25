@@ -2784,6 +2784,103 @@ class HiSparseStore:
         """Gather verified byte ranges in source order. Use lease.ranges to address each compact view."""
         return self._acquire_sparse_reads(items, scoped=False)
 
+    def supports_native_rows(self):
+        supports = getattr(self._native_reader, "supports_native_rows", None)
+        return (self.integrity_mode == "standard" and self._reads.parallel is None
+                and callable(supports) and supports() is True)
+
+    def select_native_rows(self, rows, page_rows, capacity):
+        if not self.supports_native_rows():
+            raise RuntimeError("Native row selection unavailable")
+        return self._native_reader.select_native_rows(rows, page_rows, capacity)
+
+    def acquire_native_rows(self, selection, pages, source, target, bounds):
+        """Pin each (scope, parent) once. A decline is possible only before transport."""
+        if not self.supports_native_rows():
+            return None
+        profile = self._profile
+        started = perf_counter_ns() if profile else 0
+        pins, parents, slices, entries = {}, {}, [], None
+        checked = {}
+
+        def release(_):
+            while pins:
+                scope, parent = pins.popitem()[1]
+                scope._end_read(parent)
+
+        try:
+            for owner, ref in pages:
+                if type(ref) not in (ObjectRef, PageSlice) or ref.size != source[1]:
+                    return None
+                parent = _physical(ref)
+                tag = owner, parent.key
+                known = checked.get(tag)
+                if known is None:
+                    scope = self._check_read_scope(owner)
+                    if type(scope) in (_PrivateStore, _GrantedStore):
+                        pin = scope, parent.op_id
+                        if pin not in pins:
+                            scope._enter_op(parent.op_id, writing=False)
+                            pins[pin] = scope, parent
+                    if parent.chunk_bytes or scope.requires_full_verification(parent):
+                        return None
+                    key = parents.setdefault(parent.key, len(parents))
+                    checked[tag] = scope, key, parent
+                else:
+                    scope, key, bound = known
+                    if bound is not parent and bound != parent:
+                        raise ValueError("inconsistent native row parent")
+                scope._check_ref(ref)
+                slices.append((key, ref.offset if type(ref) is PageSlice else 0))
+            keys = tuple(parents)
+            scoped = perf_counter_ns() if profile else 0
+            plan = self._native_reader.plan_native_rows(selection, keys, slices, source, target, bounds)
+            if plan is None:
+                return None
+            planned = perf_counter_ns() if profile else 0
+            try:
+                entries, _ = self._reads.reserve((plan,))
+            except ReadWindowFull:
+                return None
+        finally:
+            if entries is None:
+                release(None)
+
+        mode = self.native_read_mode
+        reserved = perf_counter_ns() if profile else 0
+
+        def load(_):
+            buffer = self._native_reader.native_read_rows(mode, keys, plan, trusted=self._native_read_trusted)
+            view = buffer.immutable_data().cast("B").toreadonly()
+            if len(view) != plan.size:
+                view.release()
+                raise ValueError("Incomplete native row window")
+            return buffer, view
+
+        try:
+            lease = self._reads.acquire_one(plan, entries[0][1], True, load, release)
+        except BaseException:
+            if profile:
+                profile.add(**{f"read_native_{mode}_failures": 1})
+            raise
+        try:
+            received = perf_counter_ns() if profile else 0
+            lease.spans = plan.spans
+            lease.copied = plan.copied
+            if profile:
+                profile.add(read_native_calls=1, read_native_keys=len(keys), read_native_ns=received - reserved,
+                            read_native_row_batches=1, read_native_row_keys=len(keys), read_native_row_pages=len(slices),
+                            read_native_row_intervals=plan.intervals, read_native_row_bytes=plan.size,
+                            read_row_scope_ns=scoped - started, read_row_plan_ns=planned - scoped,
+                            read_row_reserve_ns=reserved - planned, read_row_native_ns=received - reserved,
+                            read_row_result_ns=perf_counter_ns() - received,
+                            **{f"read_native_{mode}_calls": 1, f"read_native_{mode}_ranges": plan.intervals,
+                               f"read_native_{mode}_bytes": plan.size})
+            return lease
+        except BaseException:
+            lease.release()
+            raise
+
     def acquire_scoped_sparse_reads(self, items):
         """Read ordered (store, ref, ranges) triples in one staged session, with one lease per item."""
         return self._acquire_sparse_reads(items, scoped=True)
@@ -4199,6 +4296,15 @@ class _Adoption(_SnapshotReader):
 
     def shares_read_session(self, other):
         return self._store.shares_read_session(other)
+
+    def supports_native_rows(self):
+        return self._store.supports_native_rows()
+
+    def select_native_rows(self, rows, page_rows, capacity):
+        return self._store.select_native_rows(rows, page_rows, capacity)
+
+    def acquire_native_rows(self, selection, pages, source, target, bounds):
+        return self._store.acquire_native_rows(selection, pages, source, target, bounds)
 
     def acquire_scoped_reads(self, items):
         return self._store.acquire_scoped_reads(items)

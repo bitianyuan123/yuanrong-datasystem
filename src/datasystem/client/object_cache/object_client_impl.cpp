@@ -30,8 +30,10 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -3063,13 +3065,13 @@ Status ObjectClientImpl::Get(const std::vector<std::string> &objectKeys, int64_t
 
 namespace {
 Status BuildPackedRead(const std::vector<ReadParam> &intervals, std::vector<std::string> &keys,
-                       std::vector<uint64_t> &sizes)
+                       std::vector<uint64_t> &sizes, uint64_t *packedBytes = nullptr)
 {
     constexpr size_t maxPerKey = 256;
     constexpr uint64_t maxBytes = 64 * 1024 * 1024;
     CHECK_FAIL_RETURN_STATUS(!intervals.empty() && Validator::IsBatchSizeUnderLimit(intervals.size()), K_INVALID,
                              "Invalid packed interval count");
-    std::unordered_set<std::string> seen;
+    std::unordered_set<std::string_view> seen;
     uint64_t total = 0;
     uint64_t end = 0;
     size_t count = 0;
@@ -3088,6 +3090,9 @@ Status BuildPackedRead(const std::vector<ReadParam> &intervals, std::vector<std:
         end = part.offset + part.size;
         total += part.size;
         sizes.back() += part.size;
+    }
+    if (packedBytes) {
+        *packedBytes = total;
     }
     return Status::OK();
 }
@@ -3528,7 +3533,8 @@ Status ObjectClientImpl::CloseNativeSession()
 Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
                                          const std::vector<ReadParam> &ranges, uint64_t total,
                                          native_read::Window &window, NativeReadReplyPb &summary,
-                                         native_read::SessionAccess &access)
+                                         native_read::SessionAccess &access,
+                                         native_read::ClientReadProfile::Sample *sample)
 {
 #ifndef USE_URMA
     (void)keys;
@@ -3537,6 +3543,7 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
     (void)window;
     (void)summary;
     (void)access;
+    (void)sample;
     RETURN_STATUS(K_NOT_SUPPORTED, "Native client READ requires URMA");
 #else
     auto &state = nativeReader_;
@@ -3575,6 +3582,9 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
         }
         summary.set_bind_ns(native_read::Elapsed(start));
     }
+    if (sample) {
+        sample->Mark(native_read::ClientReadProfile::DIRECT_LOOKUP);
+    }
     std::shared_ptr<UrmaManager::BufferHandle> slot;
     {
         native_read::SessionAccess::Io io(&access);
@@ -3586,6 +3596,9 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
     window.length = segment.second;
     window.owner = slot;
     window.mapping = shared_from_this();
+    if (sample) {
+        sample->Mark(native_read::ClientReadProfile::DIRECT_ALLOC);
+    }
     bool refreshed = false;
     auto submit = [&](const auto &spans, NativeReadStats &stats) {
         auto read = [&] {
@@ -3622,17 +3635,26 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
 Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std::vector<ReadParam> &ranges,
                                              native_read::Window &window)
 {
+    using Profile = native_read::ClientReadProfile;
+    static const bool profile = GetUint64FromEnv("DS_NATIVE_READ_PROFILE", 0) == 1;
+    std::optional<Profile::Sample> sample;
+    if (profile) {
+        sample.emplace();
+    }
     std::vector<std::string> keys;
     window = {};
-    RETURN_IF_NOT_OK(BuildPackedRead(ranges, keys, window.sizes));
-    RETURN_IF_NOT_OK(CheckValidObjectKeyVector(keys));
     uint64_t total = 0;
-    for (auto size : window.sizes) {
-        total += size;
+    RETURN_IF_NOT_OK(BuildPackedRead(ranges, keys, window.sizes, &total));
+    RETURN_IF_NOT_OK(CheckValidObjectKeyVector(keys));
+    if (sample) {
+        sample->Mark(Profile::BUILD);
     }
     auto &state = nativeReader_;
     static const auto concurrency = GetUint64FromEnv("DS_NATIVE_READ_CONCURRENCY", 1);
     native_read::SessionAccess guard(state, &keys, concurrency);
+    if (sample) {
+        sample->Mark(Profile::ADMIT);
+    }
     RETURN_IF_NOT_OK(IsClientReady());
     CHECK_FAIL_RETURN_STATUS((mode == "client" || mode == "worker") && !state.closed && !state.quarantine
                                  && (state.mode.empty() || mode == state.mode), K_INVALID, "Invalid native read mode");
@@ -3647,6 +3669,9 @@ Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std:
         state.firstKey = keys.front();
     }
     NativeReadReplyPb summary;
+    if (sample) {
+        sample->Mark(Profile::CAPACITY);
+    }
     if (mode == "worker") {
         GetRspPb result;
         uint32_t version = 0;
@@ -3659,6 +3684,9 @@ Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std:
             }
             state.UpdateGauge();
             return rc;
+        }
+        if (sample) {
+            sample->Mark(Profile::PROXY_RPC);
         }
         if (result.native_read().binds() || !state.pendingDrops.empty()) {
             state.proxyKeys.insert(keys.begin(), keys.end());
@@ -3682,7 +3710,10 @@ Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std:
         window.mapping = mapping;
         summary.Swap(result.mutable_native_read());
     } else {
-        RETURN_IF_NOT_OK(PullNativeRanges(keys, ranges, total, window, summary, guard));
+        RETURN_IF_NOT_OK(PullNativeRanges(keys, ranges, total, window, summary, guard, sample ? &*sample : nullptr));
+    }
+    if (sample) {
+        sample->Mark(mode == "worker" ? Profile::PROXY_MAP : Profile::DIRECT_EXECUTE);
     }
     auto data = reinterpret_cast<uintptr_t>(window.data);
     CHECK_FAIL_RETURN_STATUS(window.base && data >= window.base && data - window.base < window.length
@@ -3692,6 +3723,10 @@ Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std:
     state.Record(summary);
     if (summary.binds()) {
         state.UpdateGauge();
+    }
+    if (sample) {
+        sample->Mark(Profile::FINISH);
+        nativeReadProfile_.Record(*sample);
     }
     return Status::OK();
 }

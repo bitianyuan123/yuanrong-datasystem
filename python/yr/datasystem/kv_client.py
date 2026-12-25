@@ -761,6 +761,35 @@ class KVClient:
         if not self.supports_native_reads():
             raise RuntimeError("Native READ is unavailable in these bindings")
 
+    def supports_native_rows(self) -> bool:
+        return self.supports_native_reads() and all(callable(getattr(self._client, name, None)) for name in
+                                                    ("SelectNativeRows", "PlanNativeRows", "ReadNativeRows"))
+
+    def select_native_rows(self, rows, page_rows, capacity):
+        """Snapshot a contiguous int64 [slot, logical row, destination row] array."""
+        return self._client.SelectNativeRows(rows, page_rows, capacity)
+
+    def plan_native_rows(self, selection, keys, slices, source, target, bounds):
+        lengths = []
+        if not keys or len(set(keys)) != len(keys):
+            raise ValueError("Expected unique native row parents")
+        for key in keys:
+            match = _PACKED_MEMORY_KEY.fullmatch(key) if type(key) is str else None
+            if not match or int(match.group(1)) >= 1 << 64:
+                raise ValueError("Invalid native row parent")
+            lengths.append(int(match.group(1)))
+        return self._client.PlanNativeRows(selection, lengths, slices, source, target, bounds, keys)
+
+    def native_read_rows(self, mode, keys, plan, *, trusted=False):
+        """Execute an authorized row plan as one compact native window."""
+        self._check_native_mode(mode, trusted)
+        status, buffer = self._client.ReadNativeRows(mode, keys, plan)
+        if status.is_error():
+            raise RuntimeError(status.to_string())
+        if buffer is None:
+            raise RuntimeError("Missing native row window")
+        return _NativeGroupBuffer(buffer)
+
     def native_read_groups(self, mode: str, groups, *, trusted=False) -> List[ReadOnlyBuffer]:
         """Read ordered (key, tuple of (offset, length)) groups. Each key owns one compact view."""
         self._check_native_mode(mode, trusted)

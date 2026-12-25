@@ -399,6 +399,7 @@ public:
         counters["hot_batches"] = nativeReader_.hotBatches;
         counters["queue_waits"] = nativeReader_.queueWaits;
         counters["queue_wait_ns"] = nativeReader_.queueWaitNs;
+        nativeReadProfile_.Snapshot(counters);
         return counters;
     }
 
@@ -776,6 +777,7 @@ private:
     Status PublishAndBind(const std::string &key, uint64_t size, const std::shared_ptr<IClientWorkerApi> &worker,
                           const FullParam &param, const PublishCall &publish);
     native_read::Session nativeReader_;
+    native_read::ClientReadProfile nativeReadProfile_;
     Status CloseNativeSession();
     Status ReserveNativeGrants(const std::string &mode, const std::string &group, const std::vector<std::string> &keys,
                                NativeReadRequestPb &request);
@@ -788,7 +790,7 @@ private:
                          const NativeReadRequestPb *recovery = nullptr, native_read::SessionAccess *access = nullptr);
     Status PullNativeRanges(const std::vector<std::string> &keys, const std::vector<ReadParam> &ranges,
                             uint64_t total, native_read::Window &window, NativeReadReplyPb &summary,
-                            native_read::SessionAccess &access);
+                            native_read::SessionAccess &access, native_read::ClientReadProfile::Sample *sample);
     friend Buffer;
     friend DeviceBuffer;
     friend ClientDeviceObjectManager;
