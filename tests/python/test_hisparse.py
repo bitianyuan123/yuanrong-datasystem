@@ -2034,6 +2034,56 @@ class BatchedHandoffTest(unittest.TestCase):
             self.assertEqual(bytes(lease.view), bytes([2]))
         self.finish(adopted)
 
+    def test_drained_group_merges_reference_and_delete_phases(self):
+        self.prepare(256)
+        self.open()
+        held = self.d.adopt_handoffs(self.children().values())
+        with patch.object(self.kv, "decrease_refs", wraps=self.kv.decrease_refs) as drop, \
+                patch.object(self.kv, "delete", wraps=self.kv.delete) as delete:
+            self.d.release_adopted_handoffs(held.values())
+            self.d.release_adopted_handoffs(held.values())
+        self.assertEqual(drop.call_count, 1)
+        self.assertEqual(len(drop.call_args.args[0]), 256)
+        self.assertEqual([len(c.args[0]) for c in delete.call_args_list], [256, 512, 256, 256])
+        self.assertEqual(len(self.kv.groups[-1]), 256)
+        self.assertEqual(self.d.profile_snapshot()["handoff_release_scopes"], 256)
+        self.finish(held)
+
+    def test_group_release_waits_for_drain_and_retries_failed_stages(self):
+        self.prepare()
+        self.open()
+        held = self.d.adopt_handoffs(self.children().values())
+        with self.assertRaises(ValueError):
+            self.p.release_adopted_handoffs(held.values())
+        with self.assertRaises(ValueError):
+            self.d.release_adopted_handoffs([held["0"], held["0"]])
+        with held["3"].store.acquire_read(held["3"].shards["kv"]):
+            with self.assertRaises(BufferError):
+                self.d.release_adopted_handoffs(held.values())
+            with held["1"].store.acquire_read(held["1"].shards["kv"]) as lease:
+                self.assertEqual(bytes(lease.view), b"\x01")
+        drop = self.kv.decrease_refs
+
+        def partial(keys):
+            drop(keys[:-1])
+            return keys[-1:]
+
+        with patch.object(self.kv, "decrease_refs", side_effect=partial), self.assertRaises(IncompleteRelease):
+            self.d.release_adopted_handoffs(held.values())
+        self.assertEqual(sum(self.kv.references.values()), 1)
+        self.assertTrue(all(self.kv.exist([h.shards["kv"].key for h in held.values()])))
+        for failure in (held["2"].shards["kv"].key, ".intent."):
+            self.kv.fail_delete = failure
+            with self.assertRaises(RuntimeError):
+                self.d.release_adopted_handoffs(held.values())
+            self.assertFalse(any(self.kv.references.values()))
+        self.kv.fail_write = "handoff."
+        with self.assertRaises(TimeoutError):
+            self.d.release_adopted_handoffs(held.values())
+        held["0"].release()
+        self.d.release_adopted_handoffs(held.values())
+        self.finish(held)
+
     def test_partial_gate_and_receipt_responses_recover_without_repinning(self):
         self.prepare()
         self.open()
@@ -2172,7 +2222,9 @@ class BatchedHandoffTest(unittest.TestCase):
             adopted = self.d.claim_handoff("request", "D").adopt()
             self.assertEqual([len(call.args[0]) for call in holds.call_args_list], [10000, 1])
         owner.finish_handoff("request")
-        adopted.release()
+        with patch.object(self.kv, "decrease_refs", wraps=self.kv.decrease_refs) as drop:
+            adopted.release()
+            self.assertEqual([len(call.args[0]) for call in drop.call_args_list], [10000, 1])
         self.p.purge_handoffs_offline(["request"])
         self.assertFalse(self.kv.values)
         self.assertFalse(any(self.kv.references.values()))

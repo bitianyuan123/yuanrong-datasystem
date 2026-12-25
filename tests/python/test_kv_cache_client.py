@@ -780,8 +780,7 @@ class TestKVClientMethods(unittest.TestCase):
                 with handle.store.acquire_read(refs[name]) as lease:
                     self.assertEqual(bytes(lease.view), name.encode() * 4096)
         finally:
-            for handle in held.values():
-                handle.release()
+            d.release_adopted_handoffs(held.values())
         self.assertEqual(producer.query_object_sizes([r.key for r in refs.values()]), [0] * len(refs))
         p.purge_handoffs_offline([*owners, "request"])
 

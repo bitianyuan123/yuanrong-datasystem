@@ -3038,6 +3038,80 @@ class HiSparseStore:
             for _, store in todo:
                 store._finish_adopted()
 
+    def release_adopted_handoffs(self, holders):
+        """Retire drained sources from one request. Retry incomplete phases on the original handles."""
+        selected = {}
+        for held in holders:
+            if not isinstance(held, AdoptedHandoff) or held._claim._parent is not self:
+                raise ValueError("foreign handoff holder")
+            if len(selected) == _HANDOFF_MAX_SCOPES or held.ticket in selected:
+                raise ValueError("expected at most 256 distinct handoff holders")
+            selected[held.ticket] = held
+        claims = [h._claim for h in selected.values()]
+        if not claims or len({(c._parent_id, c.claimant) for c in claims}) != 1:
+            raise ValueError("expected holders from one request")
+        if len(claims) > 1 and claims[0]._parent_id is None:
+            raise ValueError("batch retirement requires a request root")
+        claims[0]._registry.check_process()
+        with ExitStack() as locks:
+            for claim in sorted(claims, key=id):
+                locks.enter_context(claim._lock)
+            pending = [h for h in selected.values() if not h._released]
+            if not pending:
+                return
+            if any(not h._confirmed or h._claim._adoption is not h for h in pending):
+                raise RuntimeError("unconfirmed handoff adoption")
+            sources = [h._claim._source for h in pending]
+            with ExitStack() as guards:
+                for source in sorted(sources, key=id):
+                    guards.enter_context(source._lock)
+                    if source._active:
+                        raise BufferError("drain adopted reads and DMA before release")
+                for source in sources:
+                    source._closed = True
+            if self._worker_reads is not None:
+                keys = (ref.key for h in pending for ref in h.shards.values())
+                while batch := list(islice(keys, _NATIVE_GET_LIMIT)):
+                    self._worker_reads.release(batch)
+            AdoptedHandoff._drop_many(self, pending)
+            self._delete_existing([self._key("handoff-offer", h.ticket) for h in pending])
+            links = (k for h in pending for k in self._handoff_links(h.ticket, h._claim._links))
+            while batch := list(islice(links, _NATIVE_GET_LIMIT)):
+                self._delete_existing(batch)
+            self._discard_adopted(sources)
+            self._handoff_write([(h._claim._source._retired_key, _encode({"ticket": _identifier(h.ticket)}))
+                                 for h in pending])
+            self._delete_existing([source._fence_key for source in sources])
+            for held in pending:
+                held._released = True
+                claim = held._claim
+                claim._verdict = "released"
+                claim._adoption = None
+                claim._registry.remove(claim)
+            if self._profile:
+                self._profile.add(handoff_release_batches=1, handoff_release_scopes=len(pending))
+
+    def _discard_adopted(self, sources):
+        ops = ((source, op) for source in sources for op in tuple(source._ops))
+        while batch := list(islice(ops, PrivateRequest.max_close_batch_size)):
+            grouped, intents = {}, []
+            for source, op in batch:
+                grouped.setdefault(source, []).append(op)
+                if not op.startswith(_BOUND_PREFIX):
+                    intents.append(source._key("intent", op))
+            lookup = dict(zip(intents, self._owner_records(*intents), strict=True))
+            targets, live = [], []
+            for source, ids in grouped.items():
+                payloads, records = source._retire_keys(ids, lookup=lookup)
+                targets.extend(payloads)
+                live.extend(records)
+            self._delete_existing(targets)
+            self._delete_known(live)
+            for source, ids in grouped.items():
+                source._ops.difference_update(ids)
+            if self._profile:
+                self._profile.add(close_batch_groups=1, close_batch_ops=len(batch))
+
     def purge_handoffs_offline(self, tickets):
         """Reclaim retired control records in a quiesced namespace; tickets cannot be reused."""
         for ticket in dict.fromkeys(tickets):
@@ -3668,7 +3742,7 @@ class _PrivateStore(HiSparseStore):
     def discard(self, ref):
         self.discard_batch([ref])
 
-    def _retire_keys(self, op_ids, expected=None, *, known=False):
+    def _retire_keys(self, op_ids, expected=None, *, known=False, lookup=None):
         targets, live_intents, ordinary, missing = [], [], [], []
         for op_id in op_ids:
             bound = self.bound_ref(op_id)
@@ -3684,6 +3758,8 @@ class _PrivateStore(HiSparseStore):
             if len(values) != len(intents) or any(value is None for value in values):
                 raise CommitConflict("missing private retirement intent")
             records = [json.loads(value) for value in values]
+        elif lookup is not None:
+            records = [lookup[key] for key in intents]
         else:
             records = self._owner_records(*intents)
         for op_id, intent, record in zip(ordinary, intents, records):
@@ -4255,30 +4331,33 @@ class AdoptedHandoff:
                     rollback.callback(held._drop_refs)
             raise
 
+    @staticmethod
+    def _drop_many(parent, holders):
+        refs = [ref for h in holders for ref in h._holds]
+        with ExitStack() as locks:
+            for ref in sorted(refs, key=id):
+                locks.enter_context(ref._lock)
+            entries = ((key, ref) for ref in refs for key in ref._keys)
+            while chunk := list(islice(entries, _NATIVE_GET_LIMIT)):
+                batch = [key for key, _ in chunk]
+                if len(set(batch)) != len(batch):
+                    raise CommitConflict("private payload belongs to two scopes")
+                try:
+                    failed = set(parent._reader.decrease_refs(batch))
+                    if not failed.issubset(batch):
+                        raise RuntimeError("unexpected reference release response")
+                except Exception as exc:
+                    raise IncompleteRelease(chunk[0][1]) from exc
+                dropped = set(batch) - failed
+                for ref in {id(ref): ref for _, ref in chunk}.values():
+                    ref._keys = [k for k in ref._keys if k not in dropped]
+                if parent._profile:
+                    parent._profile.add(handoff_decrease_calls=1, handoff_decrease_keys=len(batch))
+                if failed:
+                    raise IncompleteRelease(next(ref for key, ref in chunk if key in failed))
+        for held in holders:
+            held._holds.clear()
+
     def release(self):
         """Retry on this handle after any uncertain retirement. Never infer a drain from time."""
-        claim = self._claim
-        claim._registry.check_process()
-        with claim._lock:
-            if self._released:
-                return
-            if not self._confirmed:
-                raise RuntimeError("unconfirmed handoff adoption")
-            source, parent = claim._source, claim._parent
-            with source._lock:
-                if source._active:
-                    raise BufferError("drain adopted reads and DMA before release")
-                source._closed = True
-            self.store.release_worker_reads()
-            self._drop_refs()
-            parent._delete_offer(self.ticket, claim._links)
-            ops = tuple(source._ops)
-            width = PrivateRequest.max_close_batch_size
-            for start in range(0, len(ops), width):
-                source._discard_group(ops[start:start + width])
-            source._checked_record(source._retired_key, {"ticket": _identifier(self.ticket)})
-            source._delete_existing([source._fence_key])
-            self._released = True
-            claim._verdict = "released"
-            claim._adoption = None
-            claim._registry.remove(claim)
+        self._claim._parent.release_adopted_handoffs([self])
