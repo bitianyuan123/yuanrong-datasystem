@@ -14,7 +14,9 @@
 #include <gtest/gtest.h>
 #include <future>
 #include <thread>
+#include <unordered_set>
 #include "datasystem/common/rdma/native_read_plan.h"
+#include "datasystem/common/rdma/urma_send_lane.h"
 
 namespace datasystem::urma_read {
 namespace {
@@ -363,6 +365,229 @@ struct MockSignal {
     void NotifyAll() { ++notifications; }
     Result WaitFor(std::chrono::milliseconds) { return { false }; }
 };
+
+using RouteGroup = CompletionGroup<MockSignal>;
+
+struct RouteEvent {
+    void NotifyAll() { ++notifications; }
+    void SetLocalPortId(uint16_t id) { port = id; }
+    void SetLocalPortChipId(uint32_t id) { chip = id; }
+    void AttachReadGroup(const std::shared_ptr<RouteGroup> &value, size_t pos)
+    {
+        group = value;
+        index = pos;
+    }
+    void AttachReadTrace(const std::shared_ptr<ChainTrace> &, size_t) {}
+    std::shared_ptr<RouteGroup> group;
+    size_t index = 0;
+    uint32_t port = 0;
+    uint32_t chip = 0;
+    std::atomic<int> notifications{ 0 };
+};
+
+using Routes = ReadRoutes<RouteEvent, int, RouteGroup, ChainTrace>;
+using Registration = Routes::Registration;
+
+static auto ReadBytes(size_t index)
+{
+    return static_cast<uint32_t>(index + 100);
+}
+
+static auto MakeEvent(const std::shared_ptr<int> &, const Routes::Item &data, uint64_t created)
+{
+    EXPECT_EQ(created, 7U);
+    EXPECT_GE(data.bytes, 100U);
+    auto event = std::make_shared<RouteEvent>();
+    event->port = data.port;
+    event->chip = data.chip;
+    return event;
+}
+
+TEST(NativeReadPlan, RouteIdsShareTheNormalSequenceWithoutOverlap)
+{
+    constexpr uint64_t width = uint64_t{ 1 } << 40;
+    std::atomic<uint64_t> sequence{ width - 3 };
+    EXPECT_EQ(ReserveRouteIds(sequence, 2), width);
+    EXPECT_EQ(sequence.fetch_add(1), width + 2);
+    auto claim = [&](bool grouped) {
+        std::vector<uint64_t> ids;
+        for (size_t i = 0; i < 1024; ++i) {
+            auto count = grouped ? i % 31 + 2 : 1;
+            auto first = grouped ? ReserveRouteIds(sequence, count) : sequence.fetch_add(1);
+            if (grouped) {
+                EXPECT_EQ(first % ROUTE_WIDTH, 0U);
+            }
+            for (size_t j = 0; j < count; ++j) {
+                ids.push_back((first + j) & (width - 1));
+            }
+        }
+        return ids;
+    };
+    auto a = std::async(std::launch::async, claim, true);
+    auto b = std::async(std::launch::async, claim, true);
+    auto all = claim(false);
+    for (auto *part : { &a, &b }) {
+        auto items = part->get();
+        all.insert(all.end(), items.begin(), items.end());
+    }
+    std::sort(all.begin(), all.end());
+    EXPECT_EQ(std::adjacent_find(all.begin(), all.end()), all.end());
+}
+
+TEST(NativeReadPlan, RoutesPublishOnceAndRejectCollisionsAndStaleTags)
+{
+    Routes routes;
+    MockSignal::notifications = 0;
+    auto owner = std::make_shared<int>(3);
+    auto group = std::make_shared<RouteGroup>(CHAIN);
+    auto trace = std::make_shared<ChainTrace>(CHAIN);
+    constexpr uint64_t next = Routes::CAPACITY * ROUTE_WIDTH;
+    constexpr PollTiming poll{ 10, 11 };
+    ASSERT_EQ(routes.Insert(0, CHAIN, owner, group, trace, 7, ReadBytes), Registration::REGISTERED);
+    ASSERT_EQ(routes.Insert(0, 2, owner, group, trace, 7, ReadBytes), Registration::INVALID);
+    ASSERT_EQ(routes.Insert(1, 2, owner, group, trace, 7, ReadBytes), Registration::INVALID);
+    ASSERT_EQ(routes.Insert(next, 2, owner, group, trace, 7, ReadBytes), Registration::BUSY);
+    EXPECT_FALSE(routes.Dispatch(next, false, poll));
+    EXPECT_FALSE(routes.Erase(next, CHAIN));
+    for (size_t i = CHAIN - 1; i > 0; --i) {
+        EXPECT_TRUE(routes.Dispatch(i, false, poll));
+        EXPECT_TRUE(routes.Dispatch(i, false, poll));
+    }
+    EXPECT_FALSE(group->Success(CHAIN, 0));
+    EXPECT_EQ(MockSignal::notifications, 0);
+    EXPECT_TRUE(routes.Dispatch(0, false, poll));
+    EXPECT_TRUE(group->Success(CHAIN, 0));
+    EXPECT_EQ(trace->pending, 0U);
+    EXPECT_EQ(MockSignal::notifications, 1);
+    EXPECT_TRUE(routes.Erase(0, CHAIN));
+    EXPECT_EQ(routes.Size(), 0U);
+    auto replacement = std::make_shared<RouteGroup>(2);
+    ASSERT_EQ(routes.Insert(next, 2, owner, replacement, nullptr, 7, ReadBytes), Registration::REGISTERED);
+    EXPECT_FALSE(routes.Dispatch(0, false, poll));
+    EXPECT_FALSE(routes.Contains(next + 2));
+    EXPECT_FALSE(replacement->Success(2, 0));
+    EXPECT_TRUE(routes.Erase(next, 2));
+}
+
+TEST(NativeReadPlan, BatchedCqeDispatchPreservesMixedKeysAndFailureFallback)
+{
+    Routes routes;
+    MockSignal::notifications = 0;
+    auto owner = std::make_shared<int>(3);
+    auto a = std::make_shared<RouteGroup>(4);
+    auto b = std::make_shared<RouteGroup>(2);
+    auto trace = std::make_shared<ChainTrace>(4);
+    ASSERT_EQ(routes.Insert(0, 4, owner, a, trace, 7, ReadBytes), Registration::REGISTERED);
+    ASSERT_EQ(routes.Insert(32, 2, owner, b, nullptr, 7, ReadBytes), Registration::REGISTERED);
+    std::shared_ptr<RouteEvent> individual;
+    ASSERT_TRUE(routes.Materialize(33, individual, MakeEvent));
+    std::unordered_set<uint64_t> legacy;
+    uint64_t keys[]{ 3, 7, 0, 0, 33, 32, 33, 2, 1, 64 };
+    routes.DispatchBatch(keys, std::size(keys), PollTiming{ 7, 8 }, legacy, true);
+    EXPECT_EQ(legacy.size(), 8U);
+    EXPECT_EQ(MockSignal::notifications, 0);
+    EXPECT_FALSE(a->Success(4, 0));
+    legacy.clear();
+    routes.DispatchBatch(keys, std::size(keys), PollTiming{ 7, 8 }, legacy, false);
+    EXPECT_EQ(legacy, (std::unordered_set<uint64_t>{ 7, 33, 64 }));
+    EXPECT_TRUE(a->Success(4, 0));
+    EXPECT_EQ(trace->pending, 0U);
+    EXPECT_EQ(trace->poll.end, 8U);
+    EXPECT_FALSE(b->Success(2, 0));
+    EXPECT_EQ(MockSignal::notifications, 1);
+    ASSERT_FALSE(routes.Dispatch(33, true, PollTiming{ 8, 9 }));
+    individual->NotifyAll();
+    individual->group->Complete(individual->index, true);
+    EXPECT_FALSE(b->Success(2, 0));
+    EXPECT_EQ(MockSignal::notifications, 2);
+    EXPECT_TRUE(routes.Erase(0, 4));
+    EXPECT_TRUE(routes.Erase(32, 2));
+}
+
+TEST(NativeReadPlan, RoutesPartialPostReplaysEarlyCqeAndRetainsLateItem)
+{
+    Routes routes;
+    auto owner = std::make_shared<int>(3);
+    auto group = std::make_shared<RouteGroup>(6);
+    constexpr PollTiming poll{ 10, 11 };
+    ASSERT_EQ(routes.Insert(64, 6, owner, group, nullptr, 7, ReadBytes), Registration::REGISTERED);
+    ASSERT_TRUE(routes.Erase(67, 3));
+    EXPECT_FALSE(routes.Dispatch(67, false, poll));
+    EXPECT_FALSE(routes.Erase(64, 6));
+    EXPECT_FALSE(group->Success(3, 0));
+    EXPECT_TRUE(routes.ObservePort(64, 10, 11).value());
+    EXPECT_FALSE(routes.ObservePort(64, 11, 12).value());
+    EXPECT_TRUE(routes.Dispatch(64, false, poll));
+    std::shared_ptr<RouteEvent> ready, failed, late;
+    ASSERT_TRUE(routes.Materialize(64, ready, MakeEvent));
+    EXPECT_EQ(ready->notifications.load(), 1);
+    EXPECT_EQ(ready->port, 10U);
+    EXPECT_EQ(ready->chip, 11U);
+    EXPECT_TRUE(routes.Erase(64));
+    EXPECT_FALSE(routes.Dispatch(65, true, poll));
+    ASSERT_TRUE(routes.Materialize(65, failed, MakeEvent));
+    EXPECT_EQ(failed->notifications.load(), 0);
+    failed->NotifyAll();
+    failed->group->Complete(failed->index, true);
+    EXPECT_TRUE(routes.Dispatch(65, true, poll));
+    EXPECT_TRUE(routes.Erase(65));
+    ASSERT_TRUE(routes.Materialize(66, late, MakeEvent));
+    EXPECT_EQ(routes.Size(), 1U);
+    EXPECT_TRUE(routes.ObservePort(66, 12, 13).value());
+    EXPECT_EQ(late->port, 12U);
+    EXPECT_FALSE(routes.Dispatch(66, false, poll));
+    std::shared_ptr<RouteEvent> same;
+    ASSERT_TRUE(routes.Materialize(66, same, MakeEvent));
+    EXPECT_EQ(late, same);
+    EXPECT_EQ(late->notifications.load(), 0);
+    EXPECT_TRUE(routes.Erase(66));
+    late->NotifyAll();
+    late->group->Complete(late->index, false);
+    EXPECT_FALSE(group->Success(6, 0));
+    EXPECT_EQ(routes.Size(), 0U);
+}
+
+TEST(NativeReadPlan, RoutesPromoteRacingCqeWithoutLostOrDuplicateWake)
+{
+    Routes routes;
+    auto owner = std::make_shared<int>(3);
+    auto group = std::make_shared<RouteGroup>(CHAIN);
+    ASSERT_EQ(routes.Insert(0, CHAIN, owner, group, nullptr, 7, ReadBytes), Registration::REGISTERED);
+    std::array<std::shared_ptr<RouteEvent>, CHAIN> waiters;
+    std::thread poll([&] {
+        for (size_t i = 0; i < CHAIN; ++i) {
+            if (routes.Dispatch(i, false, PollTiming{ 10, 11 })) {
+                continue;
+            }
+            std::shared_ptr<RouteEvent> event;
+            ASSERT_TRUE(routes.Materialize(i, event, MakeEvent));
+            event->NotifyAll();
+            event->group->Complete(event->index, false);
+        }
+    });
+    for (size_t i = CHAIN; i > 0; --i) {
+        EXPECT_TRUE(routes.Materialize(i - 1, waiters[i - 1], MakeEvent));
+    }
+    poll.join();
+    for (const auto &event : waiters) {
+        ASSERT_NE(event, nullptr);
+        EXPECT_EQ(event->notifications.load(), 1);
+    }
+    EXPECT_TRUE(group->Success(CHAIN, 0));
+    EXPECT_TRUE(routes.Erase(0, CHAIN));
+}
+
+TEST(NativeReadPlan, CompactLaneRejectsRequestsFromOtherGenerations)
+{
+    UrmaSendLaneLease compact(nullptr, 32, nullptr, 16);
+    EXPECT_FALSE(compact.OwnsRequestId(31));
+    EXPECT_TRUE(compact.OwnsRequestId(32));
+    EXPECT_TRUE(compact.OwnsRequestId(47));
+    EXPECT_FALSE(compact.OwnsRequestId(48));
+    EXPECT_FALSE(compact.OwnsRequestId((uint64_t{ 1 } << 40) - 1));
+    UrmaSendLaneLease legacy(nullptr, 32);
+    EXPECT_TRUE(legacy.OwnsRequestId(48));
+}
 
 TEST(NativeReadPlan, CqeMaskToleratesReorderingButRejectsLossAndFailedWr)
 {

@@ -23,6 +23,7 @@
 #include <limits>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -50,11 +51,36 @@ struct Selection {
     uint64_t pageRows = 0;
 };
 
-struct PageHash {
-    size_t operator()(const std::pair<uint64_t, uint64_t> &page) const
+// Entries are one-based ordinals into existing vectors, never truncated object keys.
+class Ordinals {
+public:
+    explicit Ordinals(size_t count)
     {
-        return std::hash<uint64_t>()(page.first * 0x9e3779b97f4a7c15ULL + page.second);
+        if (count > MAX_SPANS) {
+            throw std::invalid_argument("Invalid native ordinal count");
+        }
+        size_t slots = 1;
+        while (slots < count * 2) {
+            slots *= 2;
+        }
+        slots_.resize(slots);
     }
+
+    template <typename Matches>
+    uint16_t &Find(uint64_t value, Matches matches)
+    {
+        uint64_t h = (value ^ (value >> 32)) * 0x9e3779b97f4a7c15ULL;
+        const size_t mask = slots_.size() - 1;
+        size_t pos = (h ^ (h >> 32)) & mask;
+        while (slots_[pos] && !matches(slots_[pos] - 1)) {
+            pos = (pos + 1) & mask;
+        }
+        return slots_[pos];
+    }
+
+private:
+    static_assert(MAX_SPANS < UINT16_MAX);
+    std::vector<uint16_t> slots_;
 };
 
 inline std::shared_ptr<Selection> Select(const std::vector<Row> &rows, uint64_t pageRows, uint64_t capacity)
@@ -66,12 +92,11 @@ inline std::shared_ptr<Selection> Select(const std::vector<Row> &rows, uint64_t 
     result->pageRows = pageRows;
     result->items.reserve(rows.size());
     result->pages.reserve(rows.size());
-    std::unordered_map<std::pair<uint64_t, uint64_t>, size_t, PageHash> pages;
-    pages.reserve(rows.size());
-    std::vector<size_t> dense(capacity <= 4 * rows.size() ? capacity : 0, SIZE_MAX);
-    std::unordered_map<uint64_t, size_t> sparse;
+    Ordinals pages(rows.size());
+    std::vector<uint16_t> dense(capacity <= 4 * rows.size() ? capacity : 0);
+    std::optional<Ordinals> sparse;
     if (dense.empty()) {
-        sparse.reserve(rows.size());
+        sparse.emplace(rows.size());
     }
     for (const auto &[slot, source, dest] : rows) {
         if (slot < 0 || source < 0 || dest < 0 || static_cast<uint64_t>(dest) >= capacity) {
@@ -79,25 +104,33 @@ inline std::shared_ptr<Selection> Select(const std::vector<Row> &rows, uint64_t 
         }
         const auto block = source / pageRows;
         const auto row = source % pageRows;
-        auto [page, fresh] = pages.emplace(std::make_pair(slot, block), pages.size());
-        auto &position = dense.empty() ? sparse.try_emplace(dest, SIZE_MAX).first->second : dense[dest];
-        if (position != SIZE_MAX) {
-            const auto &prev = result->items[position];
-            if (page->second != prev.page || row != prev.row) {
+        const auto owner = static_cast<uint64_t>(slot);
+        const auto target = static_cast<uint64_t>(dest);
+        auto &ordinal = pages.Find(owner * 0x517cc1b727220a95ULL + block, [&](size_t i) {
+            const auto &entry = result->pages[i];
+            return std::get<0>(entry) == owner && std::get<1>(entry) == block;
+        });
+        auto &position = sparse ? sparse->Find(target, [&](size_t i) { return result->items[i].target == target; })
+                                : dense[target];
+        if (position) {
+            const auto &prev = result->items[position - 1];
+            if (ordinal != prev.page + 1 || row != prev.row) {
                 throw std::invalid_argument("Conflicting native row destinations");
             }
             continue;
         }
-        position = result->items.size();
-        if (fresh) {
-            result->pages.emplace_back(slot, block, 0, row);
+        position = static_cast<uint16_t>(result->items.size() + 1);
+        if (!ordinal) {
+            result->pages.emplace_back(owner, block, 0, row);
+            ordinal = static_cast<uint16_t>(result->pages.size());
         }
-        auto &entry = result->pages[page->second];
+        const size_t page = ordinal - 1;
+        auto &entry = result->pages[page];
         if (pageRows <= 64) {
             std::get<2>(entry) |= uint64_t{ 1 } << row;
         }
         std::get<3>(entry) = std::max(std::get<3>(entry), row);
-        result->items.push_back({ page->second, row, static_cast<uint64_t>(dest) });
+        result->items.push_back({ page, row, target });
     }
     return result;
 }
@@ -228,6 +261,38 @@ struct Piece {
     size_t key;
     uint64_t source;
     size_t index;
+
+    Piece Unpack() const { return *this; }
+
+    bool operator<(const Piece &other) const
+    {
+        return std::tie(key, source, index) < std::tie(other.key, other.source, other.index);
+    }
+};
+
+// The upper and lower 14 bits hold parent and span ordinals. No object is addressed by its hash.
+struct PackedPiece {
+    static constexpr size_t BITS = 14;
+    static constexpr uint64_t LIMIT = uint64_t{ 1 } << (64 - 2 * BITS);
+    static_assert(MAX_SPANS < (1U << BITS));
+
+    PackedPiece(size_t key, uint64_t source, size_t index)
+        : word((static_cast<uint64_t>(key) << (64 - BITS)) | (source << BITS) | index)
+    {
+    }
+
+    bool operator<(const PackedPiece &other) const
+    {
+        return word < other.word;
+    }
+
+    Piece Unpack() const
+    {
+        return { static_cast<size_t>(word >> (64 - BITS)), (word >> BITS) & (LIMIT - 1),
+                 static_cast<size_t>(word & ((1U << BITS) - 1)) };
+    }
+
+    uint64_t word;
 };
 
 inline bool IsInterleavedC4(const Layout &src)
@@ -246,7 +311,8 @@ inline bool C4PlanesEnabled()
 }
 
 // Each parent owns one compact window. Duplicate rows keep the same two offsets.
-inline void ScatterC4(const std::vector<Piece> &pieces, Plan &out)
+template <typename T = Piece>
+inline void ScatterC4(const std::vector<T> &pieces, Plan &out)
 {
     if (std::any_of(out.ranges.begin(), out.ranges.end(), [](const auto &range) {
             return range.length != 584 || range.offset % 584;
@@ -255,7 +321,8 @@ inline void ScatterC4(const std::vector<Piece> &pieces, Plan &out)
     }
     size_t key = SIZE_MAX;
     int64_t base = 0;
-    for (const auto &p : pieces) {
+    for (const auto &item : pieces) {
+        const auto p = item.Unpack();
         auto &value = out.spans[p.index];
         if (p.key != key) {
             key = p.key;
@@ -268,16 +335,15 @@ inline void ScatterC4(const std::vector<Piece> &pieces, Plan &out)
     out.c4Planes = true;
 }
 
-inline bool Compact(std::vector<Piece> &pieces, Plan &out, bool interleaved = false)
+template <typename T>
+inline bool Compact(std::vector<T> &pieces, Plan &out, bool interleaved = false)
 {
-    auto bySource = [](const Piece &a, const Piece &b) {
-        return std::tie(a.key, a.source) < std::tie(b.key, b.source);
-    };
-    if (!std::is_sorted(pieces.begin(), pieces.end(), bySource)) {
-        std::sort(pieces.begin(), pieces.end(), bySource);
+    if (!std::is_sorted(pieces.begin(), pieces.end())) {
+        std::sort(pieces.begin(), pieces.end());
     }
     size_t count = 0;
-    for (const auto &p : pieces) {
+    for (const auto &item : pieces) {
+        const auto p = item.Unpack();
         auto &span = out.spans[p.index];
         const auto length = interleaved ? uint64_t{ 584 } : static_cast<uint64_t>(span[2]);
         const bool newKey = out.ranges.empty() || out.ranges.back().key != p.key;
@@ -309,33 +375,21 @@ inline bool Compact(std::vector<Piece> &pieces, Plan &out, bool interleaved = fa
     return true;
 }
 
-inline std::shared_ptr<Plan> Build(const Selection &selection, const std::vector<uint64_t> &lengths,
-                                   const std::vector<Slice> &slices, const Layout &src, const Layout &dst,
-                                   const std::vector<uint64_t> &bounds)
+template <typename T>
+inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::vector<uint64_t> &lengths,
+                                         const std::vector<Slice> &slices, const Layout &src, const Layout &dst,
+                                         const std::vector<uint64_t> &bounds)
 {
-    if (lengths.empty() || selection.pages.empty() || selection.items.empty() || !src.bytes
-        || selection.pageRows != src.rows || src.segments.empty() || src.segments.size() != dst.segments.size()
-        || bounds.empty() || slices.size() % selection.pages.size()
-        || slices.size() / selection.pages.size() != bounds.size()) {
-        throw std::invalid_argument("Inconsistent native row plan");
-    }
-    if (bounds.size() > MAX_SPANS / selection.items.size() / src.segments.size()) {
-        return nullptr;
-    }
-    src.Validate();
-    dst.Validate();
-    for (size_t i = 0; i < src.segments.size(); ++i) {
-        if (src.segments[i][2] != dst.segments[i][2]) {
-            throw std::invalid_argument("Incompatible native segments");
-        }
-    }
     auto result = std::make_shared<Plan>();
-    std::vector<Piece> pieces;
+    std::vector<T> pieces;
     const size_t count = bounds.size() * selection.items.size() * src.segments.size();
     result->sizes.resize(lengths.size());
     result->spans.reserve(count);
-    result->ranges.reserve(count);
     const bool joined = IsInterleavedC4(src);
+    const bool pair = dst.rows == 1 && dst.segments.size() == 2 && dst.segments[0][0] == 0
+                      && dst.segments[1][0] == dst.segments[0][2]
+                      && dst.segments[0][2] + dst.segments[1][2] == dst.bytes;
+    result->ranges.reserve(joined ? count / 2 : count);
     pieces.reserve(joined ? count / 2 : count);
     for (size_t layer = 0; layer < bounds.size(); ++layer) {
         if (bounds[layer] > INT64_MAX) {
@@ -344,8 +398,7 @@ inline std::shared_ptr<Plan> Build(const Selection &selection, const std::vector
         const auto bound = bounds[layer];
         const auto lastBlock = bound / dst.bytes;
         for (const auto &row : selection.items) {
-            const auto block = row.target / dst.rows;
-            const auto position = row.target % dst.rows;
+            const auto block = pair ? row.target : row.target / dst.rows;
             if (row.page >= selection.pages.size() || row.row >= src.rows || block > lastBlock) {
                 throw std::invalid_argument("Invalid native row selection");
             }
@@ -354,6 +407,23 @@ inline std::shared_ptr<Plan> Build(const Selection &selection, const std::vector
             if (key >= lengths.size() || base > lengths[key] || src.bytes > lengths[key] - base || base % src.bytes) {
                 throw std::invalid_argument("Invalid native page slice");
             }
+            if (pair) {
+                if (block == lastBlock) {
+                    throw std::invalid_argument("Native row exceeds buffer");
+                }
+                const auto &[a, strideA, bytesA] = src.segments[0];
+                const auto &[b, strideB, bytesB] = src.segments[1];
+                const auto index = result->spans.size();
+                pieces.push_back({ key, base + a + row.row * strideA, index });
+                if (!joined) {
+                    pieces.push_back({ key, base + b + row.row * strideB, index + 1 });
+                }
+                result->spans.push_back({ 0, static_cast<int64_t>(start), static_cast<int64_t>(bytesA) });
+                result->spans.push_back({ 0, static_cast<int64_t>(start + bytesA), static_cast<int64_t>(bytesB) });
+                result->copied += dst.bytes;
+                continue;
+            }
+            const auto position = row.target % dst.rows;
             for (size_t i = 0; i < src.segments.size(); ++i) {
                 const auto &[offset, stride, length] = src.segments[i];
                 const auto from = base + offset + row.row * stride;
@@ -379,6 +449,34 @@ inline std::shared_ptr<Plan> Build(const Selection &selection, const std::vector
         ScatterC4(pieces, *result);
     }
     return result;
+}
+
+inline std::shared_ptr<Plan> Build(const Selection &selection, const std::vector<uint64_t> &lengths,
+                                   const std::vector<Slice> &slices, const Layout &src, const Layout &dst,
+                                   const std::vector<uint64_t> &bounds)
+{
+    if (lengths.empty() || selection.pages.empty() || selection.items.empty() || !src.bytes
+        || selection.pageRows != src.rows || src.segments.empty() || src.segments.size() != dst.segments.size()
+        || bounds.empty() || slices.size() % selection.pages.size()
+        || slices.size() / selection.pages.size() != bounds.size()) {
+        throw std::invalid_argument("Inconsistent native row plan");
+    }
+    if (bounds.size() > MAX_SPANS / selection.items.size() / src.segments.size()) {
+        return nullptr;
+    }
+    src.Validate();
+    dst.Validate();
+    for (size_t i = 0; i < src.segments.size(); ++i) {
+        if (src.segments[i][2] != dst.segments[i][2]) {
+            throw std::invalid_argument("Incompatible native segments");
+        }
+    }
+    if (lengths.size() <= MAX_SPANS && std::all_of(lengths.begin(), lengths.end(), [](uint64_t n) {
+            return n <= PackedPiece::LIMIT;
+        })) {
+        return BuildSorted<PackedPiece>(selection, lengths, slices, src, dst, bounds);
+    }
+    return BuildSorted<Piece>(selection, lengths, slices, src, dst, bounds);
 }
 }  // namespace datasystem::native_rows
 #endif

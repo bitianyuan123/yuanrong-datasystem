@@ -135,6 +135,10 @@ public:
     Status CheckNativeReadSegments(const urma_read::Endpoint &peer, const std::vector<urma_read::Piece> &pieces,
                                    size_t begin);
     static bool TraceNativeReads();
+    uint32_t NativeEventModeMask() const
+    {
+        return nativeEventMode_ <= 3 ? (1U << nativeEventMode_) : 0;
+    }
     Status PostNativeReads(const urma_read::Endpoint &peer, const urma_read::Piece *pieces, size_t count,
                            urma_read::Submitted &out, uint64_t &posts);
     Status WaitNativeReads(const urma_read::Submitted &submitted, const std::function<int64_t()> &remainingMs,
@@ -1092,13 +1096,18 @@ private:
     TbbUrmaConnectionMap urmaConnectionMap_;
     TbbEventMap tbbEventMap_;
     using NativeEventBlock = urma_read::EventBlock<UrmaEvent>;
+    using NativeRoutes = urma_read::ReadRoutes<UrmaEvent, UrmaSendLaneLease, urma_read::CompletionGroup<Event>,
+                                                urma_read::ChainTrace>;
+    std::unique_ptr<NativeRoutes> nativeRoutes_;
+    bool MaterializeRead(uint64_t requestId, std::shared_ptr<UrmaEvent> &event);
     uint32_t nativeEventMode_ = 0;
     uint32_t nativeWrMetrics_ = 1;
     std::unique_ptr<urma_read::DirectEvents<UrmaEvent>> nativeSlots_;
     Status RegisterReadBlock(const std::shared_ptr<NativeEventBlock> &block, urma_read::Submitted &out, size_t &created);
     size_t InflightEvents() const
     {
-        return tbbEventMap_.size() + (nativeSlots_ ? nativeSlots_->Size() : 0);
+        return tbbEventMap_.size() + (nativeSlots_ ? nativeSlots_->Size() : 0)
+               + (nativeRoutes_ ? nativeRoutes_->Size() : 0);
     }
     std::unordered_set<uint64_t> finishedRequests_;
     std::unordered_map<uint64_t, int> failedRequests_;

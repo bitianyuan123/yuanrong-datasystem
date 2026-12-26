@@ -1459,6 +1459,15 @@ vector+set per failover call.
 - Run NativeRowIndex GTests and tests/python/test_hisparse_row_scope.py. Set HISPARSE_NATIVE_INDEX=0
   to return to the original native row planner. No wire or persistent format changes.
 
+- Select resolves page and sparse destination collisions by comparing the original full keys.
+  Ordinals are local to one selection of at most 10,000 entries. Snapshot borrows entries only
+  under the domain lock, then retains each grant independently even for a shared parent.
+  Build sorts 14/36/14-bit parent, byte offset and span tuples for parents up to 64 GiB.
+  Wider parents use full offsets. Adjacent destination segments use one row bounds check.
+- NativeReadReplyPb.event_mode_mask ORs the actual issuer mode across parts even without tracing.
+  Verify the matching event_mode_N_batches bucket and reject mixed or missing issuer evidence in
+  controlled experiments. trace_event_routes counts chains using compact routing when tracing.
+
 ### Compact submission and receive windows
 
 - ReadNativePlan validates the ordered parent keys and byte intervals. The synchronous proxy Get

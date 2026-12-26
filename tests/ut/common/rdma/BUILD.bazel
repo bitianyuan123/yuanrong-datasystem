@@ -7,7 +7,7 @@ package(default_visibility = ["//visibility:public"])
 ds_cc_test(
     name = "native_read_plan_test",
     srcs = ["native_read_plan_test.cpp"],
-    deps = ["//src/datasystem/common/rdma:packed_rails"],
+    deps = ["//src/datasystem/common/rdma:packed_rails", "//src/datasystem/common/rdma:urma_send_lane"],
 )
 
 ds_cc_test(

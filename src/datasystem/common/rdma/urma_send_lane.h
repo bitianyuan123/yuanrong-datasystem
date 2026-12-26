@@ -62,8 +62,11 @@ public:
     };
 
     explicit UrmaSendLaneLease(std::shared_ptr<UrmaJetty> jetty, uint64_t requestIdFloor = 0,
-                               std::shared_ptr<UrmaConnection> connection = nullptr)
-        : jetty_(std::move(jetty)), connection_(std::move(connection)), requestIdFloor_(requestIdFloor)
+                               std::shared_ptr<UrmaConnection> connection = nullptr, uint32_t requestIdCount = 0)
+        : jetty_(std::move(jetty)),
+          connection_(std::move(connection)),
+          requestIdFloor_(requestIdFloor),
+          requestIdCount_(requestIdCount)
     {
     }
 
@@ -220,7 +223,8 @@ public:
 
     bool OwnsRequestId(uint64_t requestId) const
     {
-        return !requestIdGenerationCheckEnabled_.load(std::memory_order_acquire) || requestId >= requestIdFloor_;
+        return !requestIdGenerationCheckEnabled_.load(std::memory_order_acquire)
+               || (requestId >= requestIdFloor_ && (!requestIdCount_ || requestId - requestIdFloor_ < requestIdCount_));
     }
 
     bool IsRequestIdGenerationCheckEnabled() const
@@ -277,6 +281,7 @@ private:
     std::atomic<bool> timedOut_{ false };
     TimeoutInfo timeoutInfo_;
     const uint64_t requestIdFloor_;
+    const uint32_t requestIdCount_;
     std::atomic<bool> requestIdGenerationCheckEnabled_{ true };
 };
 
