@@ -1,0 +1,292 @@
+/**
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef DATASYSTEM_COMMON_RDMA_NATIVE_READ_ROUTES_H
+#define DATASYSTEM_COMMON_RDMA_NATIVE_READ_ROUTES_H
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+
+namespace datasystem {
+namespace urma_read {
+constexpr size_t ROUTE_WIDTH = 32;
+constexpr uint64_t ROUTE_OFFSET = ROUTE_WIDTH - 1;
+
+// Every producer, including ordinary non-READ WRs, reserves from the same monotonic ID source.
+inline uint64_t ReserveRouteIds(std::atomic<uint64_t> &sequence, size_t count)
+{
+    uint64_t next = sequence.load(std::memory_order_relaxed);
+    uint64_t base;
+    do {
+        base = (next + ROUTE_OFFSET) & ~ROUTE_OFFSET;
+    } while (!sequence.compare_exchange_weak(next, base + count, std::memory_order_relaxed));
+    return base;
+}
+
+template <typename Event, typename Owner, typename Group, typename Trace>
+class ReadRoutes {
+public:
+    static constexpr size_t CAPACITY = 512;
+    enum class Registration { REGISTERED, BUSY, INVALID };
+
+    struct Item {
+        uint32_t bytes = 0;
+        uint32_t chip = UINT32_MAX;
+        uint16_t port = UINT16_MAX;
+    };
+
+    template <typename Length>
+    Registration Insert(uint64_t base, size_t count, const std::shared_ptr<Owner> &owner,
+                        const std::shared_ptr<Group> &group, const std::shared_ptr<Trace> &trace, uint64_t createdUs,
+                        Length length)
+    {
+        if ((base & ROUTE_OFFSET) || count < 2 || count > ROUTE_WIDTH || !group || !owner) {
+            return Registration::INVALID;
+        }
+        auto &slot = Lookup(base);
+        std::lock_guard<std::mutex> guard(slot.mutex);
+        if (slot.live) {
+            return slot.base == base ? Registration::INVALID : Registration::BUSY;
+        }
+        slot.base = base;
+        slot.owner = owner;
+        slot.group = group;
+        slot.trace = trace;
+        slot.createdUs = createdUs;
+        slot.completed = 0;
+        slot.dispatched = 0;
+        slot.seen = 0;
+        for (size_t i = 0; i < count; ++i) {
+            slot.items[i] = Item{ length(i), UINT32_MAX, UINT16_MAX };
+        }
+        slot.live = Mask(count);
+        size_.fetch_add(count, std::memory_order_relaxed);
+        return Registration::REGISTERED;
+    }
+
+    bool Contains(uint64_t id)
+    {
+        auto &slot = Lookup(id);
+        std::lock_guard<std::mutex> guard(slot.mutex);
+        return slot.Matches(id);
+    }
+
+    std::optional<bool> ObservePort(uint64_t id, uint16_t port, uint32_t chip)
+    {
+        auto &slot = Lookup(id);
+        std::lock_guard<std::mutex> guard(slot.mutex);
+        if (!slot.Matches(id)) {
+            return std::nullopt;
+        }
+        auto index = id & ROUTE_OFFSET;
+        auto bit = uint32_t{ 1 } << index;
+        if (slot.seen & bit) {
+            return false;
+        }
+        slot.seen |= bit;
+        slot.items[index].port = port;
+        slot.items[index].chip = chip;
+        if (auto *event = slot.Individual(index)) {
+            event->SetLocalPortId(port);
+            event->SetLocalPortChipId(chip);
+        }
+        return true;
+    }
+
+    template <typename Timing>
+    bool Dispatch(uint64_t id, bool failed, const Timing &timing)
+    {
+        auto &slot = Lookup(id);
+        std::lock_guard<std::mutex> guard(slot.mutex);
+        auto index = id & ROUTE_OFFSET;
+        if (!slot.Matches(id)) {
+            return false;
+        }
+        auto bit = uint32_t{ 1 } << index;
+        if (slot.dispatched & bit) {
+            return true;
+        }
+        slot.dispatched |= bit;
+        if (failed || slot.Individual(index)) {
+            return false;
+        }
+        slot.completed |= bit;
+        if (slot.trace) {
+            slot.trace->Complete(index, timing);
+        }
+        slot.group->Complete(index, false);
+        return true;
+    }
+
+    template <typename Timing, typename Set>
+    void DispatchBatch(const uint64_t *keys, size_t count, const Timing &timing, Set &legacy, bool hasFailures)
+    {
+        if (hasFailures) {
+            legacy.insert(keys, keys + count);
+            return;
+        }
+        for (size_t begin = 0; begin < count;) {
+            const uint64_t base = keys[begin] & ~ROUTE_OFFSET;
+            uint32_t mask = 0;
+            auto end = begin;
+            do {
+                mask |= uint32_t{ 1 } << (keys[end] & ROUTE_OFFSET);
+                ++end;
+            } while (end < count && (keys[end] & ~ROUTE_OFFSET) == base);
+            const uint32_t unhandled = mask & ~Publish(base, mask, timing);
+            if (unhandled) {
+                for (auto i = begin; i < end; ++i) {
+                    if (unhandled & (uint32_t{ 1 } << (keys[i] & ROUTE_OFFSET))) {
+                        legacy.insert(keys[i]);
+                    }
+                }
+            }
+            begin = end;
+        }
+    }
+
+    // The same lock serializes lazy promotion with CQ dispatch. An earlier CQE must leave the waiter ready.
+    template <typename Factory>
+    bool Materialize(uint64_t id, std::shared_ptr<Event> &out, Factory make)
+    {
+        auto &slot = Lookup(id);
+        std::lock_guard<std::mutex> guard(slot.mutex);
+        if (!slot.Matches(id)) {
+            return false;
+        }
+        if (!slot.events) {
+            slot.events = std::make_unique<Events>();
+        }
+        auto index = id & ROUTE_OFFSET;
+        auto &event = (*slot.events)[index];
+        if (!event) {
+            event = make(slot.owner.lock(), slot.items[index], slot.createdUs);
+            event->AttachReadGroup(slot.group, index);
+            if (slot.trace) {
+                event->AttachReadTrace(slot.trace, index);
+            }
+            if (slot.completed & (uint32_t{ 1 } << index)) {
+                event->NotifyAll();
+            }
+        }
+        out = event;
+        return true;
+    }
+
+    bool Erase(uint64_t id, size_t count = 1)
+    {
+        auto index = id & ROUTE_OFFSET;
+        if (!count || count > ROUTE_WIDTH - index) {
+            return false;
+        }
+        auto &slot = Lookup(id);
+        std::lock_guard<std::mutex> guard(slot.mutex);
+        const auto mask = Mask(count) << index;
+        if (!slot.Matches(id) || (slot.live & mask) != mask) {
+            return false;
+        }
+        slot.live &= ~mask;
+        if (!slot.live) {
+            slot.events.reset();
+            slot.trace.reset();
+            slot.group.reset();
+            slot.owner.reset();
+        } else if (slot.events) {
+            for (size_t i = index; i < index + count; ++i) {
+                (*slot.events)[i].reset();
+            }
+        }
+        size_.fetch_sub(count, std::memory_order_relaxed);
+        return true;
+    }
+
+    size_t Size() const
+    {
+        return size_.load(std::memory_order_relaxed);
+    }
+
+private:
+    using Events = std::array<std::shared_ptr<Event>, ROUTE_WIDTH>;
+    struct alignas(64) Slot {
+        std::mutex mutex;
+        uint64_t base = 0;
+        uint64_t createdUs = 0;
+        uint32_t live = 0;
+        uint32_t completed = 0;
+        uint32_t dispatched = 0;
+        uint32_t seen = 0;
+        std::shared_ptr<Group> group;
+        std::shared_ptr<Trace> trace;
+        std::weak_ptr<Owner> owner;
+        std::unique_ptr<Events> events;
+        std::array<Item, ROUTE_WIDTH> items;
+
+        bool Matches(uint64_t id) const
+        {
+            return base == (id & ~ROUTE_OFFSET) && (live & (uint32_t{ 1 } << (id & ROUTE_OFFSET)));
+        }
+        Event *Individual(size_t index)
+        {
+            return events ? (*events)[index].get() : nullptr;
+        }
+    };
+
+    template <typename Timing>
+    uint32_t Publish(uint64_t base, uint32_t mask, const Timing &timing)
+    {
+        auto &slot = Lookup(base);
+        std::lock_guard<std::mutex> guard(slot.mutex);
+        if (slot.base != base || !slot.live) {
+            return 0;
+        }
+        mask &= slot.live;
+        if (slot.events) {
+            for (size_t i = 0; i < ROUTE_WIDTH; ++i) {
+                if (slot.Individual(i)) {
+                    mask &= ~(uint32_t{ 1 } << i);
+                }
+            }
+        }
+        auto fresh = mask & ~slot.dispatched;
+        if (fresh) {
+            slot.dispatched |= fresh;
+            slot.completed |= fresh;
+            if (slot.trace) {
+                slot.trace->CompleteMask(fresh, timing);
+            }
+            slot.group->CompleteMask(fresh);
+        }
+        return mask;
+    }
+
+    static uint32_t Mask(size_t count)
+    {
+        return static_cast<uint32_t>((uint64_t{ 1 } << count) - 1);
+    }
+
+    Slot &Lookup(uint64_t id)
+    {
+        return slots_[(id / ROUTE_WIDTH) % CAPACITY];
+    }
+
+    std::array<Slot, CAPACITY> slots_;
+    std::atomic<size_t> size_{ 0 };
+};
+}  // namespace urma_read
+}  // namespace datasystem
+#endif

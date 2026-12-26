@@ -135,10 +135,21 @@ public:
         old.swap(chunks_);
     }
 
-    Entry FindLocked(uint64_t page) const
+    const Entry *FindLocked(uint64_t page, uint64_t &offset) const
     {
         auto it = chunks_.find(page / WIDTH);
-        return it == chunks_.end() ? Entry{} : it->second.Get(page % WIDTH);
+        const auto slot = page % WIDTH;
+        if (it == chunks_.end() || !(it->second.present & (uint64_t{ 1 } << slot))) {
+            return nullptr;
+        }
+        const auto &chunk = it->second;
+        if (chunk.dense) {
+            const auto &entry = (*chunk.dense)[slot];
+            offset = entry.offset;
+            return &entry;
+        }
+        offset = chunk.Offset(slot);
+        return &chunk.base;
     }
 
     size_t StorageBytes() const
@@ -238,22 +249,33 @@ struct Indexed {
     bool Snapshot(const Selection &sel, const Tables &layers, uint64_t bytes, std::vector<size_t> &local,
                   std::vector<Slice> &slices)
     {
-        std::unordered_map<Grant *, size_t> unique;
+        if (sel.pages.empty() || layers.size() > MAX_SPANS / sel.pages.size()) {
+            return false;
+        }
+        Ordinals unique(layers.size() * sel.pages.size());
+        grants.reserve(std::min<size_t>(16, layers.size() * sel.pages.size()));
         std::lock_guard<std::mutex> lock(domain->mutex);
         for (size_t layer = 0; layer < layers.size(); ++layer) {
+            const Table *table = nullptr;
+            uint64_t owner = 0;
             size_t next = 0;
             for (size_t i = 0; i < sel.pages.size(); ++i) {
                 const auto &[slot, page, mask, highest] = sel.pages[i];
-                auto it = layers[layer].find(slot);
-                if (it == layers[layer].end() || !it->second || it->second->domain != domain
-                    || it->second->pageRows != sel.pageRows) {
+                if (!table || slot != owner) {
+                    auto it = layers[layer].find(slot);
+                    if (it == layers[layer].end() || !it->second || it->second->domain != domain
+                        || it->second->pageRows != sel.pageRows) {
+                        return false;
+                    }
+                    owner = slot;
+                    table = it->second.get();
+                }
+                uint64_t offset = 0;
+                const auto *entry = table->FindLocked(page, offset);
+                if (!entry || !mask || (mask & ~entry->mask)) {
                     return false;
                 }
-                const auto entry = it->second->FindLocked(page);
-                if (!mask || (mask & ~entry.mask)) {
-                    return false;
-                }
-                const auto &g = entry.grant;
+                const auto &g = entry->grant;
                 if (!layer && !g) {
                     local.push_back(i);
                 }
@@ -265,14 +287,17 @@ struct Indexed {
                     continue;
                 }
                 if (!g || g->pageBytes != bytes || g->retired || g->scope->closed
-                    || !g->live.test(entry.offset / bytes)) {
+                    || !g->live.test(offset / bytes)) {
                     return false;
                 }
-                auto [id, fresh] = unique.try_emplace(g.get(), grants.size());
-                if (fresh) {
+                auto &id = unique.Find(reinterpret_cast<uintptr_t>(g.get()), [&](size_t j) {
+                    return grants[j] == g;
+                });
+                if (!id) {
                     grants.push_back(g);
+                    id = static_cast<uint16_t>(grants.size());
                 }
-                slices.push_back({ id->second, entry.offset });
+                slices.push_back({ static_cast<uint64_t>(id - 1), offset });
             }
         }
         if (slices.empty()) {
@@ -326,6 +351,8 @@ inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, co
     ids.reserve(out->grants.size());
     std::vector<uint64_t> lengths;
     std::vector<std::string> keys;
+    lengths.reserve(out->grants.size());
+    keys.reserve(out->grants.size());
     for (const auto &g : out->grants) {
         scopes.insert(g->scope.get());
         auto [it, fresh] = parents.emplace(g->key, parents.size());
@@ -337,8 +364,10 @@ inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, co
         }
         ids.push_back(it->second);
     }
-    for (auto &slice : slices) {
-        slice[0] = ids[slice[0]];
+    if (keys.size() != ids.size()) {
+        for (auto &slice : slices) {
+            slice[0] = ids[slice[0]];
+        }
     }
     const auto &selected = remote ? *remote : sel;
     out->plan = Build(selected, lengths, slices, src, dst, bounds);

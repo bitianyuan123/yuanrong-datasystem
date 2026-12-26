@@ -57,6 +57,11 @@ class UrmaEvent : public Event {
 public:
     enum class OperationType : uint8_t { UNKNOWN = 0, READ = 1, WRITE = 2 };
 
+    void SetReadCreateTimeUs(uint64_t createdUs)
+    {
+        createTimeUs_ = createdUs;
+    }
+
     void AttachReadGroup(const std::shared_ptr<urma_read::CompletionGroup<Event>> &group, size_t index)
     {
         readGroup_ = group;

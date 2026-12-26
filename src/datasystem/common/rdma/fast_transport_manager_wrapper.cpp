@@ -272,7 +272,9 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         CHECK_FAIL_RETURN_STATUS(remainingMs() > 0, K_URMA_WAIT_TIMEOUT, "Native READ deadline before post");
         const auto start = std::chrono::steady_clock::now();
         const auto cpuStart = stats.trace ? urma_read::ThreadTimeNs() : 0;
-        auto rc = manager.PackedRail(rail).PostNativeReads(endpoint, pieces, size, submitted, stats.posts);
+        auto &issuer = manager.PackedRail(rail);
+        stats.eventModeMask |= issuer.NativeEventModeMask();
+        auto rc = issuer.PostNativeReads(endpoint, pieces, size, submitted, stats.posts);
         if (submitted.blockedCredits && !submitted.canDrain) {
             const auto blocked = std::chrono::steady_clock::now();
             if (!submitted.credits->WaitForRetry(submitted.blockedCredits, remainingMs())) {

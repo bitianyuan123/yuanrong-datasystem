@@ -124,6 +124,16 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     is a subset of event construction for block modes. Thread CPU time covers the issuing thread only.
     Compare `trace_event_entries` (TBB), `trace_event_blocks` and `trace_wr_metric_samples` with WR count
     only after checking that every successful post has a valid trace. Disable tracing for final throughput.
+  - Set `DS_NATIVE_READ_EVENTS=3` on the issuer to test compact grouped READ completions. The shared
+    request counter reserves aligned ranges. 512 slots per rail compare the full base and a 32-bit live mask.
+    A different active base uses the existing mode 1 TBB path. The same active base is rejected. Ordinary
+    WRs use the same ID sequence. Every WR still requests a CQE. A successful poll publishes one mask per consecutive
+    run of matching IDs. Any failure in the poll restores the normal error-first classification. A slot mutex
+    serializes mask publication, lazy promotion to individual events and erasure. A promoted item replays any
+    earlier success, while later completions follow the original waiter, timeout and retention logic.
+    Preserve per-WR lane/credit accounting. Compare `trace_event_routes` against `trace_event_blocks` for
+    actual route usage. The wire `event_mode_mask` and session `event_mode_3_batches` identify the configured
+    issuer. A single WR or disabled grouped waits use normal events even with mode 3 configured.
   - Native READ uses one CQ poller per rail. In event mode the poller rearms before draining and dispatches each
     batch immediately. `common/rdma/native_read_plan.h` limits each rail to `DS_NATIVE_READ_PIPELINE` chains.
     With depth above one, `DS_NATIVE_READ_REFILL=1` (default) replenishes a free slot without a whole-wave

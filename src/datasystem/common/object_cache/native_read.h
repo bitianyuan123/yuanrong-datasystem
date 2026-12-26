@@ -196,6 +196,7 @@ inline size_t ReadConcurrency(uint64_t requested)
 
 inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &reply)
 {
+    reply.set_event_mode_mask(stats.eventModeMask);
     reply.set_peak_chains(stats.peakChains);
     reply.set_pipeline_cap(stats.pipelineCap);
     reply.set_chain_limit(stats.chainLimit);
@@ -224,6 +225,7 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
         reply.set_trace_post_cpu_ns(stats.trace->postCpuNs);
         reply.set_trace_wait_cpu_ns(stats.trace->waitCpuNs);
         reply.set_trace_event_blocks(stats.trace->eventBlocks);
+        reply.set_trace_event_routes(stats.trace->eventRoutes);
         reply.set_trace_event_entries(stats.trace->eventEntries);
         reply.set_trace_wr_metric_samples(stats.trace->wrMetricSamples);
         reply.set_trace_event_alloc_ns(stats.trace->eventAllocNs);
@@ -247,6 +249,7 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
     total.set_peak_chains(std::max(total.peak_chains(), part.peak_chains()));
     total.set_pipeline_cap(part.pipeline_cap());
     total.set_chain_limit(part.chain_limit());
+    total.set_event_mode_mask(total.event_mode_mask() | part.event_mode_mask());
     total.set_credit_stalls(total.credit_stalls() + part.credit_stalls());
     if (part.trace_batches()) {
         total.set_trace_batches(total.trace_batches() + part.trace_batches());
@@ -272,6 +275,7 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
         total.set_trace_post_cpu_ns(total.trace_post_cpu_ns() + part.trace_post_cpu_ns());
         total.set_trace_wait_cpu_ns(total.trace_wait_cpu_ns() + part.trace_wait_cpu_ns());
         total.set_trace_event_blocks(total.trace_event_blocks() + part.trace_event_blocks());
+        total.set_trace_event_routes(total.trace_event_routes() + part.trace_event_routes());
         total.set_trace_event_entries(total.trace_event_entries() + part.trace_event_entries());
         total.set_trace_wr_metric_samples(total.trace_wr_metric_samples() + part.trace_wr_metric_samples());
         total.set_trace_event_alloc_ns(total.trace_event_alloc_ns() + part.trace_event_alloc_ns());
@@ -521,6 +525,24 @@ struct Session {
         counters["bytes"] += stats.bytes();
         counters["wrs"] += stats.wrs();
         counters["posts"] += stats.posts();
+        switch (stats.event_mode_mask()) {
+            case 0:
+                break;
+            case 1:
+                ++counters["event_mode_0_batches"];
+                break;
+            case 2:
+                ++counters["event_mode_1_batches"];
+                break;
+            case 4:
+                ++counters["event_mode_2_batches"];
+                break;
+            case 8:
+                ++counters["event_mode_3_batches"];
+                break;
+            default:
+                ++counters["event_mode_mixed_batches"];
+        }
         counters["completed"] += stats.completed();
         counters["rails"] = std::max(counters["rails"], stats.rails());
         counters["bind_ns"] += stats.bind_ns();
@@ -558,6 +580,7 @@ struct Session {
             counters["trace_post_cpu_ns"] += stats.trace_post_cpu_ns();
             counters["trace_wait_cpu_ns"] += stats.trace_wait_cpu_ns();
             counters["trace_event_blocks"] += stats.trace_event_blocks();
+            counters["trace_event_routes"] += stats.trace_event_routes();
             counters["trace_event_entries"] += stats.trace_event_entries();
             counters["trace_wr_metric_samples"] += stats.trace_wr_metric_samples();
             counters["trace_event_alloc_ns"] += stats.trace_event_alloc_ns();

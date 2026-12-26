@@ -25,6 +25,60 @@ const Layout linear{ 1, 584, { { 0, 576, 576 }, { 576, 8, 8 } } };
 
 const Layout interleaved{ 64, 37376, { { 0, 584, 576 }, { 576, 584, 8 } } };
 
+TEST(NativeRows, FullWidthSlotAndDestinationCollisionsRetainInputOrder)
+{
+    std::vector<Row> rows;
+    constexpr int64_t stride = int64_t{ 1 } << 32;
+    for (size_t i = 0; i < MAX_SPANS; ++i) {
+        const auto n = static_cast<int64_t>(i);
+        rows.push_back({ n * stride, n * stride + 63, INT64_MAX - 1 - n * stride });
+    }
+    auto all = Select(rows, 64, INT64_MAX);
+    ASSERT_EQ(all->pages.size(), MAX_SPANS);
+    ASSERT_EQ(all->items.size(), MAX_SPANS);
+    for (size_t i = 0; i < MAX_SPANS; ++i) {
+        ASSERT_EQ(all->items[i].page, i);
+        ASSERT_EQ(all->items[i].target, static_cast<uint64_t>(rows[i][2]));
+        ASSERT_EQ(std::get<2>(all->pages[i]), uint64_t{ 1 } << 63);
+    }
+    rows.back() = rows.front();
+    EXPECT_EQ(Select(rows, 64, INT64_MAX)->items.size(), MAX_SPANS - 1);
+    ++rows.back()[0];
+    EXPECT_THROW(Select(rows, 64, INT64_MAX), std::invalid_argument);
+}
+
+TEST(NativeRows, PackedSortPreservesOrdinalsAndFallsBackForWideParents)
+{
+    const PackedPiece edge{ MAX_SPANS - 1, PackedPiece::LIMIT - 1, MAX_SPANS - 1 };
+    EXPECT_EQ(edge.Unpack().key, MAX_SPANS - 1);
+    EXPECT_EQ(edge.Unpack().source, PackedPiece::LIMIT - 1);
+    EXPECT_EQ(edge.Unpack().index, MAX_SPANS - 1);
+    const Layout single{ 1, 1, { { 0, 1, 1 } } };
+    auto selection = Select({ { 0, 0, 0 }, { 0, 1, 1 }, { 0, 0, 2 } }, 1, 3);
+    for (uint64_t size : { PackedPiece::LIMIT, PackedPiece::LIMIT + 1, uint64_t{ UINT64_MAX } }) {
+        auto plan = Build(*selection, { size }, { { 0, size - 1 }, { 0, 0 } }, single, single, { 3 });
+        ASSERT_TRUE(plan);
+        ASSERT_EQ(plan->ranges.size(), 2U);
+        EXPECT_EQ(plan->ranges.back().offset, size - 1);
+        EXPECT_EQ(plan->spans[0][0], 1);
+        EXPECT_EQ(plan->spans[1][0], 0);
+        EXPECT_EQ(plan->spans[2][0], 1);
+    }
+}
+
+TEST(NativeRows, ContiguousRowPairRequiresBothSegmentsInBounds)
+{
+    auto sel = Select({ { 1, 12, 1 } }, 64, 2);
+    for (const auto &src : { c4, interleaved }) {
+        EXPECT_THROW(Build(*sel, { src.bytes }, { { 0, 0 } }, src, linear, { 1167 }), std::invalid_argument);
+        auto plan = Build(*sel, { src.bytes }, { { 0, 0 } }, src, linear, { 1168 });
+        ASSERT_TRUE(plan);
+        ASSERT_EQ(plan->spans.size(), 2U);
+        EXPECT_EQ(plan->spans[0], (Row{ 0, 584, 576 }));
+        EXPECT_EQ(plan->spans[1], (Row{ 576, 1160, 8 }));
+    }
+}
+
 TEST(NativeRows, ValidatedLayoutStillChecksEveryDestinationAndSource)
 {
     auto selection = Select({ { 0, 63, 64 } }, 64, 65);

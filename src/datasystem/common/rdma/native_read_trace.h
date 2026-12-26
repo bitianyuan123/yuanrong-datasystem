@@ -56,7 +56,11 @@ struct ChainTrace {
 
     void Complete(size_t index, const PollTiming &timing)
     {
-        const uint64_t bit = uint64_t{ 1 } << index;
+        CompleteMask(uint32_t{ 1 } << index, timing);
+    }
+
+    void CompleteMask(uint32_t bit, const PollTiming &timing)
+    {
         if (!(pending & bit)) {
             return;
         }
@@ -78,6 +82,7 @@ struct ChainTrace {
     uint64_t groupWaitNs = 0;
     uint64_t eventReapNs = 0;
     uint64_t eventBlocks = 0;
+    uint64_t eventRoutes = 0;
     uint64_t eventEntries = 0;
     uint64_t wrMetricSamples = 0;
     uint64_t eventAllocNs = 0;
@@ -136,6 +141,7 @@ struct BatchTrace {
     uint64_t postCpuNs = 0;
     uint64_t waitCpuNs = 0;
     uint64_t eventBlocks = 0;
+    uint64_t eventRoutes = 0;
     uint64_t eventEntries = 0;
     uint64_t wrMetricSamples = 0;
     uint64_t eventAllocNs = 0;
@@ -155,6 +161,7 @@ struct BatchTrace {
         groupWaitNs += chain.groupWaitNs;
         eventReapNs += chain.eventReapNs;
         eventBlocks += chain.eventBlocks;
+        eventRoutes += chain.eventRoutes;
         eventEntries += chain.eventEntries;
         wrMetricSamples += chain.wrMetricSamples;
         eventAllocNs += chain.eventAllocNs;

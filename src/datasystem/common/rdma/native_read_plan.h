@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "datasystem/common/rdma/native_read_events.h"
+#include "datasystem/common/rdma/native_read_routes.h"
 #include "datasystem/common/rdma/native_read_trace.h"
 #include "datasystem/common/rdma/packed_rails.h"
 
@@ -36,6 +37,7 @@ class UrmaConnection;
 class Event;
 
 struct NativeReadStats {
+    uint32_t eventModeMask = 0;
     uint64_t posts = 0;
     uint64_t wrs = 0;
     uint64_t completed = 0;
@@ -61,6 +63,7 @@ struct NativeReadStats {
 
 namespace urma_read {
 constexpr size_t CHAIN = 32;
+static_assert(CHAIN == ROUTE_WIDTH);
 constexpr size_t MAX_PIPELINE = 4;
 constexpr size_t MAX_DST_SGE = 6;
 static_assert(CHAIN <= 32, "completion mask has 32 slots");
@@ -141,6 +144,14 @@ public:
         }
     }
 
+    void CompleteMask(uint32_t successes)
+    {
+        const auto before = bits_.fetch_or(successes, std::memory_order_acq_rel);
+        if ((before & mask_) != mask_ && ((before | successes) & mask_) == mask_) {
+            signal_.NotifyAll();
+        }
+    }
+
     bool Success(size_t count, int64_t timeoutMs)
     {
         if (timeoutMs < 0 || (uint64_t{ 1 } << count) - 1 != mask_) {
@@ -214,6 +225,7 @@ private:
 };
 
 struct Submitted {
+    bool compactEvents = false;
     bool directEvents = false;
     std::shared_ptr<ChainTrace> trace;
     size_t blockedCredits = 0;

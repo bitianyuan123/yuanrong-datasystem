@@ -255,6 +255,8 @@ message NativeReadReplyPb {
   uint64 trace_proxy_assemble_ns = 58;
   uint64 trace_proxy_publish_ns = 59;
   uint64 trace_proxy_window_ns = 60;
+  uint64 trace_event_routes = 61;
+  uint32 event_mode_mask = 62;
   bool c4_planes = 80;
 }
 
