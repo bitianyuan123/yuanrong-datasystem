@@ -96,6 +96,7 @@ class TestReadIntervalBatches(unittest.TestCase):
         self.status = Mock()
         self.status.is_error.return_value = False
 
+    @patch.dict(os.environ, DATASYSTEM_IMMUTABLE_GROUP_MODE="native")
     def test_immutable_group_status_binding_and_frozen_payload(self):
         self.client._endpoint = ("owner", 1234)
         submit = self.client._client.SetImmutableGroup
@@ -129,6 +130,128 @@ class TestReadIntervalBatches(unittest.TestCase):
         self.assertFalse(self.client.supports_immutable_group)
         with self.assertRaises(NotImplementedError):
             self.client.set_immutable_group(items)
+
+    def _nx_items(self):
+        self.client._endpoint = ("owner", 1234)
+        failure = Mock()
+        failure.is_error.return_value = True
+        failure.get_msg.return_value = (
+            "Thread ID 1 Runtime error. The MSet with NX existence option is not supported in distributed master mode"
+            "\nLine of code : 113\nFile         : worker_oc_service_multi_publish_impl.cpp\ntraceId      : test"
+        )
+        self.client._client.SetImmutableGroup.return_value = [failure] * 4
+        self.client._client.SetImmutableBatch.return_value = [self.status] * 4
+        return [(f"key{i}", bytes([i])) for i in range(4)]
+
+    @patch.dict(os.environ, DATASYSTEM_IMMUTABLE_GROUP_MODE="auto", DATASYSTEM_IMMUTABLE_BATCH_WORKERS="1")
+    def test_independent_nx_caches_precise_distributed_rejection(self):
+        items = self._nx_items()
+        native = self.client._client.SetImmutableGroup
+        batch = self.client._client.SetImmutableBatch
+        self.client.set_immutable_group(items)
+        self.client.set_immutable_group(items)
+        self.assertEqual(native.call_count, 1)
+        self.assertEqual(batch.call_count, 2)
+        self.assertEqual(native.call_args, batch.call_args)
+        self.assertIs(native.call_args.args[1], batch.call_args_list[0].args[1])
+        self.assertEqual(self.client.immutable_group_stats(), {
+            "mode": "auto", "workers": 1, "effective": "batch",
+            "group_calls": 1, "group_keys": 4, "batch_calls": 2, "batch_keys": 8, "rejections": 1,
+        })
+
+    @patch.dict(os.environ, DATASYSTEM_IMMUTABLE_GROUP_MODE="auto")
+    def test_independent_nx_never_replays_ambiguous_or_mixed_outcome(self):
+        items = self._nx_items()
+        submit = self.client._client.SetImmutableGroup
+        rejected = submit.return_value[0]
+        uncertain = Mock()
+        uncertain.is_error.return_value = True
+        uncertain.get_msg.return_value = "timeout after send"
+        for statuses in ([rejected] * 3, [self.status, rejected, rejected, rejected],
+                         [rejected, uncertain, rejected, rejected], [uncertain] * 4):
+            submit.return_value = statuses
+            with self.assertRaises(RuntimeError):
+                self.client.set_immutable_group(items)
+        submit.side_effect = TimeoutError("reply lost")
+        with self.assertRaises(TimeoutError):
+            self.client.set_immutable_group(items)
+        self.assertEqual(self.client.immutable_group_stats()["effective"], "native")
+        self.client._client.SetImmutableBatch.assert_not_called()
+
+    @patch.dict(os.environ, DATASYSTEM_IMMUTABLE_GROUP_MODE="native")
+    def test_independent_nx_native_exposes_rejection(self):
+        items = self._nx_items()
+        with self.assertRaisesRegex(RuntimeError, "immutable batch failed"):
+            self.client.set_immutable_group(items)
+        self.client._client.SetImmutableBatch.assert_not_called()
+
+    @patch.dict(os.environ, DATASYSTEM_IMMUTABLE_GROUP_MODE="batch", DATASYSTEM_IMMUTABLE_BATCH_WORKERS="2")
+    def test_independent_nx_order_and_last_chunk_failure(self):
+        from threading import Barrier
+
+        items = self._nx_items()
+        arrive = Barrier(2)
+        failure = Mock()
+        failure.is_error.return_value = True
+
+        def part(keys, values, mode, host, port):
+            self.assertEqual((mode, host, port), (WriteMode.NONE_L2_CACHE.value, "owner", 1234))
+            self.assertEqual(len(keys), len(values))
+            arrive.wait(5)
+            return [failure if key == "key3" else self.status for key in keys]
+
+        batch = self.client._client.SetImmutableBatch
+        batch.side_effect = part
+        with self.assertRaisesRegex(RuntimeError, r"indices \[3\]"):
+            self.client.set_immutable_group(items)
+        self.client._client.SetImmutableGroup.assert_not_called()
+        self.assertEqual(self.client.immutable_group_stats()["batch_keys"], 4)
+        batch.side_effect = lambda keys, *_: [self.status] * (1 if "key0" in keys else 3)
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            self.client.set_immutable_group(items)
+
+    @patch.dict(os.environ, DATASYSTEM_IMMUTABLE_GROUP_MODE="batch", DATASYSTEM_IMMUTABLE_BATCH_WORKERS="2")
+    def test_independent_nx_drains_frozen_buffers_before_failure(self):
+        from threading import Event
+
+        started, drained = Event(), Event()
+        items = self._nx_items()
+
+        def write(keys, values, *_):
+            if "key0" in keys:
+                started.set()
+                raise TimeoutError
+            self.assertTrue(started.wait(5))
+            time.sleep(0.01)
+            self.assertEqual(bytes(values[0]), bytes([2]))
+            drained.set()
+            return [self.status] * len(keys)
+
+        self.client._client.SetImmutableBatch.side_effect = write
+        data = [(key, memoryview(value)) for key, value in items]
+        with self.assertRaises(TimeoutError):
+            self.client._set_immutable_values(data, group=True, frozen=True, durable=False)
+        self.assertTrue(drained.is_set())
+
+    @patch.dict(os.environ, DATASYSTEM_IMMUTABLE_GROUP_MODE="batch")
+    def test_independent_nx_requires_fresh_client_after_fork(self):
+        items = self._nx_items()
+        self.client.immutable_group_stats()
+        with patch("os.getpid", return_value=-1):
+            with self.assertRaisesRegex(RuntimeError, "after fork"):
+                self.client.immutable_group_stats()
+            with self.assertRaisesRegex(RuntimeError, "after fork"):
+                self.client.set_immutable_group(items)
+        self.client._client.SetImmutableBatch.assert_not_called()
+
+    def test_independent_nx_policy_validation(self):
+        items = self._nx_items()
+        for mode, workers in (("bad", "1"), ("auto", "3"), ("batch", "0")):
+            with patch.dict(os.environ, DATASYSTEM_IMMUTABLE_GROUP_MODE=mode,
+                            DATASYSTEM_IMMUTABLE_BATCH_WORKERS=workers), self.assertRaises(ValueError):
+                self.client.set_immutable_group(items)
+        self.client._client.SetImmutableGroup.assert_not_called()
+        self.client._client.SetImmutableBatch.assert_not_called()
 
     def test_batch_limit_and_duplicate_order(self):
         calls = []
@@ -719,6 +842,10 @@ class TestKVClientMethods(unittest.TestCase):
             refs = seal(payloads)
             self.assertEqual(seal(payloads), refs)
             self.assertEqual(root.profile_snapshot()["write_multi_publish_calls"], 4)
+            stats = writer.immutable_group_stats()
+            batch = os.getenv("DATASYSTEM_IMMUTABLE_GROUP_MODE") == "batch"
+            self.assertEqual(stats["effective"], "batch" if batch else "native")
+            self.assertEqual(stats["batch_keys"], 8 if batch else 0)
             with self.assertRaises(CommitConflict):
                 seal((payloads[0], b"changed"))
             for req, ref, payload in zip((a, b), refs, payloads):
