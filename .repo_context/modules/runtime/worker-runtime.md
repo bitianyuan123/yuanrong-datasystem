@@ -2,6 +2,9 @@
 
 ## Immutable object interval reads
 
+- `WorkerWorkerOCServiceImpl` initializes its RPC base with the matching local client service
+  address. Keep the issuing worker location check for physical READ leases. Exercise
+  `WorkerOcServiceImplTest.WorkerReadLeaseUsesTheServingEndpoint` before changing construction.
 - The worker preserves the original byte offsets through Get. A range request must use
   `skipAddLocation` for QueryMeta to avoid an inline full object and speculative replica registration.
   Only complete SHM can be advertised as a copy. An incomplete object is never a directory location.

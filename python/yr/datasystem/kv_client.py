@@ -21,6 +21,7 @@ import re
 import struct
 from collections import namedtuple
 from enum import Enum
+from threading import Lock
 from typing import List
 
 from yr.datasystem.lib import libds_client_py as ds
@@ -287,6 +288,92 @@ def _read_packed_intervals(client, groups, *, worker_read=False):
     return result
 
 
+class _ImmutableGroups:
+    _REJECTED = "The MSet with NX existence option is not supported in distributed master mode"
+
+    def __init__(self):
+        self.mode = os.getenv("DATASYSTEM_IMMUTABLE_GROUP_MODE", "auto")
+        self.workers = int(os.getenv("DATASYSTEM_IMMUTABLE_BATCH_WORKERS", "1"))
+        if self.mode not in ("auto", "native", "batch") or self.workers not in (1, 2, 4):
+            raise ValueError("invalid immutable group mode or batch worker count")
+        self._lock = Lock()
+        self._batch = self.mode == "batch"
+        self._pool = None
+        self._pid = os.getpid()
+        self._counts = dict(group_calls=0, group_keys=0, batch_calls=0, batch_keys=0, rejections=0)
+
+    def snapshot(self):
+        if self._pid != os.getpid():
+            raise RuntimeError("create a new immutable writer after fork")
+        with self._lock:
+            return dict(self._counts, mode=self.mode, workers=self.workers,
+                        effective="batch" if self._batch else "native")
+
+    @classmethod
+    def _unsupported(cls, status):
+        if not status.is_error():
+            return False
+        message = status.get_msg()
+        if not isinstance(message, str):
+            return False
+        if message == cls._REJECTED:
+            return True
+        lines = message.splitlines()
+        return (len(lines) >= 3 and lines[0].endswith(cls._REJECTED) and lines[1].startswith("Line of code : ")
+                and lines[2] == "File         : worker_oc_service_multi_publish_impl.cpp")
+
+    def publish(self, client, keys, buffers, mode, endpoint):
+        if self._pid != os.getpid():
+            raise RuntimeError("create a new immutable writer after fork")
+        with self._lock:
+            native = not self._batch
+            if native:
+                self._counts["group_calls"] += 1
+                self._counts["group_keys"] += len(keys)
+        if native:
+            statuses = client.SetImmutableGroup(keys, buffers, mode, *endpoint)
+            if (self.mode != "auto" or len(statuses) != len(keys)
+                    or not all(self._unsupported(s) for s in statuses)
+                    or not callable(getattr(client, "SetImmutableBatch", None))):
+                return statuses
+            with self._lock:
+                self._batch = True
+                self._counts["rejections"] += 1
+        submit = getattr(client, "SetImmutableBatch", None)
+        if not callable(submit):
+            raise NotImplementedError("fixed-owner independent NX requires SetImmutableBatch")
+        if self.workers == 1 or len(keys) == 1:
+            return self._submit(submit, keys, buffers, mode, endpoint)
+        return self._parallel(submit, keys, buffers, mode, endpoint)
+
+    def _submit(self, submit, keys, buffers, mode, endpoint):
+        with self._lock:
+            self._counts["batch_calls"] += 1
+            self._counts["batch_keys"] += len(keys)
+        results = submit(keys, buffers, mode, *endpoint)
+        if len(results) != len(keys):
+            raise RuntimeError("incomplete immutable batch response")
+        return results
+
+    def _parallel(self, submit, keys, buffers, mode, endpoint):
+        from concurrent.futures import ThreadPoolExecutor, wait
+
+        with self._lock:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(self.workers, thread_name_prefix="ds-immutable")
+            pool = self._pool
+        step = (len(keys) + self.workers - 1) // self.workers
+        tasks = []
+        try:
+            for start in range(0, len(keys), step):
+                part = slice(start, start + step)
+                tasks.append(pool.submit(self._submit, submit, keys[part], buffers[part], mode, endpoint))
+            return [result for task in tasks for result in task.result()]
+        finally:
+            # A sealed view may alias a write window. Never return it while any submit can read it.
+            wait(tasks)
+
+
 class KVClient:
     """
     Features: Data system State Cache Client management for python.
@@ -488,8 +575,18 @@ class KVClient:
     def supports_immutable_group(self):
         return self._endpoint is not None and callable(getattr(self._client, "SetImmutableGroup", None))
 
+    def _immutable_groups(self):
+        state = self.__dict__.get("_group_state")
+        if state is None:
+            state = self.__dict__.setdefault("_group_state", _ImmutableGroups())
+        return state
+
+    def immutable_group_stats(self):
+        """Return per-client submission counts, not a wire RPC count."""
+        return self._immutable_groups().snapshot()
+
     def set_immutable_group(self, entries, *, durable=False):
-        """Multi-publish distinct fixed-owner NX values. Reconcile each key after an error."""
+        """Publish independent fixed-owner NX values. Verify each key, including after partial failure."""
         self._set_immutable_values(entries, durable=durable, group=True)
 
     def _set_immutable_values(self, entries, *, durable, group, frozen=False):
@@ -500,11 +597,9 @@ class KVClient:
                 raise ValueError("immutable groups only support volatile writes")
             if not self.supports_immutable_group:
                 raise NotImplementedError("fixed-owner immutable groups require the new client binding")
-            submit = self._client.SetImmutableGroup
         else:
             if not self.supports_immutable_batch:
                 raise NotImplementedError("fixed-owner immutable batches require the new client binding")
-            submit = self._client.SetImmutableBatch
         keys, buffers = [], []
         for key, value in entries:
             if not isinstance(key, str) or not key or len(keys) >= 256:
@@ -523,7 +618,10 @@ class KVClient:
         if not keys or len(set(keys)) != len(keys):
             raise ValueError("expected a nonempty batch of distinct keys")
         mode = WriteMode.WRITE_THROUGH_L2_CACHE if durable else WriteMode.NONE_L2_CACHE
-        statuses = submit(keys, buffers, mode.value, *self._endpoint)
+        if group:
+            statuses = self._immutable_groups().publish(self._client, keys, buffers, mode.value, self._endpoint)
+        else:
+            statuses = self._client.SetImmutableBatch(keys, buffers, mode.value, *self._endpoint)
         if len(statuses) != len(keys):
             raise RuntimeError("incomplete immutable batch response")
         failures = [idx for idx, status in enumerate(statuses) if status.is_error()]

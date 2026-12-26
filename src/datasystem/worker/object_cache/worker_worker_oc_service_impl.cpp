@@ -495,7 +495,8 @@ Status WorkerWorkerOCServiceImpl::ManagePackedLeases(const BatchGetObjectRemoteR
 WorkerWorkerOCServiceImpl::WorkerWorkerOCServiceImpl(
     std::shared_ptr<datasystem::object_cache::WorkerOCServiceImpl> clientSvc, std::shared_ptr<AkSkManager> akSkManager,
     EtcdStore *etcdStore, topology::ICoordinationBackend *coordinationBackend, ClusterManager *clusterManager)
-    : ocClientWorkerSvc_(std::move(clientSvc)),
+    : WorkerWorkerOCService(clientSvc == nullptr ? HostPort() : clientSvc->GetLocalAddr()),
+      ocClientWorkerSvc_(std::move(clientSvc)),
       akSkManager_(std::move(akSkManager)),
       etcdStore_(etcdStore),
       coordinationBackend_(coordinationBackend),

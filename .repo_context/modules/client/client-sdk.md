@@ -289,6 +289,15 @@
   Memory-only cleanup retains its candidate journal on unresolved routes. Durable reads can also
   recover versions available only in L2 after an in-place restart. Ordinary KV Exist keeps its
   partial-success contract.
+- `KVClient.set_immutable_group` accepts independent fixed-owner, volatile NX values only.
+  `DATASYSTEM_IMMUTABLE_GROUP_MODE=auto` retries as `SetImmutableBatch` solely on a complete
+  vector of distributed-master NX rejections issued before publication. Use `native` for a
+  negative control and `batch` for known-incompatible workers. Never infer support from a
+  binding, turn NX into upsert, or replay ambiguous responses in the dispatcher.
+  `DATASYSTEM_IMMUTABLE_BATCH_WORKERS=1|2|4` bounds the optional per-client parallel submitter.
+  Drain all tasks before releasing frozen windows. Compare `immutable_group_stats()` with
+  worker RPC counts. Test `TestReadIntervalBatches`, `test_hisparse_fixed_owner_sealed_group`
+  and `test_hisparse_group_handoff_adopts_original_private_sources` after any routing change.
 - Private P/D transfer uses `seal_handoff` and `claim_handoff` in the same authenticated tenant. The
   fixed writer arbitrates a single receiver via immutable NX records. Legacy ack/abort close the
   snapshot. With explicit `claim.adopt()`, the receiver retains the offered payloads and owns

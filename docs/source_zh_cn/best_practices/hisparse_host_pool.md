@@ -314,9 +314,23 @@ with ExitStack() as held:
 
 调用同步返回。兼容模式下，独立的调用者线程池可并行同一阶段的 NX，提交本身不能占用该池的线程等待子任务。默认使用逐键写和批量回读。`HISPARSE_NATIVE_NX_BATCH=1` 让每个分组在原生绑定中顺序执行固定节点 NX。封页租约中的只读载荷可借给该同步绑定，免去一次 Python 快照。由客户端写入 worker 的拷贝和 D2H 仍要单独计量。
 
-`HISPARSE_SEAL_MULTI_PUBLISH=1` 在创建根 store 前设置，默认关闭。该选项仅改变两个及以上租约的封页组，优先于原生顺序 NX，不作用于历史页 `put_batch`。每阶段调用 `KVClient.set_immutable_group` 对应的固定节点 `MultiCreate / MultiPublish` 路径。仅允许易失内存和不同键。绑定缺失、节点变化、部分失败或 worker 拒绝 NX 都向上报错，禁止静默回退。属性 `KVClient.supports_immutable_group` 只能证明本机绑定有该入口。先在隔离命名空间实测服务端策略。
+在创建根 store 前设置 `HISPARSE_SEAL_MULTI_PUBLISH=1`，让两个及以上租约的封页组按阶段调用 `KVClient.set_immutable_group`。默认关闭，开启时优先于原生顺序 NX，不作用于历史页 `put_batch`。易失 P/D 交接的多条独立元数据也会调用该 API，不依赖此开关。固定 owner、键互异、1 至 256 项、非持久化是共同约束。`supports_immutable_group` 只检查本地绑定和固定端点。
 
-B089 的默认 distributed master 禁止 NX MultiPublish。保留该约束。使用分布式主节点时采用兼容模式，测试默认按服务端显式拒绝验收。只有既有的单主测试部署才以 `HISPARSE_TEST_SEAL_GROUP=single` 验证允许路径。
+`DATASYSTEM_IMMUTABLE_GROUP_MODE` 在每个 `KVClient` 首次分组提交或读取统计时生效，更改后创建新客户端。三种方式均保留每键 NX，普通 MSet、持久化、嵌套依赖的写入和单键提交不受影响。
+
+| 模式 | 固定节点发布路径 | 失败处理 |
+| --- | --- | --- |
+| `native` | `SetImmutableGroup` 调用 MultiCreate、拷贝、MultiPublish | 原样返回服务端拒绝，适合负向测试 |
+| `auto`（默认） | 先走 `native`。仅当本次所有键完整返回相同的 distributed master 不支持 NX MultiPublish 的明确拒绝，且具备批量绑定时，按原输入执行 `batch`。该客户端后续复用选择 | 部分成功、结果条数不符、未知错误、超时或失去应答均不触发切换。上层继续依照操作 ID 和记录内容对账 |
+| `batch` | 直接调用 `SetImmutableBatch`，在同一固定节点逐键 `SetImmutableOnWorker`。适合已确认不支持多键发布的部署，省掉第一次分配、拷贝与拒绝 | 逐项检查状态。已驻留的部分成功项须按原操作继续核对，禁止把部分结果作为整组提交 |
+
+`DATASYSTEM_IMMUTABLE_BATCH_WORKERS=1|2|4` 只控制上述 `batch` 路径。默认 1 同步进入原生批接口。2 或 4 在独立线程池按连续键分片，按输入顺序汇总，在所有任务结束后归还只读窗口。该线程池归客户端所有，fork 后需新建客户端。比较准入与封页 p99、CPU、排队和实际 RPC 数，避免与请求外层并发相乘。该模式仍有逐键 RPC，无跨键原子性。每键可见性依靠原 NX 与回读，P/D 仍需全部依赖就绪后才发布根记录。
+
+用同一个写入客户端采集 `writer.immutable_group_stats()` 的前后差。`mode/effective/workers` 给出配置与当前选择，`group_calls/group_keys` 统计 native 提交尝试，`rejections` 统计触发自动切换的明确拒绝，`batch_calls/batch_keys` 统计 batch 分片提交。并发探测可能多于一次。它们均为绑定侧计数，不代替 worker RPC 统计。
+
+B089 保留 distributed master 禁止 NX MultiPublish 的服务端约束，无需改变集群拓扑。默认部署依次用 `native` 验证明确拒绝且没有提交凭据，用 `auto` 验证拒绝后兼容提交和重放，再用 `batch` 验证省去首次拒绝。仅已有单主部署才设 `HISPARSE_TEST_SEAL_GROUP=single`。生产者和接收者均应升级客户端。
+
+B089 的 Worker READ 由 `WorkerWorkerOCServiceImpl` 从已初始化的客户端服务取本节点地址，传给 RPC 基类。此地址用于核对物理租约的服务端位置。部署需升级 worker 并验证有效租约、错误位置和撤销后重取，不能通过跳过位置校验兼容旧 worker。
 
 `write_multi_publish_calls` 统计分组写阶段的调用次数，协议内部仍可能多次通信。三键组成功时含三次分组写和两次元数据批量回读，两键组含两次分组写和一次元数据批量回读。对比 `write_*_set_keys`、`write_*_set_calls`、`write_*_verify_calls`、`write_confirm_bytes` 和 worker 访问日志。成功组在全局只记一次。跨请求 `scope_write_snapshot()` 按各自页数摊分共享时间和调用计数，整数余量按累计比例分配，字节量按实际对象计算。各请求从提交前开启统计，排空后合计方可还原整批计数。单请求摊分值不代表独占时延。
 
@@ -520,7 +534,7 @@ d.release_adopted_handoffs(held.values())
 - P 批量验证已提交的回执或意图，合并冻结记录、归属预留以及回读。每个私有 offer 仍用单独的 `set_immutable(dependencies=...)` 保护引用。可选 `executor` 仅并行这些独立的发布操作，建议由调用者提供 2 或 4 线程的专用池。不要在同一个线程池内调用阻塞的 seal。失败也会等候已提交操作结束。
 - D 每批一起读取 offer、终态及预留，校验父票据后发布领取记录。接管时联合读取各自的冻结清单，按最多 10000 键一组持有逻辑引用并校验存活，再按域拆开可独立释放的持有者。物理读授权和 DMA 排空由读传输层单独完成。P 核实各源的接管回执后可以批量结束原责任。
 - D 批量退役前先确认同一根下本批所有域已排空，再关闭新读并释放物理授权。逻辑引用每批最多 10000 键，逐项保留失败键。依次删除 offer、中间记录、私有数据及其意图，合并写退役回执，最后清理冻结记录。私有数据清理每批最多 500 个操作。出错时使用原句柄重试，已释放项可重复传入。profile 中的 `handoff_decrease_calls`、`handoff_decrease_keys`、`handoff_release_batches` 和 `handoff_release_scopes` 分别记录返回的逻辑释放调用、尝试的键、完成的批与域。
-- 多项易失元数据优先用 `set_immutable_group`，只有本地批处理绑定时用 `set_immutable_batch`，无相应能力时按键 NX。前者在固定 Worker 做多键发布，后者在 C++ 逐键执行。两者都要逐项核对，不提供跨键事务。每次批量读取或提交也不等于一次底层网络请求。开启 profile 时分别观察 `handoff_group_sets`、`handoff_batch_sets`、`handoff_single_sets`、`handoff_record_keys` 和 `handoff_offer_sets`。
+- 多项易失元数据优先用 `set_immutable_group`，只有本地批处理绑定时用 `set_immutable_batch`，无相应能力时按键 NX。前者遵循 `DATASYSTEM_IMMUTABLE_GROUP_MODE`，后者在 C++ 逐键执行。两者都要逐项核对，不提供跨键事务。每次批量读取或提交也不等于一次底层网络请求。开启 profile 时分别观察 `handoff_group_sets`、`handoff_batch_sets`、`handoff_single_sets`、`handoff_record_keys` 和 `handoff_offer_sets`。
 - 私有源锁或已领取句柄锁按稳定的进程内对象顺序取得。子域领取先锁根，不在注册表锁内发 RPC。接管回执部分成功或响应未知时，用同一会话、票据、nonce 与原句柄重试。已开始接管的句柄 `adoption_started` 为真，只可继续 adopt 并在确认后 release。若应用层收到部分结果，应逐项恢复并排空，退回未接管项，最后再结束根。不能用超时或任意新会话决定回收。
 - 单源唯一依赖超过 10000 时，按 10000 键拆成中间不可变记录，各自持有子依赖，顶层只引用中间记录。取消或退役按顶层、中间层、原私有对象依次清理。分片不切割主 KV。源操作清单和角色映射仍需整体编码，内存及单记录大小需独立评估。升级交接双方和回收端后启用。回滚前先结束存量请求，尤其是带中间记录的超大源。
 - `HISPARSE_PD_REUSE_COMMIT=1` 允许新建 D1 私有写者在 standard 模式、显式固定 expected_owner_id、同一进程、原始 ObjectRef 实例且已有完整写回校验时，跳过 P 冻结阶段的第二次整对象读回。仅适用于受信任的不可变存储，不能检测首次完整校验后相同长度的原地破坏。仍核对意图或绑定、目录长度和固定 owner，位置查询每次至多 64 个键。恢复句柄、反序列化副本、未知写入结果等保留完整检查。默认不开启。用 `handoff_reused_commit_bytes` 与 `handoff_reverified_bytes` 分离两种流量。标记只弱引用实际返回的对象，随本机操作记录退役，不缓存 KV 字节。

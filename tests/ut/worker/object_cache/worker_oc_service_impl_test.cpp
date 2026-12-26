@@ -35,6 +35,7 @@
 #include "datasystem/worker/object_cache/service/worker_oc_service_get_impl.h"
 #include "datasystem/worker/object_cache/worker_oc_service_impl.h"
 #undef private
+#include "datasystem/worker/object_cache/worker_worker_oc_service_impl.h"
 
 using namespace ::testing;
 
@@ -141,6 +142,16 @@ TEST(WorkerDirectoryQueryTest, ConfirmsEtcdRecoveryAndRejectsUncertainAbsence)
               K_RPC_UNAVAILABLE);
     EXPECT_EQ(result.ConfirmKeys({ "unknown" }, {}, {}, unavailable).GetCode(), K_RPC_UNAVAILABLE);
     EXPECT_EQ(result.ConfirmKeys({ "unknown" }, {}, {}, Status::OK()).GetCode(), K_TRY_AGAIN);
+}
+
+TEST_F(WorkerOcServiceImplTest, WorkerReadLeaseUsesTheServingEndpoint)
+{
+    struct PeerService : object_cache::WorkerWorkerOCServiceImpl {
+        using WorkerWorkerOCServiceImpl::WorkerWorkerOCServiceImpl;
+        using WorkerWorkerOCServiceImpl::GetLocalAddr;
+    };
+    PeerService peer(impl_, nullptr, nullptr, nullptr, nullptr);
+    EXPECT_EQ(peer.GetLocalAddr().ToString(), localAddress_.ToString());
 }
 
 TEST_F(WorkerOcServiceImplTest, TestParallelClearData)
