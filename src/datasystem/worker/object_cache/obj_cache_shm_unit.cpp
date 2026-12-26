@@ -27,7 +27,6 @@
 #include "datasystem/worker/object_cache/interval_owner_hints.h"
 #include "datasystem/common/iam/tenant_auth_manager.h"
 #include "datasystem/common/perf/perf_manager.h"
-#include "datasystem/common/rdma/fast_transport_base.h"
 #include "datasystem/common/rpc/bthread_utils.h"
 #include "datasystem/common/string_intern/string_ref.h"
 #include "datasystem/common/util/request_context.h"
@@ -68,12 +67,7 @@ bool WantsReadPartition(const std::string &key, uint64_t bytes)
 
 constexpr int64_t K_MIN_OOM_RETRY_TIMEOUT_MS = 5;
 
-ObjCacheShmUnit::ObjCacheShmUnit()
-{
-    if (IsRemoteH2DEnabled()) {
-        remoteH2DHostInfoMap_ = std::make_shared<RemoteH2DHostInfoMap>();
-    }
-}
+ObjCacheShmUnit::ObjCacheShmUnit() = default;
 
 ObjCacheShmUnit::~ObjCacheShmUnit() = default;
 
@@ -158,26 +152,6 @@ void ObjCacheShmUnit::SetAddress(const std::string &newAddress)
 {
     address_ = newAddress;
 }
-
-#ifdef BUILD_HETERO
-void ObjCacheShmUnit::SetRemoteHostInfo(const std::string &clientCommId,
-                                        const std::shared_ptr<RemoteH2DHostInfoPb> &remoteH2DHostInfo)
-{
-    if (IsRemoteH2DEnabled()) {
-        RemoteH2DHostInfoMap::accessor accessor;
-        remoteH2DHostInfoMap_->insert(accessor, clientCommId);
-        accessor->second = remoteH2DHostInfo;
-    } else {
-        // Handle the case when remote H2D is not enabled
-        LOG(WARNING) << "Remote H2D is not enabled";
-    }
-}
-
-std::shared_ptr<RemoteH2DHostInfoMap> ObjCacheShmUnit::GetRemoteHostInfo() const
-{
-    return remoteH2DHostInfoMap_;
-}
-#endif
 
 Status CopyAndSplitBuffer(const std::string &tenantId, const void *data, size_t size, std::vector<RpcMessage> &messages)
 {

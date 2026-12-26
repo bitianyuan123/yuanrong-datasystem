@@ -77,13 +77,6 @@ void LogInflightRemoteGetRequestIfNeeded(const metrics::Gauge &inflightGauge)
     }
 }
 
-constexpr size_t MAX_REMOTE_H2D_BATCH_GET_OBJECTS = 1024;
-
-size_t RemoteH2DBatchGetChunkSize()
-{
-    return MAX_REMOTE_H2D_BATCH_GET_OBJECTS;
-}
-
 }  // namespace
 
 namespace {
@@ -274,7 +267,9 @@ Status WorkerOcServiceGetImpl::GetObjectsFromAnywhereBatched(std::vector<master:
         const auto &objectKey = meta.object_key();
         const auto dataFormat = static_cast<DataFormat>(meta.config().data_format());
         if (dataFormat != DataFormat::BINARY && dataFormat != DataFormat::HETERO) {
-            UpdateLastBatchError(Status(K_INVALID, "object data format not match."), lastRc);
+            const Status invalid(K_INVALID, "object data format not match.");
+            MarkRemoteGetFailure(request.get(), objectKey, invalid);
+            UpdateLastBatchError(invalid, lastRc);
             failedIds.emplace(meta.object_key());
             LOG(ERROR) << lastRc;
             continue;
@@ -294,6 +289,7 @@ Status WorkerOcServiceGetImpl::GetObjectsFromAnywhereBatched(std::vector<master:
             std::shared_ptr<SafeObjType> staged;
             Status setEntryRc = PrepareRemoteGetEntry(iter->first, queryMeta, *safeObj, staged);
             if (setEntryRc.IsError()) {
+                MarkRemoteGetFailure(request.get(), objectKey, setEntryRc);
                 UpdateLastBatchError(setEntryRc, lastRc);
                 failedIds.emplace(meta.object_key());
                 LOG(ERROR) << lastRc;
@@ -539,10 +535,7 @@ void WorkerOcServiceGetImpl::GroupQueryMeta(
     if (splitList.empty()) {
         splitList.emplace_back(std::make_pair(std::list<GetObjectInfo>{}, 0));
     }
-    if (IsRemoteH2DEnabled() && splitList.back().first.size() >= RemoteH2DBatchGetChunkSize()) {
-        splitList.emplace_back(std::make_pair(std::list<GetObjectInfo>{}, 0));
-    }
-    if (!IsFastTransportEnabled() && !IsRemoteH2DEnabled() && (FLAGS_batch_get_threshold_mb != 0)) {
+    if (!IsFastTransportEnabled() && (FLAGS_batch_get_threshold_mb != 0)) {
         auto payloadSize = meta.data_size() < UINT64_MAX - splitList.back().second
                                ? splitList.back().second + meta.data_size()
                                : UINT64_MAX;
@@ -557,9 +550,13 @@ void WorkerOcServiceGetImpl::GroupQueryMeta(
 void WorkerOcServiceGetImpl::BatchGetObjectHandleIndividualStatus(Status &status, const ReadKey &readKey,
                                                                   std::vector<std::string> &successIds,
                                                                   std::vector<ReadKey> &needRetryIds,
-                                                                  std::unordered_set<std::string> &failedIds)
+                                                                  std::unordered_set<std::string> &failedIds,
+                                                                  GetRequest *request)
 {
     if (status.IsOk()) {
+        if (!failedIds.empty()) {
+            failedIds.erase(readKey.objectKey);
+        }
         successIds.emplace_back(readKey.objectKey);
         return;
     }
@@ -573,6 +570,7 @@ void WorkerOcServiceGetImpl::BatchGetObjectHandleIndividualStatus(Status &status
     } else if (status.GetCode() == K_OUT_OF_MEMORY) {
         LOG(INFO) << FormatString("[ObjectKey %s] Out of memory, get remote abort.", readKey.objectKey);
     } else {
+        MarkRemoteGetFailure(request, readKey.objectKey, status);
         LOG(ERROR) << FormatString("[ObjectKey %s] Get from remote failed: %s.", readKey.objectKey, status.ToString());
     }
     failedIds.emplace(readKey.objectKey);
@@ -622,16 +620,6 @@ Status WorkerOcServiceGetImpl::HandleBatchSubResponse(const GetObjectRemoteRspPb
             // We either receive payload directly into shared memory or fall back to the old behavior to save
             // the payload in the worker's private memory
             subRc = BatchGetRetrieveRemotePayload(subResp.data_size(), objectKV, payloads, payloadIndex);
-        }
-
-        if (IsRemoteH2DEnabled() && (subResp.data_source() == DataTransferSource::DATA_DELAY_TRANSFER)
-            && subResp.has_host_info()) {
-            auto hostInfo = std::make_shared<RemoteH2DHostInfoPb>();
-            *hostInfo = std::move(subResp.host_info());
-            *(hostInfo->mutable_root_info()) = batch.root_info();
-#ifdef BUILD_HETERO
-            objectKV.GetObjEntry()->SetRemoteHostInfo(*objectKV.commId_, hostInfo);
-#endif
         }
         if (subResp.data_source() == DataTransferSource::DATA_ALREADY_TRANSFERRED_MEMSET_META) {
             PerfPoint pMemSet(PerfKey::URMA_GATHER_MEMSET);
@@ -703,10 +691,6 @@ Status WorkerOcServiceGetImpl::ProcessBatchResponse(
     auto iter = infos.begin();
     std::vector<EvictionTouch> needEvictObjs;
     needEvictObjs.reserve(infos.size());
-    std::shared_ptr<std::string> commId = nullptr;
-    if (IsRemoteH2DEnabled() && request != nullptr) {
-        commId = std::make_shared<std::string>(request->GetClientCommUuid());
-    }
     auto config = GetServerLatencyTraceConfig();
     const bool traceEnabled = ShouldCollectLatencyTrace(config);
     for (int i = 0; iter != infos.end(); i++) {
@@ -720,7 +704,7 @@ Status WorkerOcServiceGetImpl::ProcessBatchResponse(
         }
         auto entry = lockEntry->safeObj;
         const auto &readKey = iter->readKey;
-        ReadObjectKV objectKV(*readKey, *entry, commId);
+        ReadObjectKV objectKV(*readKey, *entry);
         ForwardedHixlRead read(request ? request->HixlReader() : nullptr);
         Status subRc = status;
         bool tryGetFromElsewhere = true;
@@ -768,7 +752,7 @@ Status WorkerOcServiceGetImpl::ProcessBatchResponse(
         dataSizeChanged = dataSizeChanged && subRc.GetCode() == K_OC_REMOTE_GET_NOT_ENOUGH;
         const bool needFailureCleanup = !dataSizeChanged && subRc.IsError();
         point.RecordAndReset(PerfKey::WORKER_HANDLE_BATCH_SUB_FOR_STATUS);
-        BatchGetObjectHandleIndividualStatus(subRc, *readKey, successIds, needRetryIds, failedIds);
+        BatchGetObjectHandleIndividualStatus(subRc, *readKey, successIds, needRetryIds, failedIds, request.get());
         if (!dataSizeChanged) {
             auto current = iter++;
             if (needFailureCleanup) {

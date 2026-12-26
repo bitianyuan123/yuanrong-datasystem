@@ -2,6 +2,12 @@
 
 ## Immutable object interval reads
 
+- The HiSparse Client READ grant protocol survives the retirement of the legacy RemoteH2D transport.
+  Packed intervals still require local-worker routing with the original read parameters. Do not route
+  interval retries as full Gets or grant HiXL per-reader requests a reusable owner hint. Exclude
+  pipeline H2D and per-reader HiXL requests in `WorkerOcServiceGetImpl`. Worker binding and control
+  requests stay on the authenticated session. See `ClientWorkerBaseApi` and `ObjectClientImpl`.
+
 - The worker preserves the original byte offsets through Get. A range request must use
   `skipAddLocation` for QueryMeta to avoid an inline full object and speculative replica registration.
   Only complete SHM can be advertised as a copy. An incomplete object is never a directory location.
@@ -185,6 +191,10 @@
     so recovery follows the same topology placement as ordinary requests. The restarted Worker independently schedules
     bounded reconciliation requests to every committed metadata owner, so readiness stays closed until the existing
     completion path succeeds or reaches its bounded give-up policy.
+    If a restart push times out acquiring `reconFlag_` while another source waits for clients to reconnect,
+    `LockReconciliationIfWorkerUnhealthy` returns `K_TRY_AGAIN` before changing the event timestamp or source set.
+    `OCNotifyWorkerManager::PushMetaToWorkerWithPeerDeadRetry` retries that same push within its existing budget.
+    Ordinary notifications still return `K_NOT_READY` on lock timeout.
   - if Failure final already removed the old member, the later process is a fresh `INITIAL` admission and must not
     restore the removed identity's remote references as if it were the same restart generation.
 - Pending verification:

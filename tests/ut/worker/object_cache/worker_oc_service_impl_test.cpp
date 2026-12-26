@@ -79,6 +79,7 @@
 #include "datasystem/common/util/timer.h"
 #include "datasystem/common/util/uuid_generator.h"
 #include "datasystem/client/object_cache/transport/object_read/object_read_types.h"
+#include "datasystem/master/object_cache/oc_notify_worker_manager.h"
 #include "datasystem/protos/master_object.pb.h"
 #include "datasystem/protos/master_object.brpc.pb.h"
 #include "datasystem/protos/master_object.irpc.pb.h"
@@ -1465,6 +1466,36 @@ TEST_F(WorkerOcServiceImplWithAllocatorTest, GetTimerReturnsPartialHitDespiteExp
     EXPECT_EQ(response.objects(0).data_size(), -1);
 }
 
+TEST_F(WorkerOcServiceImplTest, BatchGetNotFoundOnlyPreservesIoError)
+{
+    ScopedRequestContext context;
+    for (const auto first : { K_IO_ERROR, K_OUT_OF_RANGE }) {
+        SCOPED_TRACE(first);
+        GetRequestContext()->reqTimeoutDuration.Init(10'000);
+        GetReqPb req;
+        req.add_object_keys("first");
+        req.add_object_keys("missing");
+        std::promise<std::pair<GetRspPb, Status>> promise;
+        auto reply = promise.get_future();
+        auto rpc = std::make_shared<LocalServerUnaryWriterReader<GetRspPb, GetReqPb>>(req, std::move(promise));
+        DS_ASSERT_OK(rpc->Read(req));
+        auto request = std::make_shared<GetRequest>(AccessRecorderKey::DS_POSIX_GET);
+        DS_ASSERT_OK(request->Init("", req, impl_->memoryRefTable_, rpc, std::make_shared<ThreadPool>(1, 1, "get_test"),
+                                   ClientKey::Intern("reader")));
+        DS_ASSERT_OK(request->MarkFailed("first", Status(first, "first error")));
+        DS_ASSERT_OK(request->MarkFailed("missing", Status(K_NOT_FOUND, "retry exhausted")));
+        EXPECT_EQ(request->GetReadyCount(), 2u);
+        EXPECT_EQ(request->GetNotReadyCount(), 0u);
+        EXPECT_EQ(request->GetObjects().at("first").rc.GetCode(), first);
+        EXPECT_EQ(request->GetObjects().at("missing").rc.GetCode(), K_NOT_FOUND);
+        DS_ASSERT_OK(request->ReturnToClient());
+        ASSERT_EQ(reply.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+        const auto [response, status] = reply.get();
+        DS_ASSERT_OK(status);
+        EXPECT_EQ(response.last_rc().error_code(), first == K_IO_ERROR ? K_IO_ERROR : K_NOT_FOUND);
+    }
+}
+
 TEST_F(WorkerOcServiceImplTest, GetTimerDoesNotRestartExpiredRpcDeadline)
 {
     constexpr int64_t rpcTimeoutMs = 100;
@@ -2028,7 +2059,7 @@ TEST_F(WorkerOcRemoteGetAdmissionTest, BatchAdmissionPinsRequestToTcpBeforeLaneA
     WorkerWorkerOCServiceImpl remoteService(
         impl_, topologyRuntime_.Engine()->Membership(), []() { return true; },
         []() { return cluster::ControlBackendObservation{}; });
-    WorkerWorkerOCServiceImpl::BatchRh2dContext batchTransportContext;
+    WorkerWorkerOCServiceImpl::BatchTransportContext batchTransportContext;
     BatchGetObjectRemoteRspPb rsp;
     std::vector<RpcMessage> payload;
     std::vector<WorkerWorkerOCServiceImpl::HitSource> stagedHits;
@@ -2052,7 +2083,7 @@ TEST_F(WorkerOcServiceImplTest, DisabledUrmaRejectsStaleSingleAndMixedBatchReads
     WorkerWorkerOCServiceImpl service(
         impl_, topologyRuntime_.Engine()->Membership(), []() { return true; },
         []() { return cluster::ControlBackendObservation{}; });
-    WorkerWorkerOCServiceImpl::BatchRh2dContext context;
+    WorkerWorkerOCServiceImpl::BatchTransportContext context;
     auto req = MakeUrmaRemoteGetRequest("stale", 16, HostPort("192.0.2.33", 18481));
     EXPECT_EQ(service.PrepareSingleGetObjectRemoteReq(req, context).GetCode(), K_URMA_NEED_CONNECT);
     BatchGetObjectRemoteReqPb batch;
@@ -2077,7 +2108,7 @@ TEST_F(WorkerOcServiceImplTest, BatchAdmissionFailsBeforeLaneWhenFallbackDisable
     WorkerWorkerOCServiceImpl remoteService(
         impl_, topologyRuntime_.Engine()->Membership(), []() { return true; },
         []() { return cluster::ControlBackendObservation{}; });
-    WorkerWorkerOCServiceImpl::BatchRh2dContext batchTransportContext;
+    WorkerWorkerOCServiceImpl::BatchTransportContext batchTransportContext;
 
     auto rc = remoteService.PrepareBatchGetObjectRemoteReq(req, batchTransportContext);
 
@@ -4123,6 +4154,96 @@ TEST_F(WorkerOcServiceImplTest, ReconciliationReturnsNotReadyWhenRejoinCleanupHo
     EXPECT_LT(elapsed.count(), K_REJOIN_RECONCILIATION_LOCK_UPPER_BOUND_MS);
 }
 
+TEST_F(WorkerOcServiceImplTest, RestartReconciliationLockTimeoutIsRetryableBeforeStateChange)
+{
+    SetUnhealthy();
+    impl_->reconciliationReady_.store(false, std::memory_order_release);
+    BthreadWriteGuard busy(&impl_->reconFlag_);
+    constexpr const char *expireWait = "WorkerOCServiceImpl.Reconciliation.ExpireLockWait";
+    DS_ASSERT_OK(inject::Set(expireWait, "1*call()"));
+    Raii clearInject([&] { (void)inject::Clear(expireWait); });
+
+    PushMetaToWorkerReqPb req;
+    req.set_event_timestamp(1);
+    req.set_is_restart(true);
+    req.set_source_address(localAddress_.ToString());
+    const auto timestamp = impl_->timestamp_;
+    EXPECT_EQ(impl_->Reconciliation(req).GetCode(), K_TRY_AGAIN);
+    EXPECT_EQ(impl_->timestamp_, timestamp);
+    EXPECT_TRUE(impl_->reconciledSources_.empty());
+    EXPECT_EQ(impl_->numRecon_, 0);
+    EXPECT_FALSE(impl_->reconciliationReady_.load());
+}
+
+class RestartReconciliationReceiver final : public MasterWorkerOCServiceImpl {
+public:
+    using MasterWorkerOCServiceImpl::MasterWorkerOCServiceImpl;
+    ~RestartReconciliationReceiver() override = default;
+
+    MOCK_METHOD(Status, PushMetaToWorker, (const PushMetaToWorkerReqPb &, PushMetaToWorkerRspPb &), (override));
+};
+
+TEST_F(WorkerOcServiceImplTest, MasterRetriesRestartReconciliationAndCountsEachSourceOnce)
+{
+    SetUnhealthy();
+    const bool savedReconciliation = FLAGS_enable_reconciliation;
+    FLAGS_enable_reconciliation = true;
+    Raii restore([savedReconciliation] {
+        FLAGS_enable_reconciliation = savedReconciliation;
+        SetUnhealthy();
+    });
+    const auto peer = HostPort(K_LOCAL_TEST_HOST, K_PEER_MASTER_PORT).ToString();
+    DS_ASSERT_OK(topologyRuntime_.StartWithLocalMember(localAddress_, cluster::MemberState::ACTIVE, peer));
+    impl_->reconciliationReady_.store(false);
+    impl_->healthStateUpdatesEnabled_.store(true);
+    impl_->clientReconnectPost_.Set();
+
+    constexpr const char *expireWait = "WorkerOCServiceImpl.Reconciliation.ExpireLockWait";
+    DS_ASSERT_OK(inject::Set(expireWait, "1*call()"));
+    Raii clearInject([&] { (void)inject::Clear(expireWait); });
+    BthreadWriteGuard busy(&impl_->reconFlag_);
+    RestartReconciliationReceiver receiver(impl_);
+    master::OCNotifyWorkerManager manager(nullptr, nullptr);
+    manager.AssignLocalWorker(&receiver, localAddress_);
+    const auto source = localAddress_.ToString();
+    constexpr int64_t generation = 1;
+    constexpr int expectedAttempts = 2;
+    EXPECT_CALL(receiver, PushMetaToWorker(_, _)).Times(expectedAttempts).WillRepeatedly(
+        Invoke([&](const PushMetaToWorkerReqPb &push, PushMetaToWorkerRspPb &) {
+            EXPECT_TRUE(push.is_restart());
+            EXPECT_EQ(push.source_address(), source);
+            EXPECT_EQ(push.event_timestamp(), generation);
+            auto rc = impl_->Reconciliation(push);
+            if (busy.UnlockIfLocked()) {
+                EXPECT_EQ(rc.GetCode(), K_TRY_AGAIN);
+                EXPECT_TRUE(impl_->reconciledSources_.empty());
+                EXPECT_FALSE(impl_->reconciliationReady_.load());
+            }
+            return rc;
+        }));
+
+    PushMetaToWorkerReqPb req;
+    PushMetaToWorkerRspPb rsp;
+    req.set_is_restart(true);
+    req.set_source_address(source);
+    req.set_event_timestamp(generation);
+    DS_ASSERT_OK(manager.PushMetaToWorkerWithPeerDeadRetry(source, req, rsp));
+    EXPECT_EQ(impl_->timestamp_, generation);
+    EXPECT_THAT(impl_->reconciledSources_, ElementsAre(source));
+    DS_ASSERT_OK(impl_->Reconciliation(req));
+    EXPECT_EQ(impl_->numRecon_, 1);
+    EXPECT_FALSE(impl_->reconciliationReady_.load());
+    DS_ASSERT_OK(impl_->RefreshStartupHealth());
+    EXPECT_FALSE(impl_->startupHealthy_.load());
+
+    req.set_source_address(peer);
+    DS_ASSERT_OK(impl_->Reconciliation(req));
+    EXPECT_THAT(impl_->reconciledSources_, UnorderedElementsAre(source, peer));
+    EXPECT_TRUE(impl_->reconciliationReady_.load());
+    DS_ASSERT_OK(impl_->RefreshStartupHealth());
+    EXPECT_TRUE(impl_->startupHealthy_.load());
+}
+
 TEST_F(WorkerOcServiceImplTest, RestartReconciliationWaitsForRejoinCleanupReconFlag)
 {
     SetUnhealthy();
@@ -4800,7 +4921,7 @@ TEST_F(WorkerOcServiceImplWithAllocatorTest, SpillOomInlineBatchRegistersOnlyNew
     const std::string value = "refill";
     AddObject(cold, 1, value.size());
     ReadKey refill(cold);
-    refill.spillOomVersion = 1;
+    refill.spillFailure = { 1, K_OUT_OF_MEMORY };
     std::map<ReadKey, WorkerOcServiceGetImpl::LockedEntity> locked;
     std::unordered_set<std::string> failed;
     std::set<ReadKey> retries;
@@ -4923,7 +5044,7 @@ TEST_F(WorkerOcServiceImplWithAllocatorTest, BatchSpillOomSharesBudgetWithDeferr
             std::set<ReadKey> singleRemote;
             DS_ASSERT_OK(getImpl.TryGetObjectFromLocal(single, singleRemote));
             ASSERT_EQ(singleRemote.count(ReadKey(iter->first)), 1u);
-            EXPECT_TRUE(singleRemote.begin()->spillOomVersion.has_value());
+            EXPECT_EQ(singleRemote.begin()->spillFailure.code, K_OUT_OF_MEMORY);
             DS_EXPECT_OK(single->GetObjects().at(iter->first).rc);
             for (; iter != objects.end(); ++iter) {
                 EXPECT_EQ(remote.count(ReadKey(iter->first)), 1u);
