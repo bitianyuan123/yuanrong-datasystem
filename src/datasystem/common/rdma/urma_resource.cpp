@@ -19,6 +19,7 @@
  */
 
 #include "datasystem/common/rdma/urma_resource.h"
+#include "datasystem/common/rdma/native_poll.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -228,11 +229,14 @@ Status UrmaContext::BondpDisableMSN() const
 Status UrmaContext::ChangeBondingBalanceMode() const
 {
 #ifdef BONDP_USER_CTL_BONDING
-    LOG(INFO) << "Try changing URMA bonding mode to BALANCE at PORT level";
+    const auto *text = std::getenv("DS_URMA_BALANCE_LEVEL");
+    const std::string_view level = text ? text : "port";
+    CHECK_FAIL_RETURN_STATUS(level == "iodie" || level == "port", K_INVALID, "Invalid DS_URMA_BALANCE_LEVEL");
     CHECK_FAIL_RETURN_STATUS(raw_ != nullptr, K_INVALID, "URMA context is null");
 
     bondp_set_bonding_mode_in_t mode{ .bonding_mode = BONDP_BONDING_MODE_BALANCE,
-                                      .bonding_level = BONDP_BONDING_LEVEL_PORT };
+                                      .bonding_level = level == "port" ? BONDP_BONDING_LEVEL_PORT
+                                                                      : BONDP_BONDING_LEVEL_IODIE };
     urma_user_ctl_in_t in{ .addr = reinterpret_cast<uint64_t>(&mode),
                            .len = sizeof(mode),
                            .opcode = BONDP_USER_CTL_SET_BONDING_MODE };
@@ -243,8 +247,12 @@ Status UrmaContext::ChangeBondingBalanceMode() const
     if (ret != URMA_SUCCESS) {
         RETURN_STATUS(K_URMA_ERROR, FormatString("Failed to set bonding balance mode, ret = %d", ret));
     }
-    LOG(INFO) << "[URMA_RAILS] bonding BALANCE/PORT accepted by provider";
+    LOG(INFO) << "[URMA_RAILS] bonding BALANCE/" << (level == "port" ? "PORT" : "IODIE")
+              << " accepted by provider";
 #else
+    CHECK_FAIL_RETURN_STATUS(!urma_read::PollOptions::Enabled("DS_URMA_REQUIRE_BALANCE")
+                                 && !std::getenv("DS_URMA_BALANCE_LEVEL"), K_NOT_SUPPORTED,
+                             "BALANCE/PORT requires provider support");
     LOG(WARNING) << "[URMA_RAILS] compiled without BONDP_USER_CTL_BONDING, provider defaults apply";
 #endif
     return Status::OK();
@@ -380,7 +388,33 @@ Status UrmaJfr::Create(const UrmaResource &resource, uint32_t depth, std::shared
     CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(
         raw != nullptr, K_URMA_ERROR,
         FormatString("[URMA_JFR]: call urma_create_jfr failed, errno = %d, suggest: %s", errno, URMA_ERROR_SUGGEST));
-    jfr = std::make_shared<UrmaJfr>(raw);
+    auto verifiedJfr = std::make_shared<UrmaJfr>(raw);
+    uint32_t minimum = 0;
+    CHECK_FAIL_RETURN_STATUS(urma_read::Option(std::getenv("DS_URMA_MIN_ACTIVE_PORTS"), 20, minimum),
+                             K_INVALID, "Invalid DS_URMA_MIN_ACTIVE_PORTS");
+    if (resource.IsBonding() && minimum) {
+#ifdef BONDP_USER_CTL_BONDING
+        bondp_query_port_in_t query{};
+        query.jfr = raw;
+        bondp_query_port_out_t ports{};
+        urma_user_ctl_in_t in{};
+        in.addr = reinterpret_cast<uint64_t>(&query);
+        in.len = sizeof(query);
+        in.opcode = BONDP_USER_CTL_QUERY_PORT;
+        urma_user_ctl_out_t out{};
+        out.addr = reinterpret_cast<uint64_t>(&ports);
+        out.len = sizeof(ports);
+        CHECK_FAIL_RETURN_STATUS(ds_urma_user_ctl(resource.GetContext(), &in, &out) == URMA_SUCCESS,
+                                 K_URMA_ERROR, "Cannot query active bonding JFR ports");
+        LOG(INFO) << "[URMA_RAILS] JFR enabled=" << ports.enabled_count << " active=" << ports.active_count;
+        CHECK_FAIL_RETURN_STATUS(ports.active_count >= minimum && ports.active_count <= ports.enabled_count
+                                     && ports.enabled_count <= URMA_UBAGG_DEV_MAX_NUM,
+                                 K_NOT_SUPPORTED, "Unexpected number of active bonding paths");
+#else
+        RETURN_STATUS(K_NOT_SUPPORTED, "Bonding port query unavailable");
+#endif
+    }
+    jfr = std::move(verifiedJfr);
     LOG(INFO) << "urma create jfr id " << jfr->Raw()->jfr_id.id << " success. jfr count: " << counter_.load();
     return Status::OK();
 }
@@ -1014,6 +1048,9 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
             }
         }
         auto balanceStatus = context_->ChangeBondingBalanceMode();
+        if (urma_read::PollOptions::Enabled("DS_URMA_REQUIRE_BALANCE") || std::getenv("DS_URMA_BALANCE_LEVEL")) {
+            RETURN_IF_NOT_OK(balanceStatus);
+        }
         if (balanceStatus.IsOk()) {
             RETURN_IF_NOT_OK(context_->EnableAutoSkipFaulty());
         } else {

@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 #include <future>
+#include "datasystem/common/rdma/native_poll.h"
 #include <thread>
 #include <unordered_set>
 #include "datasystem/common/rdma/native_read_plan.h"
@@ -1319,6 +1320,146 @@ TEST(NativeReadPlan, FourPostersRefillCompletedChainsWithoutBlockingOnSlowHead)
     EXPECT_EQ(stats.completed, 128U);
     EXPECT_GE(stats.parallelGroups, 2U);
     EXPECT_GT(stats.readyReaps, 0U);
+}
+
+TEST(NativeReadPlan, PollDoorbellAndBoundedCpuBudget)
+{
+    PollControl poll;
+    const timespec tiny{ 0, 1000 };
+    EXPECT_FALSE(poll.Spin(true));
+    poll.config.stats = 1;
+    poll.config.spin = 1;
+    EXPECT_TRUE(poll.Spin(true));
+    EXPECT_FALSE(poll.Spin(false));
+    poll.config.spin = 2;
+    EXPECT_FALSE(poll.Spin(true));
+    poll.doorbell.Kick();
+    poll.doorbell.Kick();
+    poll.Rest(tiny);
+    EXPECT_EQ(poll.stats.kicks, 1U);
+    EXPECT_FALSE(poll.doorbell.Park(tiny));
+    poll.Observe(0, 16);
+    poll.Observe(16, 16);
+    poll.Observe(-1, 16);
+    EXPECT_EQ(poll.stats.calls, 3U);
+    EXPECT_EQ(poll.stats.cqes, 16U);
+    EXPECT_EQ(poll.stats.empty, 1U);
+    EXPECT_EQ(poll.stats.full, 1U);
+    EXPECT_EQ(poll.stats.errors, 1U);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_FALSE(poll.Spin(true));
+#ifdef __linux__
+    auto posted = std::async(std::launch::async, [&] { return poll.doorbell.Park({ 2, 0 }); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    poll.doorbell.Kick();
+    EXPECT_TRUE(posted.get());
+#endif
+}
+
+TEST(NativeReadPlan, PollOptionsValidateLimitsAndProcessMask)
+{
+    uint32_t value = 1;
+    EXPECT_FALSE(Option("64", 16, value));
+    EXPECT_FALSE(Option("-1", 64, value));
+    EXPECT_FALSE(Option("12junk", 64, value));
+    EXPECT_TRUE(Option("64", 64, value));
+    EXPECT_EQ(value, 64U);
+    PollOptions config;
+    EXPECT_FALSE(config.ChooseCpu("0,0", 0, 2));
+    EXPECT_FALSE(config.ChooseCpu("1,", 0, 2));
+    EXPECT_FALSE(config.ChooseCpu("0,1", 0, 1));
+#ifdef __linux__
+    const auto cpu = sched_getcpu();
+    ASSERT_GE(cpu, 0);
+    ASSERT_TRUE(config.ChooseCpu(std::to_string(cpu), 0, 1));
+    EXPECT_EQ(config.cpu, cpu);
+#endif
+}
+
+TEST(NativeReadPlan, ParallelRailsDoNotReplayAcceptedPrefixes)
+{
+    for (size_t fault = 0; fault < 3; ++fault) {
+        Plan plan;
+        plan.parallelRails = true;
+        plan.submitters = 2;
+        plan.fanout = plan.ports = 2;
+        for (size_t r = 0; r < 2; ++r) {
+            for (size_t i = 0; i < 17; ++i) {
+                ASSERT_TRUE(plan.Add(r, 1000, 1000 + i * 128, 4000 + 64 * (r * 17 + i), 64, UINT32_MAX));
+            }
+        }
+        plan.Schedule(1, 4, 4, 1, 0, 0, 0);
+        NativeReadStats stats;
+        size_t groups = 0;
+        size_t stalled = 0;
+        std::array<std::array<bool, 17>, 2> seen{};
+        auto submit = [&](size_t r, const Piece *p, size_t n, Submitted &out) {
+            if (fault == 1 && r == 0 && !stalled++) {
+                out.blockedCredits = n;
+                return Result{ false };
+            }
+            bool partial = fault == 2 && r == 1;
+            out.count = partial ? 2 : n;
+            out.jettyId = r + 1;
+            out.bytes = out.count * 64;
+            for (size_t i = 0; i < out.count; ++i) {
+                auto row = (p[i].source - 1000) / 128;
+                EXPECT_EQ(p[i].destination, 4000 + 64 * (r * 17 + row));
+                EXPECT_FALSE(seen[r][row]);
+                seen[r][row] = true;
+            }
+            return Result{ !partial };
+        };
+        auto send = [&](size_t, PostTask<Result> *tasks, size_t n) {
+            ASSERT_EQ(n, 2U);
+            ++groups;
+            EXPECT_NE(tasks[0].rail, tasks[1].rail);
+            for (size_t i = n; i-- > 0;) {
+                auto &t = tasks[i];
+                t.result = submit(t.rail, t.pieces, t.count, *t.out);
+                t.posts = t.out->count != 0;
+            }
+        };
+        auto wait = [](size_t r, const Submitted &out, uint64_t &completed) {
+            EXPECT_EQ(out.jettyId, r + 1);
+            completed += out.count;
+            return Result{};
+        };
+        const auto rc = Execute<Result>(plan, stats, submit, wait, 4, 4, true, nullptr, send);
+        EXPECT_EQ(rc.IsError(), fault == 2);
+        EXPECT_EQ(stats.creditStalls, fault == 1 ? 1U : 0U);
+        EXPECT_EQ(stats.completed, fault == 2 ? 6U : 34U);
+        EXPECT_EQ(stats.bytes, stats.completed * 64);
+        EXPECT_EQ(groups, stats.parallelGroups);
+        EXPECT_GT(groups, 0U);
+        EXPECT_TRUE(stats.drained);
+    }
+}
+
+TEST(NativeReadPlan, InterleavedPollRoutesKeepEveryBitAndCollision)
+{
+    Routes routes;
+    auto owner = std::make_shared<int>(3);
+    auto a = std::make_shared<RouteGroup>(32);
+    auto b = std::make_shared<RouteGroup>(32);
+    ASSERT_EQ(routes.Insert(0, 32, owner, a, nullptr, 7, ReadBytes), Registration::REGISTERED);
+    ASSERT_EQ(routes.Insert(32, 32, owner, b, nullptr, 7, ReadBytes), Registration::REGISTERED);
+    std::vector<uint64_t> keys;
+    for (size_t i = 0; i < 31; ++i) {
+        keys.push_back(i);
+        keys.push_back(63 - i);
+    }
+    keys.insert(keys.begin() + 5, 256);
+    keys.push_back(33);
+    std::unordered_set<uint64_t> legacy;
+    routes.DispatchBatch(keys.data(), keys.size(), PollTiming{}, legacy, false);
+    EXPECT_EQ(legacy, (std::unordered_set<uint64_t>{ 256 }));
+    EXPECT_FALSE(a->Ready());
+    EXPECT_FALSE(b->Ready());
+    EXPECT_TRUE(routes.Dispatch(31, false, PollTiming{}));
+    EXPECT_TRUE(routes.Dispatch(32, false, PollTiming{}));
+    EXPECT_TRUE(a->Success(32, 0));
+    EXPECT_TRUE(b->Success(32, 0));
 }
 
 }  // namespace

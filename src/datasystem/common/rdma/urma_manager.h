@@ -33,6 +33,7 @@
 #include <bthread/mutex.h>
 
 #include "datasystem/common/rdma/native_read_plan.h"
+#include "datasystem/common/rdma/native_poll.h"
 #include "datasystem/common/rdma/packed_rails.h"
 #include "datasystem/common/rdma/urma_async_event_handler.h"
 #include "datasystem/common/rdma/urma_dlopen_util.h"
@@ -1066,6 +1067,7 @@ private:
     // Polling thread
     int PollCompletions(urma_jfc_t *jfc, uint32_t count, urma_cr_t *records);
     urma_read::PollTiming nativePoll_;
+    urma_read::PollControl pollControl_;
     bool jfcNeedsRearm_{ false };
     std::unique_ptr<Thread> serverEventThread_{ nullptr };
     std::unique_ptr<std::thread> perfThread_{ nullptr };

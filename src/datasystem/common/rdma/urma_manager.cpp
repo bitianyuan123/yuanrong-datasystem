@@ -378,7 +378,11 @@ Status UrmaManager::GetUrmaDeviceName(std::vector<std::string> &candidates, int 
     if (configuredName.empty()) {
         RETURN_STATUS(K_INVALID, "env DS_URMA_DEV_NAME is empty");
     }
-    RETURN_IF_NOT_OK(UrmaGetEffectiveDevices(configuredName, candidates));
+    if (urma_read::PollOptions::Strict()) {
+        candidates.emplace_back(configuredName);
+    } else {
+        RETURN_IF_NOT_OK(UrmaGetEffectiveDevices(configuredName, candidates));
+    }
     LOG(INFO) << FormatString("Got %zu urma device candidate(s)", candidates.size());
     return Status::OK();
 }
@@ -421,6 +425,13 @@ Status UrmaManager::Init(const HostPort &hostport)
     CHECK_FAIL_RETURN_STATUS(ParsePackedDevices(GetStringFromEnv(railEnv, ""), packedDevices_), K_INVALID,
                              FormatString("%s expects unique physical device:eid_index pairs", railEnv));
     LOG(INFO) << "[URMA_RAILS] configuration=" << railEnv << " explicit_devices=" << packedDevices_.size();
+    if (packedDevices_.empty() && urma_read::PollOptions::Strict()) {
+        const auto *name = std::getenv(ENV_UB_DEVICE_NAME.c_str());
+        const auto *eid = std::getenv(ENV_UB_DEVICE_EID.c_str());
+        uint32_t parsed = 0;
+        CHECK_FAIL_RETURN_STATUS(name && *name && eid && urma_read::Option(eid, INT32_MAX, parsed),
+                                 K_INVALID, "Strict URMA requires explicit DS_UB_DEV_NAME and DS_UB_DEV_EID");
+    }
     RETURN_IF_NOT_OK(UrmaInit());
     std::vector<std::string> candidates;
     int eidIndex = -1;
@@ -445,8 +456,10 @@ Status UrmaManager::Init(const HostPort &hostport)
             LOG(WARNING) << FormatString("UrmaGetDeviceByName failed for candidate %s: %s", candidate, s.GetMsg());
             continue;
         }
-        if (!packedDevices_.empty()) {
-            RETURN_IF_NOT_OK(CheckPackedEid(device, packedDevices_.front()));
+        if (!packedDevices_.empty() || urma_read::PollOptions::Strict()) {
+            CHECK_FAIL_RETURN_STATUS(candidate == reinterpret_cast<const char *>(device->name), K_INVALID,
+                                     "URMA device name does not match requested device");
+            RETURN_IF_NOT_OK(CheckPackedEid(device, PackedDevice{ candidate, eidIndex }));
         }
         int candEidIndex = eidIndex;
         if (candEidIndex < 0) {
@@ -477,6 +490,9 @@ Status UrmaManager::Init(const HostPort &hostport)
     }
     RETURN_IF_NOT_OK(lastErr);
     RETURN_IF_NOT_OK(InitLocalUrmaInfo(hostport));
+    CHECK_FAIL_RETURN_STATUS(pollControl_.config.Configure(urmaResource_->IsBonding(), urmaResource_->IsEventModeEnabled(),
+                                                          0, std::max<size_t>(1, packedDevices_.size())),
+                             K_INVALID, "Invalid URMA poll, affinity, completion or bonding configuration");
     RETURN_IF_NOT_OK(InitPackedRails(hostport));
     LOG(INFO) << "[URMA_RAILS] initialized logical_devices=" << PackedRailCount()
               << " bonding=" << urmaResource_->IsBonding() << " explicit_devices=" << packedDevices_.size();
@@ -595,7 +611,12 @@ Status UrmaManager::InitPackedRails(const HostPort &address)
         rail->urmaResource_->SetPackedSecondary();
         urma_device_t *device = nullptr;
         RETURN_IF_NOT_OK(UrmaGetDeviceByName(spec.name, device));
+        CHECK_FAIL_RETURN_STATUS(spec.name == reinterpret_cast<const char *>(device->name), K_INVALID,
+                                 "Secondary rail device name mismatch");
         RETURN_IF_NOT_OK(CheckPackedEid(device, spec));
+        rail->pollControl_.index = i;
+        CHECK_FAIL_RETURN_STATUS(rail->pollControl_.config.Configure(false, urmaResource_->IsEventModeEnabled(), i, packedDevices_.size()),
+                                 K_INVALID, "Invalid secondary URMA poll configuration");
         RETURN_IF_NOT_OK(rail->urmaResource_->Init(device, spec.eid, false));
         RETURN_IF_NOT_OK(rail->InitLocalUrmaInfo(address));
         rail->localUrmaInfo_.uniqueInstanceId = localUrmaInfo_.uniqueInstanceId;
@@ -1356,13 +1377,16 @@ bool UrmaManager::TraceNativeReads()
 
 int UrmaManager::PollCompletions(urma_jfc_t *jfc, uint32_t count, urma_cr_t *records)
 {
-    if (!TraceNativeReads()) {
-        return ds_urma_poll_jfc(jfc, count, records);
+    const bool trace = TraceNativeReads();
+    if (trace) {
+        nativePoll_.begin = urma_read::TraceNowNs();
     }
-    nativePoll_.begin = urma_read::TraceNowNs();
     const int n = ds_urma_poll_jfc(jfc, count, records);
-    if (n > 0) {
+    if (trace && n > 0) {
         nativePoll_.end = urma_read::TraceNowNs();
+    }
+    if (pollControl_.config.stats || pollControl_.config.spin == 2) {
+        pollControl_.Observe(n, count);
     }
     return n;
 }
@@ -1389,6 +1413,20 @@ Status UrmaManager::ServerEventHandleThreadMain()
     // describe the most recent sleep before polling, including when the next
     // PollJfcWait invocation gets a completion without sleeping first.
     UrmaWriteTrace pollTrace;
+    auto &poll = pollControl_;
+    const auto &config = poll.config;
+    const bool pinned = config.Pin();
+    LOG(INFO) << "[URMA_POLL_CONFIG] rail=" << poll.index << " cpu=" << config.cpu << " pin_ok=" << pinned
+              << " spin=" << config.spin << " spin_us=" << config.spinUs << " batch_override=" << config.batch
+              << " ordered=" << config.ordered << " stats=" << config.stats;
+    auto report = [&] {
+        const auto &s = poll.stats;
+        LOG(INFO) << "[URMA_POLL_TOTAL] rail=" << poll.index << " thread_cpu_ns=" << urma_read::ThreadTimeNs()
+                  << " calls=" << s.calls << " cqes=" << s.cqes << " full=" << s.full << " empty=" << s.empty
+                  << " spins=" << s.spins << " rests=" << s.rests << " posted=" << s.kicks
+                  << " rest_ns=" << s.restNs << " poll_errors=" << s.errors;
+    };
+    uint64_t lastReport = 0;
     // Run this method until serverStop is called.
     while (!serverStop_.load()) {
         Status rc = PollJfcWait(urmaResource_->GetJfc(), MAX_POLL_JFC_TRY_CNT, pollTrace);
@@ -1399,6 +1437,16 @@ Status UrmaManager::ServerEventHandleThreadMain()
 
         // notify threads waiting on any finishedRequests
         CheckAndNotify(pollTrace);
+        if (config.stats && (poll.stats.calls & 255) < MAX_POLL_JFC_TRY_CNT) {
+            const auto now = urma_read::TraceNowNs();
+            if (now - lastReport >= 1000000000ULL) {
+                report();
+                lastReport = now;
+            }
+        }
+    }
+    if (config.stats) {
+        report();
     }
     return Status::OK();
 }
@@ -2289,7 +2337,7 @@ Status UrmaManager::CheckCompletionRecordStatus(urma_cr_t completeRecords[], int
             }
             return Status::OK();
         });
-    std::array<uint64_t, urma_read::ROUTE_WIDTH> candidates;
+    std::array<uint64_t, urma_read::PollOptions::MAX_BATCH> candidates;
     size_t candidateCount = 0;
     const bool batch = nativeRoutes_ && static_cast<size_t>(count) <= candidates.size();
     for (int i = 0; i < count; i++) {
@@ -2458,7 +2506,8 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
     if (urmaResource_->IsEventModeEnabled()) {
         return PollJfcEvent(urmaJfc, pollTrace);
     }
-    std::array<urma_cr_t, URMA_COMPLETION_POLL_BATCH_SIZE> completeRecords;
+    const auto batch = pollControl_.config.batch ? pollControl_.config.batch : URMA_COMPLETION_POLL_BATCH_SIZE;
+    std::array<urma_cr_t, urma_read::PollOptions::MAX_BATCH> completeRecords;
     int cnt;
 
     const uint32_t logThresholdUs = GetUrmaLogThresholdUs();
@@ -2473,7 +2522,7 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
                       << "us, cpuid: " << sched_getcpu() << ", suggest: " << URMA_ELAPSED_THREAD_SCHED_SUGGEST;
         }
         Timer timer;
-        cnt = PollCompletions(urmaJfc, URMA_COMPLETION_POLL_BATCH_SIZE, completeRecords.data());
+        cnt = PollCompletions(urmaJfc, batch, completeRecords.data());
         timer.Stop();
         auto pollElapsedUs = timer.ElapsedMicroSecond();
         pollLastStartUs_ = pollStartUs;
@@ -2482,15 +2531,21 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
             << "[URMA_ELAPSED_POLL_JFC]: urma_poll_jfc cost " << pollElapsedUs << "us, cpuid: " << sched_getcpu()
             << ", suggest: " << URMA_ELAPSED_POLL_JFC_SUGGEST;
         if (cnt == 0) {
-            // If there is nothing to poll, just sleep.
+            const bool pending = pollControl_.config.spin == 1 && InflightEvents();
+            if (pollControl_.Spin(pending)) {
+                if (serverStop_.load(std::memory_order_relaxed)) {
+                    return Status::OK();
+                }
+                continue;
+            }
             // Note that it takes on average 50us to wake up with usleep(0), due to OS timerslack settings.
             Timer sleepTimer;
             const struct timespec ts{ 0, 1000 };
             if (InflightEvents()) {
                 METRIC_TIMER(metrics::KvMetricId::URMA_NANOSLEEP_LATENCY);
-                nanosleep(&ts, nullptr);
+                pollControl_.Rest(ts);
             } else {
-                nanosleep(&ts, nullptr);
+                pollControl_.Rest(ts);
             }
             sleepTimer.Stop();
             auto sleepElapsedUs = sleepTimer.ElapsedMicroSecond();
@@ -2516,6 +2571,9 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
             LOG(INFO) << "Worker exiting.";
             return Status::OK();
         }
+    }
+    if (pollControl_.config.spin) {
+        return Status::OK();
     }
     RETURN_STATUS(K_TRY_AGAIN, FormatString("No Event present in JFC"));
 }
@@ -3618,7 +3676,20 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     if (out.trace) {
         out.trace->postBegin = urma_read::TraceNowNs();
     }
+#ifndef USE_URMA_MOCK
+    if (pollControl_.config.ordered) {
+        for (size_t i = 0; i < count; ++i) {
+            auto &flags = work.wrs[i].flag.bs;
+            flags.comp_order = 1;
+            flags.place_order = i + 1 == count ? URMA_STRONG_ORDER : URMA_RELAX_ORDER;
+            flags.fence = count > 1 && i + 1 == count;
+        }
+    }
+#endif
     const auto code = ds_urma_post_jetty_send_wr(raw, work.wrs.data(), &bad);
+    if (pollControl_.config.spin == 2) {
+        pollControl_.doorbell.Kick();
+    }
     if (out.trace) {
         out.trace->postEnd = urma_read::TraceNowNs();
     }

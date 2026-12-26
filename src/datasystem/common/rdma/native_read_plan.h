@@ -266,6 +266,7 @@ struct Plan {
     size_t fanout = 1;
     size_t jettyLimit = 0;
     size_t submitters = 1;
+    bool parallelRails = false;
     size_t laneBase = 0;
     std::array<size_t, MAX_PACKED_RAILS> lanes{};
     std::array<size_t, MAX_PACKED_RAILS> widths{};
@@ -453,6 +454,7 @@ size_t Accepted(const Wr *first, size_t count, const Wr *bad, bool success)
 
 template <typename Result>
 struct PostTask {
+    size_t rail = 0;
     Submitted *out;
     const Piece *pieces;
     size_t count;
@@ -562,11 +564,71 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
     };
     stats.drained = false;
     bool firstWave = true;
+    auto prepare = [&](size_t rail, size_t slot, size_t offset, bool canDrain) -> Submitted & {
+        auto &item = pending[order[slot]];
+        item.rail = rail;
+        auto &out = item.work;
+        out = Submitted{};
+        out.canDrain = canDrain;
+        if (plan.jettyLimit) {
+            out.laneCount = plan.lanes[rail];
+            out.laneBase = plan.laneBase;
+            out.lane = (offset / widths[rail]) % out.laneCount;
+        }
+        return out;
+    };
     std::array<size_t, MAX_PACKED_RAILS> next{};
+    size_t cursor = 0;
     while (result.IsOk()) {
         bool pendingWork = false;
         bool progress = false;
-        for (size_t rail = 0; rail < plan.rails.size() && result.IsOk(); ++rail) {
+        if constexpr (!std::is_same_v<Parallel, std::nullptr_t>) {
+            if (plan.parallelRails && plan.fanout > 1 && plan.submitters > 1) {
+                std::array<PostTask<Result>, MAX_PACKED_RAILS> tasks;
+                size_t n = 0;
+                const auto begin = first + size;
+                for (size_t i = 0; i < plan.rails.size() && n < plan.submitters; ++i) {
+                    const auto r = (cursor + i) % plan.rails.size();
+                    if (next[r] >= plan.rails[r].size() || active[r] >= std::min(depth, maximum[r])) {
+                        continue;
+                    }
+                    auto &task = tasks[n];
+                    task.rail = r;
+                    task.out = &prepare(r, (begin + n) % capacity, next[r], true);
+                    task.pieces = plan.rails[r].data() + next[r];
+                    task.count = std::min(widths[r], plan.rails[r].size() - next[r]);
+                    ++n;
+                }
+                if (n > 1) {
+                    parallel(tasks[0].rail, tasks.data(), n);
+                    cursor = (tasks[n - 1].rail + 1) % plan.rails.size();
+                    ++stats.parallelGroups;
+                    for (size_t i = 0; i < n; ++i) {
+                        auto &task = tasks[i];
+                        auto &out = *task.out;
+                        stats.posts += task.posts;
+                        stats.parallelPosts += task.posts;
+                        if (out.blockedCredits && !out.count) {
+                            ++stats.creditStalls;
+                            continue;
+                        }
+                        if (result.IsOk() && task.result.IsError()) {
+                            result = task.result;
+                        }
+                        if (out.count) {
+                            std::swap(order[(first + size) % capacity], order[(begin + i) % capacity]);
+                            track(task.rail, out, next[task.rail]);
+                            next[task.rail] += task.count;
+                            progress = true;
+                        }
+                    }
+                }
+            }
+        }
+        // With no admission the ordinary path handles blocking or draining an outstanding chain.
+        const bool issuedRails = progress;
+        pendingWork = issuedRails;
+        for (size_t rail = 0; !issuedRails && rail < plan.rails.size() && result.IsOk(); ++rail) {
             const auto &list = plan.rails[rail];
             auto &pos = next[rail];
             if (pos >= list.size()) {
@@ -584,19 +646,6 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                 break;
             }
             const auto width = widths[rail];
-            auto prepare = [&](size_t slot, size_t offset, bool canDrain) -> Submitted & {
-                auto &item = pending[order[slot]];
-                item.rail = rail;
-                auto &out = item.work;
-                out = Submitted{};
-                out.canDrain = canDrain;
-                if (plan.jettyLimit) {
-                    out.laneCount = plan.lanes[rail];
-                    out.laneBase = plan.laneBase;
-                    out.lane = (offset / width) % out.laneCount;
-                }
-                return out;
-            };
             size_t slots = 1;
             unsigned retry = 1;
             if constexpr (!std::is_same_v<Parallel, std::nullptr_t>) {
@@ -609,7 +658,8 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                     const auto begin = first + size;
                     for (size_t i = 0; i < slots; ++i) {
                         const auto offset = pos + i * width;
-                        tasks[i].out = &prepare((begin + i) % capacity, offset, true);
+                        tasks[i].rail = rail;
+                        tasks[i].out = &prepare(rail, (begin + i) % capacity, offset, true);
                         tasks[i].pieces = list.data() + offset;
                         tasks[i].count = std::min(width, list.size() - offset);
                     }
@@ -644,7 +694,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                 }
                 const auto offset = pos + i * width;
                 while (result.IsOk()) {
-                    auto &out = prepare((first + size) % capacity, offset, size != 0);
+                    auto &out = prepare(rail, (first + size) % capacity, offset, size != 0);
                     auto rc = post(rail, list.data() + offset, std::min(width, list.size() - offset), out);
                     if (!out.blockedCredits || out.count) {
                         result = rc;

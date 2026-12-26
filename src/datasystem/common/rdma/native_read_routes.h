@@ -140,6 +140,34 @@ public:
             legacy.insert(keys, keys + count);
             return;
         }
+        // The JFC may interleave unordered CQEs from multiple chains. Keep one mask per route.
+        if (count >= 8 && (keys[0] & ~ROUTE_OFFSET) != (keys[count - 1] & ~ROUTE_OFFSET)) {
+            std::array<uint64_t, 8> bases{};
+            std::array<uint32_t, 8> masks{};
+            auto publish = [&](size_t i) {
+                auto pending = masks[i] & ~Publish(bases[i], masks[i], timing);
+                while (pending) {
+                    legacy.insert(bases[i] + __builtin_ctz(pending));
+                    pending &= pending - 1;
+                }
+            };
+            for (size_t i = 0; i < count; ++i) {
+                auto base = keys[i] & ~ROUTE_OFFSET;
+                auto bucket = (base / ROUTE_WIDTH) % masks.size();
+                if (masks[bucket] && bases[bucket] != base) {
+                    publish(bucket);
+                    masks[bucket] = 0;
+                }
+                bases[bucket] = base;
+                masks[bucket] |= uint32_t{ 1 } << (keys[i] & ROUTE_OFFSET);
+            }
+            for (size_t i = 0; i < masks.size(); ++i) {
+                if (masks[i]) {
+                    publish(i);
+                }
+            }
+            return;
+        }
         for (size_t begin = 0; begin < count;) {
             const uint64_t base = keys[begin] & ~ROUTE_OFFSET;
             uint32_t mask = 0;
