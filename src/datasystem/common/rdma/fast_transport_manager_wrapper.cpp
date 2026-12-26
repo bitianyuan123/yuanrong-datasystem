@@ -26,6 +26,10 @@
 #include "datasystem/common/rpc/brpc_status_util.h"
 #include "datasystem/common/util/rpc_util.h"
 
+#ifdef USE_URMA
+#include "datasystem/common/rdma/native_read_submit.h"
+#endif
+
 namespace datasystem {
 bool NeedDelayReleaseShmUnit(const Status &status)
 {
@@ -395,6 +399,16 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     static const auto chain = GetUint32FromEnv("DS_NATIVE_READ_CHAIN", urma_read::CHAIN);
     static const auto adaptive = GetUint32FromEnv("DS_NATIVE_READ_AUTO", 0);
     static const auto depth = GetUint32FromEnv("DS_NATIVE_READ_PIPELINE", adaptive ? urma_read::DEFAULT_PIPELINE : 1);
+    static const auto jetties = GetUint32FromEnv("DS_NATIVE_READ_JETTIES", 0);
+    static const auto submitters = GetUint32FromEnv("DS_NATIVE_READ_SUBMITTERS", 1);
+    CHECK_FAIL_RETURN_STATUS(submitters && submitters <= urma_read::MAX_READ_JETTIES
+                                 && (submitters == 1 || jetties >= submitters),
+                             K_INVALID, "Native READ submitters exceed configured Jettys");
+    static const auto jettyAuto = GetUint32FromEnv("DS_NATIVE_READ_JETTY_AUTO", 1);
+    static const auto runTarget = GetUint32FromEnv("DS_NATIVE_READ_JETTY_RUNS", 64);
+    static const auto byteTarget = GetUint32FromEnv("DS_NATIVE_READ_JETTY_BYTES", 32768);
+    CHECK_FAIL_RETURN_STATUS(jetties <= urma_read::MAX_READ_JETTIES && jettyAuto <= 1
+                                 && runTarget && byteTarget, K_INVALID, "Invalid native READ queue configuration");
     static const auto readyFirst = GetUint32FromEnv("DS_NATIVE_READ_READY_FIRST", 0);
     static const auto refill = GetUint32FromEnv("DS_NATIVE_READ_REFILL", 1);
     static const auto groupWait = GetUint32FromEnv("DS_NATIVE_READ_GROUP_WAIT", 1);
@@ -415,20 +429,26 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     static const auto threshold = GetUint64FromEnv("DS_NATIVE_READ_STRIPE_BYTES", urma_read::STRIPE_THRESHOLD);
     CHECK_FAIL_RETURN_STATUS(chain && chain <= urma_read::CHAIN, K_INVALID, "DS_NATIVE_READ_CHAIN must be in [1,32]");
     static urma_read::RailCursor nextRail;
-    urma_read::ReadPressure pressure(adaptive != 0);
+    urma_read::ReadPressure pressure(adaptive || (jetties > 1 && jettyAuto));
     urma_read::Plan plan;
     CHECK_FAIL_RETURN_STATUS(urma_read::Build(spans, destination, capacity, static_cast<uint32_t>(limit), count,
-                                               nextRail.Next(count), plan, threshold, pressure.Active(), c4Planes),
+                                               nextRail.Next(count), plan, threshold, adaptive ? pressure.Active() : 0, c4Planes),
                              K_INVALID, "Invalid native READ ranges or mixed peer instances");
+    plan.submitters = submitters;
+    if (jetties) {
+        static urma_read::RailCursor nextQueue;
+        plan.Schedule(jetties, chain, depth, jettyAuto ? pressure.Active() : 1, jettyAuto ? runTarget : 0,
+                      jettyAuto ? byteTarget : 0, nextQueue.Next(jetties));
+    }
     // A missing import must be detected before posting any other chain. Only zero-WR failures can refresh.
-    if ((plan.multipleSegments && plan.longest > chain) || plan.fanout > 1) {
-        bool first = true;
+    if ((plan.multipleSegments && (plan.longest > chain || jetties > 1)) || plan.fanout > 1 || submitters > 1) {
+        bool first = submitters == 1;
         for (size_t rail = 0; rail < count; ++rail) {
             const auto &list = plan.rails[rail];
             if (list.empty()) {
                 continue;
             }
-            const size_t begin = first ? chain : 0;
+            const size_t begin = first ? (plan.widths[rail] ? plan.widths[rail] : chain) : 0;
             first = false;
             if (begin < list.size()) {
                 RETURN_IF_NOT_OK(manager.PackedRail(rail).CheckNativeReadSegments(endpoint, list, begin));
@@ -466,8 +486,15 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         return rc;
     };
     auto ready = [](const urma_read::Submitted &work) { return work.group && work.group->Ready(); };
+    auto parallel = [&](size_t rail, urma_read::PostTask<Status> *tasks, size_t n) {
+        auto &issuer = manager.PackedRail(rail);
+        stats.eventModeMask |= issuer.NativeEventModeMask();
+        urma_read::SubmitParallel(tasks, n, submitters, remainingMs(), stats, [&](auto &task) {
+            return issuer.PostNativeReads(endpoint, task.pieces, task.count, *task.out, task.posts);
+        });
+    };
     auto rc = urma_read::Execute<Status>(plan, stats, post, wait, chain, depth, refill != 0,
-                                         readyFirst ? +ready : nullptr);
+                                         readyFirst ? +ready : nullptr, parallel);
     RETURN_IF_NOT_OK(rc);
     CHECK_FAIL_RETURN_STATUS(stats.wrs && stats.drained, K_URMA_ERROR, "Native READ completion mismatch");
 #ifdef __aarch64__

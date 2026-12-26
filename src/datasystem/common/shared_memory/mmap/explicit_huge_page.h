@@ -1,0 +1,69 @@
+/**
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef DATASYSTEM_EXPLICIT_HUGE_PAGE_H
+#define DATASYSTEM_EXPLICIT_HUGE_PAGE_H
+
+#include <cstdint>
+#include <cstdlib>
+#include <string_view>
+#include <sys/mman.h>
+#ifdef __linux__
+#include <linux/memfd.h>
+#include <sys/vfs.h>
+#endif
+
+namespace datasystem::memory {
+struct ExplicitHugePage {
+    uint64_t bytes = 0;
+    unsigned int fileFlags = 0;
+    unsigned int mapFlags = 0;
+
+    static bool Parse(const char *env, uint64_t size, bool shared, ExplicitHugePage &result)
+    {
+        result = {};
+        const std::string_view value = env ? env : "";
+        if (value.empty() || value == "0") {
+            return true;
+        }
+#if defined(MAP_HUGETLB) && defined(MAP_HUGE_SHIFT) && defined(MFD_HUGE_SHIFT) && defined(MFD_HUGETLB)
+        const unsigned int shift = value == "2" ? 21U : value == "1024" ? 30U : 0U;
+        if (!shift || !size || size % (uint64_t{ 1 } << shift)) {
+            return false;
+        }
+        result.bytes = uint64_t{ 1 } << shift;
+        if (shared) {
+            result.fileFlags = MFD_HUGETLB | (shift << MFD_HUGE_SHIFT);
+        }
+        result.mapFlags = MAP_HUGETLB | (shift << MAP_HUGE_SHIFT);
+        return true;
+#else
+        (void)size;
+        (void)shared;
+        return false;
+#endif
+    }
+
+    bool MatchesFile(int fd) const
+    {
+#ifdef __linux__
+        struct statfs fs {};
+        return bytes == 0 || (fstatfs(fd, &fs) == 0 && static_cast<uint64_t>(fs.f_bsize) == bytes);
+#else
+        (void)fd;
+        return bytes == 0;
+#endif
+    }
+};
+}  // namespace datasystem::memory
+#endif

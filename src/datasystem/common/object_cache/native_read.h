@@ -197,6 +197,14 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
     reply.set_peak_chains(stats.peakChains);
     reply.set_peak_outstanding_wrs(stats.peakOutstandingWrs);
     reply.set_ready_reaps(stats.readyReaps);
+    reply.set_jetty_limit(stats.jettyLimit);
+    reply.set_selected_jetties(stats.selectedJetties);
+    reply.set_peak_jetties(stats.peakJetties);
+    reply.set_min_chain(stats.minChain);
+    reply.set_multi_jetty_groups(stats.peakJetties > 1);
+    reply.set_parallel_post_groups(stats.parallelGroups);
+    reply.set_parallel_posts(stats.parallelPosts);
+    reply.set_peak_posters(stats.peakPosters);
     reply.set_rpc_write_batches(stats.rpcWriteBatches);
     reply.set_rpc_write_ns(stats.rpcWriteNs);
     reply.set_rpc_write_plan_ns(stats.rpcWritePlanNs);
@@ -259,6 +267,16 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
     total.set_peak_outstanding_wrs(std::max(total.peak_outstanding_wrs(), part.peak_outstanding_wrs()));
     total.set_peak_depth(std::max(total.peak_depth(), part.peak_depth()));
     total.set_ready_reaps(total.ready_reaps() + part.ready_reaps());
+    total.set_jetty_limit(std::max(total.jetty_limit(), part.jetty_limit()));
+    total.set_parallel_post_groups(total.parallel_post_groups() + part.parallel_post_groups());
+    total.set_parallel_posts(total.parallel_posts() + part.parallel_posts());
+    total.set_peak_posters(std::max(total.peak_posters(), part.peak_posters()));
+    total.set_selected_jetties(std::max(total.selected_jetties(), part.selected_jetties()));
+    total.set_peak_jetties(std::max(total.peak_jetties(), part.peak_jetties()));
+    total.set_multi_jetty_groups(total.multi_jetty_groups() + part.multi_jetty_groups());
+    if (part.min_chain() && (!total.min_chain() || part.min_chain() < total.min_chain())) {
+        total.set_min_chain(part.min_chain());
+    }
     total.set_rpc_write_batches(total.rpc_write_batches() + part.rpc_write_batches());
     total.set_rpc_write_ns(total.rpc_write_ns() + part.rpc_write_ns());
     total.set_rpc_write_plan_ns(total.rpc_write_plan_ns() + part.rpc_write_plan_ns());
@@ -580,6 +598,20 @@ struct Session {
         counters["peak_outstanding_wrs"] = std::max(counters["peak_outstanding_wrs"], stats.peak_outstanding_wrs());
         counters["peak_depth"] = std::max(counters["peak_depth"], stats.peak_depth());
         counters["ready_reaps"] += stats.ready_reaps();
+        if (stats.jetty_limit()) {
+            counters["jetty_limit"] = stats.jetty_limit();
+            counters["peak_posters"] = std::max<uint64_t>(counters["peak_posters"], stats.peak_posters());
+            counters["parallel_post_groups"] += stats.parallel_post_groups();
+            counters["parallel_posts"] += stats.parallel_posts();
+            counters["parallel_overlap_groups"] += stats.peak_posters() > 1;
+            counters["peak_selected_jetties"] = std::max<uint64_t>(counters["peak_selected_jetties"],
+                                                                    stats.selected_jetties());
+            counters["peak_jetties"] = std::max<uint64_t>(counters["peak_jetties"], stats.peak_jetties());
+            counters["multi_jetty_groups"] += stats.multi_jetty_groups();
+            counters["selected_jetty_sum"] += stats.selected_jetties();
+            counters["observed_jetty_sum"] += stats.peak_jetties();
+            counters["effective_chain_sum"] += stats.min_chain();
+        }
         if (stats.rpc_write_batches()) {
             counters["rpc_write_batches"] += stats.rpc_write_batches();
             counters["rpc_write_ns"] += stats.rpc_write_ns();

@@ -1049,9 +1049,10 @@ public:
      *        A peer can occupy at most its effective per-peer limit, leaving the rest of the pool available
      *        to other peers.
      * @param[in] remainingUs API deadline remaining, in microseconds. <= 0 returns K_RPC_DEADLINE_EXCEEDED.
-     * @return Status::OK on success, K_RPC_DEADLINE_EXCEEDED on timeout.
+     * @param[out] blocked If supplied, report capacity pressure immediately without waiting.
+     * @return K_URMA_TRY_AGAIN on capacity pressure or circuit cooldown. Only capacity sets blocked.
      */
-    Status AcquireInflightSlot(int64_t remainingUs);
+    Status AcquireInflightSlot(int64_t remainingUs, bool *blocked = nullptr);
 
     /**
      * @brief Release one in-flight Jetty slot and wake one blocked waiter.

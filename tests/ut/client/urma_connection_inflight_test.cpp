@@ -161,6 +161,54 @@ TEST(UrmaConnectionInflightTest, AcquireRespectsPerPeerCap)
     EXPECT_EQ(UrmaConnectionTestAccess::Inflight(*conn), UrmaConnectionTestAccess::MaxInflight);
 }
 
+TEST(UrmaConnectionInflightTest, NativeReadCanDrainWithoutWaitingForPeerSlot)
+{
+    auto conn = MakeConnection();
+    const auto cap = UrmaConnectionTestAccess::ConfiguredMaxInflight(*conn);
+    for (uint32_t i = 0; i < cap; ++i) {
+        ASSERT_TRUE(conn->AcquireInflightSlot(LONG_BUDGET_US).IsOk());
+    }
+    bool blocked = false;
+    EXPECT_EQ(conn->AcquireInflightSlot(TINY_BUDGET_US, &blocked).GetCode(), K_URMA_TRY_AGAIN);
+    EXPECT_TRUE(blocked);
+    EXPECT_EQ(conn->Inflight(), cap);
+    conn->ReleaseInflightSlot();
+    ASSERT_TRUE(conn->AcquireInflightSlot(LONG_BUDGET_US, &blocked).IsOk());
+    EXPECT_FALSE(blocked);
+    EXPECT_EQ(conn->Inflight(), cap);
+    for (uint32_t i = 0; i < cap; ++i) {
+        conn->ReleaseInflightSlot();
+    }
+    EXPECT_EQ(conn->Inflight(), 0U);
+}
+
+TEST(UrmaConnectionInflightTest, NativeReadSeparatesBackpressureFromTimeoutAndPeerFailure)
+{
+    auto conn = MakeConnection();
+    bool blocked = true;
+    EXPECT_EQ(conn->AcquireInflightSlot(0, &blocked).GetCode(), K_RPC_DEADLINE_EXCEEDED);
+    EXPECT_FALSE(blocked);
+    conn->RequireReconnect();
+    blocked = true;
+    EXPECT_EQ(conn->AcquireInflightSlot(LONG_BUDGET_US, &blocked).GetCode(), K_URMA_TRY_AGAIN);
+    EXPECT_FALSE(blocked);
+    UrmaConnectionTestAccess::ExpireCooldown(*conn);
+    EXPECT_EQ(conn->AcquireInflightSlot(LONG_BUDGET_US, &blocked).GetCode(), K_URMA_NEED_CONNECT);
+    EXPECT_FALSE(blocked);
+    auto probe = MakeConnection();
+    ASSERT_TRUE(probe->PrepareReplacement(*conn).IsOk());
+    ASSERT_TRUE(probe->AcquireInflightSlot(LONG_BUDGET_US, &blocked).IsOk());
+    EXPECT_FALSE(blocked);
+    EXPECT_EQ(probe->AcquireInflightSlot(TINY_BUDGET_US, &blocked).GetCode(), K_URMA_TRY_AGAIN);
+    EXPECT_TRUE(blocked);
+    EXPECT_EQ(probe->Inflight(), 1U);
+    probe->OnTransferFinished(true);
+    probe->ReleaseInflightSlot();
+    EXPECT_TRUE(probe->AcquireInflightSlot(LONG_BUDGET_US, &blocked).IsOk());
+    EXPECT_FALSE(blocked);
+    probe->ReleaseInflightSlot();
+}
+
 TEST(UrmaConnectionInflightTest, ConfiguredCapIsClampedByPoolSize)
 {
     constexpr uint32_t CONFIGURED_LANE_COUNT = 4;

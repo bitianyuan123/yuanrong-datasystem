@@ -826,10 +826,12 @@ private:
      * @param[in] connection URMA connection (for target Jetty lookup).
      * @param[out] jetty Acquired local send Jetty from the UrmaResource pool.
      * @param[out] targetJetty Connection's imported remote target Jetty.
+     * @param[out] blocked Non-null only if the caller can drain a previously posted chain.
      * @return Status of the call (K_URMA_TRY_AGAIN if pool exhausted).
      */
     Status AcquireSendLaneFromConnection(const std::shared_ptr<UrmaConnection> &connection,
-                                         std::shared_ptr<UrmaJetty> &jetty, urma_target_jetty_t *&targetJetty);
+                                         std::shared_ptr<UrmaJetty> &jetty, urma_target_jetty_t *&targetJetty,
+                                         bool *blocked = nullptr);
 
     /**
      * @brief Import a remote Jetty as a target jetty (used by both initiator and responder).

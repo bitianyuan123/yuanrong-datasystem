@@ -351,6 +351,14 @@ message NativeReadReplyPb {
   uint64 rpc_write_ns = 69;
   uint64 rpc_write_plan_ns = 70;
   uint64 rpc_write_spans = 71;
+  uint32 jetty_limit = 72;
+  uint32 selected_jetties = 73;
+  uint32 peak_jetties = 74;
+  uint32 min_chain = 75;
+  uint64 multi_jetty_groups = 76;
+  uint64 parallel_post_groups = 77;
+  uint64 parallel_posts = 78;
+  uint32 peak_posters = 79;
   bool c4_planes = 80;
 }
 

@@ -430,6 +430,14 @@ TEST(UrmaSendJettyFaultTest, PoolExhaustionReturnsUrmaBackpressureFromManagerAcq
                                    "remoteInstanceId=urma-send-jetty-fault-test" });
     EXPECT_EQ(unavailableJetty, nullptr);
     EXPECT_EQ(targetJetty, nullptr);
+    auto peer = MakeTestConnection();
+    bool blocked = false;
+    EXPECT_EQ(manager.AcquireSendLaneFromConnection(peer, unavailableJetty, targetJetty, &blocked).GetCode(),
+              K_URMA_TRY_AGAIN);
+    EXPECT_TRUE(blocked);
+    EXPECT_EQ(peer->Inflight(), 0U);
+    EXPECT_EQ(unavailableJetty, nullptr);
+    EXPECT_EQ(targetJetty, nullptr);
     resource.ReleaseJetty(heldJetty);
 }
 

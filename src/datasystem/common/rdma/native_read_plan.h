@@ -23,6 +23,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <type_traits>
 #include <vector>
 
 #include "datasystem/common/rdma/native_read_events.h"
@@ -50,6 +51,13 @@ struct NativeReadStats {
     uint64_t peakChains = 0;
     uint64_t peakOutstandingWrs = 0;
     uint64_t readyReaps = 0;
+    uint32_t jettyLimit = 0;
+    uint32_t selectedJetties = 0;
+    uint32_t peakJetties = 0;
+    uint32_t minChain = 0;
+    uint64_t parallelGroups = 0;
+    uint64_t parallelPosts = 0;
+    uint32_t peakPosters = 0;
     uint64_t rpcWriteBatches = 0;
     uint64_t rpcWriteNs = 0;
     uint64_t rpcWritePlanNs = 0;
@@ -180,6 +188,10 @@ private:
 };
 
 struct Submitted {
+    uint32_t laneCount = 1;
+    uint32_t laneBase = 0;
+    uint32_t lane = 0;
+    uint32_t jettyId = UINT32_MAX;
     bool compactEvents = false;
     bool directEvents = false;
     std::shared_ptr<ChainTrace> trace;
@@ -206,6 +218,45 @@ inline size_t ScatterCount(const Piece *pieces, size_t remaining, size_t maxSge,
     return n;
 }
 
+constexpr size_t MAX_READ_JETTIES = 8;
+
+struct QueueWindow {
+    std::array<uint32_t, MAX_READ_JETTIES> ids{};
+    std::array<uint8_t, MAX_READ_JETTIES> pending{};
+    size_t size = 0;
+
+    void Add(uint32_t id)
+    {
+        if (id == UINT32_MAX) {
+            return;
+        }
+        size_t i = 0;
+        while (i < size && ids[i] != id) {
+            ++i;
+        }
+        if (i == size) {
+            if (size == ids.size()) {
+                return;
+            }
+            ids[size] = id;
+            pending[size++] = 0;
+        }
+        ++pending[i];
+    }
+
+    void Remove(uint32_t id)
+    {
+        for (size_t i = 0; i < size; ++i) {
+            if (ids[i] == id && --pending[i] == 0) {
+                --size;
+                ids[i] = ids[size];
+                pending[i] = pending[size];
+                return;
+            }
+        }
+    }
+};
+
 struct Plan {
     std::array<std::vector<Piece>, MAX_PACKED_RAILS> rails;
     size_t longest = 0;
@@ -213,6 +264,48 @@ struct Plan {
     size_t activeReads = 0;
     size_t ports = 1;
     size_t fanout = 1;
+    size_t jettyLimit = 0;
+    size_t submitters = 1;
+    size_t laneBase = 0;
+    std::array<size_t, MAX_PACKED_RAILS> lanes{};
+    std::array<size_t, MAX_PACKED_RAILS> widths{};
+
+    // Partition after compaction so adjacent hits and misses do not inflate queue demand.
+    void Schedule(size_t limit, size_t chain, size_t depth, size_t pressure, size_t runTarget,
+                  uint64_t byteTarget, size_t start)
+    {
+        jettyLimit = limit;
+        laneBase = start;
+        const size_t fair = 1 + (limit - 1) / std::max<size_t>(pressure, 1);
+        for (size_t r = 0; r < rails.size(); ++r) {
+            auto &list = rails[r];
+            if (list.empty()) {
+                continue;
+            }
+            size_t target = std::min(depth, fair);
+            if (target > 1 && runTarget && byteTarget) {
+                uint64_t bytes = 0;
+                for (const auto &piece : list) {
+                    bytes += piece.size;
+                }
+                target = std::min<uint64_t>(target, std::max<uint64_t>({ 1, list.size() / runTarget,
+                                                                        bytes / byteTarget }));
+            }
+            if (target > 1 && list.size() == 1 && !list[0].scaleDelta && list[0].size >= target * 4096) {
+                const auto original = list[0];
+                uint32_t stripe = static_cast<uint32_t>((original.size / target) & ~uint64_t{ 63 });
+                list.resize(target);
+                for (size_t i = 0; i < target; ++i) {
+                    const auto offset = static_cast<uint32_t>(i * stripe);
+                    list[i] = { original.segment, original.source + offset, original.destination + offset,
+                                i + 1 == target ? original.size - offset : stripe };
+                }
+                longest = std::max(longest, target);
+            }
+            lanes[r] = std::min(target, list.size());
+            widths[r] = std::min(chain, list.size() / lanes[r]);
+        }
+    }
 
     size_t SelectDepth(size_t chain, size_t ceiling, size_t firstWaveWr) const
     {
@@ -358,10 +451,23 @@ size_t Accepted(const Wr *first, size_t count, const Wr *bad, bool success)
     return count;
 }
 
+template <typename Result>
+struct PostTask {
+    Submitted *out;
+    const Piece *pieces;
+    size_t count;
+    Result result;
+    uint64_t posts = 0;
+    uint64_t cpuNs = 0;
+    uint64_t enter = 0;
+    uint64_t leave = 0;
+};
+
 // Keep at most depth chains per rail. A failed post can still own a prefix of its chain.
-template <typename Result, typename Post, typename Wait>
+template <typename Result, typename Post, typename Wait, typename Parallel = std::nullptr_t>
 Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, size_t chain = CHAIN,
-               size_t depth = 1, bool refill = true, bool (*ready)(const Submitted &) = nullptr)
+               size_t depth = 1, bool refill = true, bool (*ready)(const Submitted &) = nullptr,
+               Parallel parallel = nullptr)
 {
     Result result;
     chain = std::clamp(chain, size_t{ 1 }, CHAIN);
@@ -378,8 +484,21 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
     };
     std::array<Flight, MAX_PACKED_RAILS * DEFAULT_PIPELINE> local;
     size_t capacity = 0;
-    for (const auto &list : plan.rails) {
-        capacity += std::min(depth, (list.size() + chain - 1) / chain);
+    std::array<QueueWindow, MAX_PACKED_RAILS> queues;
+    stats.jettyLimit = plan.jettyLimit;
+    stats.minChain = chain;
+    auto widths = plan.widths;
+    auto maximum = plan.lanes;
+    for (size_t r = 0; r < plan.rails.size(); ++r) {
+        auto &width = widths[r];
+        width = width ? width : chain;
+        maximum[r] = plan.jettyLimit && maximum[r] ? maximum[r] : depth;
+        capacity += std::min(maximum[r], (plan.rails[r].size() + width - 1) / width);
+        stats.minChain = std::min<uint32_t>(stats.minChain, width);
+        stats.selectedJetties = std::max<uint32_t>(stats.selectedJetties, plan.lanes[r]);
+    }
+    if (plan.jettyLimit && stats.selectedJetties) {
+        depth = stats.selectedJetties;
     }
     std::unique_ptr<Flight[]> extra(capacity > local.size() ? new Flight[capacity] : nullptr);
     auto *pending = extra ? extra.get() : local.data();
@@ -391,15 +510,20 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
     std::array<size_t, MAX_PACKED_RAILS> active{};
     size_t first = 0;
     size_t size = 0;
-    auto drain = [&] {
-        if (ready && size > 1 && !ready(pending[order[first]].work)) {
+    auto drain = [&](bool onlyReady = false) {
+        if (ready && !ready(pending[order[first]].work)) {
+            bool found = false;
             for (size_t i = 1; i < size; ++i) {
                 auto &candidate = order[(first + i) % capacity];
                 if (ready(pending[candidate].work)) {
                     std::swap(order[first], candidate);
+                    found = true;
                     ++stats.readyReaps;
                     break;
                 }
+            }
+            if (onlyReady && !found) {
+                return false;
             }
         }
         auto &item = pending[order[first]];
@@ -407,10 +531,34 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         if (result.IsOk() && rc.IsError()) {
             result = rc;
         }
+        if (plan.jettyLimit) {
+            queues[item.rail].Remove(item.work.jettyId);
+        }
         outstanding -= item.work.count;
         --active[item.rail];
         --size;
         first = (first + 1) % capacity;
+        return true;
+    };
+    auto track = [&](size_t rail, const Submitted &out, size_t pos) {
+        if (plan.jettyLimit) {
+            queues[rail].Add(out.jettyId);
+            stats.peakJetties = std::max<uint32_t>(stats.peakJetties, queues[rail].size);
+        }
+        ++active[rail];
+        ++size;
+        outstanding += out.count;
+        stats.peakOutstandingWrs = std::max<uint64_t>(stats.peakOutstandingWrs, outstanding);
+        stats.peakChains = std::max<uint64_t>(stats.peakChains, size);
+        if (pos == 0) {
+            firstWaveWr = std::max(firstWaveWr, out.count);
+        }
+        stats.rails += pos == 0;
+        stats.wrs += out.count;
+        stats.completionGroups += static_cast<bool>(out.group);
+        stats.dstSges += out.dstSges;
+        stats.railBytes[rail] += out.bytes;
+        stats.bytes += out.bytes;
     };
     stats.drained = false;
     bool firstWave = true;
@@ -425,49 +573,99 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                 continue;
             }
             pendingWork = true;
-            if (ready && active[rail] >= depth) {
+            const auto railDepth = std::min(depth, maximum[rail]);
+            if (ready && active[rail] >= railDepth) {
                 continue;
             }
-            while (active[rail] >= depth && result.IsOk()) {
+            while (active[rail] >= railDepth && result.IsOk()) {
                 drain();
             }
-            while (result.IsOk()) {
-                auto &item = pending[order[(first + size) % capacity]];
+            if (result.IsError()) {
+                break;
+            }
+            const auto width = widths[rail];
+            auto prepare = [&](size_t slot, size_t offset, bool canDrain) -> Submitted & {
+                auto &item = pending[order[slot]];
                 item.rail = rail;
                 auto &out = item.work;
                 out = Submitted{};
-                out.canDrain = size != 0;
-                auto rc = post(rail, list.data() + pos, std::min(chain, list.size() - pos), out);
-                if (out.blockedCredits && !out.count) {
+                out.canDrain = canDrain;
+                if (plan.jettyLimit) {
+                    out.laneCount = plan.lanes[rail];
+                    out.laneBase = plan.laneBase;
+                    out.lane = (offset / width) % out.laneCount;
+                }
+                return out;
+            };
+            size_t slots = 1;
+            unsigned retry = 1;
+            if constexpr (!std::is_same_v<Parallel, std::nullptr_t>) {
+                if (plan.submitters > 1 && plan.lanes[rail] > 1) {
+                    slots = std::min({ plan.submitters, plan.lanes[rail], railDepth - active[rail],
+                                       (list.size() - pos + width - 1) / width, MAX_READ_JETTIES });
+                }
+                if (slots > 1) {
+                    std::array<PostTask<Result>, MAX_READ_JETTIES> tasks;
+                    const auto begin = first + size;
+                    for (size_t i = 0; i < slots; ++i) {
+                        const auto offset = pos + i * width;
+                        tasks[i].out = &prepare((begin + i) % capacity, offset, true);
+                        tasks[i].pieces = list.data() + offset;
+                        tasks[i].count = std::min(width, list.size() - offset);
+                    }
+                    parallel(rail, tasks.data(), slots);
+                    ++stats.parallelGroups;
+                    retry = 0;
+                    // Compact accepted slots before retrying holes. Even a failed post may own a prefix.
+                    for (size_t i = 0; i < slots; ++i) {
+                        auto &task = tasks[i];
+                        auto &out = *task.out;
+                        stats.posts += task.posts;
+                        stats.parallelPosts += task.posts;
+                        if (out.blockedCredits && !out.count) {
+                            ++stats.creditStalls;
+                            retry |= 1U << i;
+                            continue;
+                        }
+                        if (result.IsOk() && task.result.IsError()) {
+                            result = task.result;
+                        }
+                        if (out.count) {
+                            std::swap(order[(first + size) % capacity], order[(begin + i) % capacity]);
+                            track(rail, out, pos + i * width);
+                        }
+                    }
+                }
+            }
+            // Retry only zero-WR stalls. The calling thread owns all drain and timeout decisions.
+            for (size_t i = 0; retry && result.IsOk() && i < slots; ++i) {
+                if (!(retry & (1U << i))) {
+                    continue;
+                }
+                const auto offset = pos + i * width;
+                while (result.IsOk()) {
+                    auto &out = prepare((first + size) % capacity, offset, size != 0);
+                    auto rc = post(rail, list.data() + offset, std::min(width, list.size() - offset), out);
+                    if (!out.blockedCredits || out.count) {
+                        result = rc;
+                        if (out.count) {
+                            track(rail, out, offset);
+                        }
+                        retry &= ~(1U << i);
+                        break;
+                    }
                     ++stats.creditStalls;
-                    if (size && ready) {
+                    if (size && ready && slots == 1) {
                         break;
                     }
                     if (size) {
                         drain();
                     }
-                    continue;
                 }
-                result = rc;
-                if (out.count) {
-                    ++active[rail];
-                    ++size;
-                    outstanding += out.count;
-                    stats.peakOutstandingWrs = std::max<uint64_t>(stats.peakOutstandingWrs, outstanding);
-                    stats.peakChains = std::max<uint64_t>(stats.peakChains, size);
-                    if (pos == 0) {
-                        firstWaveWr = std::max(firstWaveWr, out.count);
-                    }
-                    stats.rails += pos == 0;
-                    stats.wrs += out.count;
-                    stats.completionGroups += static_cast<bool>(out.group);
-                    stats.dstSges += out.dstSges;
-                    stats.railBytes[rail] += out.bytes;
-                    stats.bytes += out.bytes;
-                }
-                pos += chain;
+            }
+            if (!retry) {
+                pos += slots * width;
                 progress = true;
-                break;
             }
         }
         if (!pendingWork) {
@@ -476,10 +674,20 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         // The first actual post already paid for source ordering and scatter packing.
         if (firstWave && plan.activeReads) {
             depth = result.IsOk() ? plan.SelectDepth(chain, ceiling, firstWaveWr) : 1;
+            if (result.IsOk() && plan.jettyLimit) {
+                depth = stats.selectedJetties;
+            }
         }
         firstWave = false;
         if (!progress && size) {
             drain();
+            if (ready && plan.submitters > 1) {
+                for (size_t i = 1; i < plan.submitters && size && result.IsOk(); ++i) {
+                    if (!drain(true)) {
+                        break;
+                    }
+                }
+            }
         }
         if ((!refill || (depth == 1 && !ready)) && *std::max_element(active.begin(), active.end()) >= depth) {
             while (size) {

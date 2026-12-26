@@ -803,8 +803,11 @@ void UrmaConnection::Clear()
     urmaJfrInfo_ = UrmaJfrInfo();
 }
 
-Status UrmaConnection::AcquireInflightSlot(int64_t remainingUs)
+Status UrmaConnection::AcquireInflightSlot(int64_t remainingUs, bool *blocked)
 {
+    if (blocked) {
+        *blocked = false;
+    }
     if (remainingUs <= 0) {
         return Status(K_RPC_DEADLINE_EXCEEDED, "API deadline exceeded before acquiring peer in-flight jetty slot");
     }
@@ -833,6 +836,10 @@ Status UrmaConnection::AcquireInflightSlot(int64_t remainingUs)
         if (peerState_->inflight < limit) {
             ++peerState_->inflight;
             return finish(Status::OK(), limit);
+        }
+        if (blocked) {
+            *blocked = true;
+            return finish(Status(K_URMA_TRY_AGAIN, "No free peer lane"), limit);
         }
         if (halfOpen) {
             return finish(Status(K_URMA_TRY_AGAIN, "Peer circuit-breaker recovery probe is in flight"), limit);

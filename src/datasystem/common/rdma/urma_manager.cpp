@@ -18,6 +18,7 @@
  * Description: Urma manager for urma context, jfce, jfs, jfr, jfc queues, etc.
  */
 #include "datasystem/common/rdma/urma_manager.h"
+#include "datasystem/common/shared_memory/mmap/explicit_huge_page.h"
 #include "datasystem/common/rdma/client_port_health_admission_observer.h"
 
 #include <algorithm>
@@ -739,7 +740,15 @@ void UrmaManager::BuildTransportRegFunc(AllocatorFuncRegister &regFunc)
         CHECK_FAIL_RETURN_STATUS(clientTransportSegmentIndex_ < poolSize / arenaSize, K_RUNTIME_ERROR,
                                  "UB transport arena count exceeds the mapped pool");
         if (memoryBuffer_ == nullptr) {
-            memoryBuffer_ = mmap(nullptr, poolSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            memory::ExplicitHugePage page;
+            CHECK_FAIL_RETURN_STATUS(
+                memory::ExplicitHugePage::Parse(std::getenv("DS_URMA_CLIENT_HUGEPAGE_MB"), poolSize, false, page),
+                K_INVALID, "Explicit Client HugeTLB requires 2 or 1024 MiB, supported headers and an aligned pool");
+            memoryBuffer_ = mmap(nullptr, poolSize, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | page.mapFlags, -1, 0);
+            if (page.bytes && memoryBuffer_ != MAP_FAILED) {
+                LOG(INFO) << "[URMA_HUGETLB] Client pool bytes=" << poolSize << " page_bytes=" << page.bytes;
+            }
             if (memoryBuffer_ == MAP_FAILED) {
                 memoryBuffer_ = nullptr;
                 RETURN_STATUS(K_OUT_OF_MEMORY, "Failed to allocate memory buffer pool for client");
@@ -2169,13 +2178,14 @@ Status UrmaManager::HandleUrmaEvent(uint64_t requestId, const std::shared_ptr<Ur
 }
 
 Status UrmaManager::AcquireSendLaneFromConnection(const std::shared_ptr<UrmaConnection> &connection,
-                                                  std::shared_ptr<UrmaJetty> &jetty, urma_target_jetty_t *&targetJetty)
+                                                  std::shared_ptr<UrmaJetty> &jetty, urma_target_jetty_t *&targetJetty,
+                                                  bool *blocked)
 {
     CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(connection != nullptr, K_RUNTIME_ERROR, "Urma connection is null");
     connection->lastActiveMs_.store(static_cast<uint64_t>(GetSteadyClockTimeStampMs()), std::memory_order_relaxed);
     // Bound the per-peer wait by the remaining API deadline so stuck Jettys cannot block callers indefinitely.
     const int64_t remainingUs = ApiDeadline::Instance().ApiRemainingUs();
-    RETURN_IF_NOT_OK(connection->AcquireInflightSlot(remainingUs));
+    RETURN_IF_NOT_OK(connection->AcquireInflightSlot(remainingUs, blocked));
     const auto acquireJettyStartUs = static_cast<uint64_t>(GetSteadyClockTimeStampUs());
     auto rc = urmaResource_->AcquireJetty(jetty);
     const auto acquireJettyUs = static_cast<uint64_t>(GetSteadyClockTimeStampUs()) - acquireJettyStartUs;
@@ -2187,6 +2197,11 @@ Status UrmaManager::AcquireSendLaneFromConnection(const std::shared_ptr<UrmaConn
             << ", remoteInstanceId=" << connection->GetUrmaJfrInfo().uniqueInstanceId
             << ", status=" << rc.ToString());
     if (rc.IsError()) {
+        if (blocked && rc.GetCode() == K_URMA_TRY_AGAIN) {
+            connection->ReleaseInflightSlot();
+            *blocked = true;
+            return rc;
+        }
         connection->OnTransferFinished(false);
         connection->ReleaseInflightSlot();
         if (rc.GetCode() == K_URMA_TRY_AGAIN) {
@@ -3474,7 +3489,13 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     std::shared_ptr<UrmaJetty> jetty;
     urma_target_jetty_t *target = nullptr;
     const auto acquireStart = out.trace ? urma_read::TraceNowNs() : 0;
-    RETURN_IF_NOT_OK(AcquireSendLaneFromConnection(connection, jetty, target));
+    bool blocked = false;
+    auto laneRc = AcquireSendLaneFromConnection(connection, jetty, target, out.canDrain ? &blocked : nullptr);
+    if (laneRc.IsError()) {
+        out.blockedCredits = blocked ? count : 0;
+        return laneRc;
+    }
+    out.jettyId = jetty->GetJettyId();
     if (out.trace) {
         out.trace->laneAcquire = urma_read::TraceNowNs() - acquireStart;
     }
