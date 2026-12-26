@@ -1377,26 +1377,42 @@ static Status WritePackedRails(const RemoteSegInfo &target, const std::vector<Lo
         }
     }
 
+    auto *report = rsp.has_native_read() ? rsp.mutable_native_read() : nullptr;
     auto submit = [&](size_t i, const packed::RailPost &batch, std::vector<uint64_t> &keys) {
         auto &rail = manager.PackedRail(i);
         auto remote = target;
         remote.segOffset += batch.offset;
         ++posts;
         bool posted = false;
+        auto start = report ? native_read::Clock::now() : native_read::Clock::time_point{};
         auto rc = rail.UrmaGatherWrite(remote, batch.spans, false, keys, context, nullptr, &posted);
         pending |= rc.IsError() && posted;
+        if (report) {
+            report->set_post_ns(report->post_ns() + native_read::Elapsed(start));
+            report->set_wrs(report->wrs() + keys.size());
+            report->set_rpc_write_spans(report->rpc_write_spans() + batch.spans.size());
+        }
         VLOG(1) << "HiSparse packed post rail=" << i << " offset=" << batch.offset << " spans=" << batch.spans.size()
                 << " wrs=" << keys.size() << " status=" << static_cast<int>(rc.GetCode());
         return rc;
     };
     auto drain = [&](size_t i, std::vector<uint64_t> &keys) {
+        auto start = report ? native_read::Clock::now() : native_read::Clock::time_point{};
         auto rc = manager.PackedRail(i).WaitGatherEvents(keys);
         pending |= rc.IsError();
+        if (report) {
+            report->set_wait_ns(report->wait_ns() + native_read::Elapsed(start));
+        }
         return rc;
     };
     RETURN_IF_NOT_OK(packed::SubmitRailWaves(plans, submit, drain));
     for (size_t i = 0; i < count; ++i) {
-        rsp.add_packed_rail_bytes(plans[i].bytes);
+        if (count > 1) {
+            rsp.add_packed_rail_bytes(plans[i].bytes);
+        }
+        if (report) {
+            report->add_read_rail_bytes(plans[i].bytes);
+        }
         VLOG(1) << "HiSparse packed completed rail=" << i << " bytes=" << plans[i].bytes
                 << " posts=" << plans[i].posts.size() << " threshold=" << threshold;
     }
@@ -1417,6 +1433,14 @@ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteRe
     CHECK_FAIL_RETURN_STATUS(!req.packed_rail_count() || (dma && req.packed_rail_count() > 1
                                  && req.packed_rail_count() <= MAX_PACKED_RAILS && !req.urma_instance_id().empty()),
                              K_INVALID, "Invalid packed rail request");
+    const bool directWindow = !req.packed_source_instance().empty();
+    const auto planStart = directWindow ? native_read::Clock::now() : native_read::Clock::time_point{};
+    if (directWindow) {
+        std::string instance;
+        RETURN_IF_NOT_OK(GetLocalTransportInstanceId(instance));
+        CHECK_FAIL_RETURN_STATUS(dma && instance == req.packed_source_instance() && !req.urma_instance_id().empty(),
+                                 K_INVALID, "Stale packed WRITE source");
+    }
     const bool tracing = VLOG_IS_ON(1);
     Timer packedTimer;
     using Sources = std::vector<packed::Source>;
@@ -1498,16 +1522,29 @@ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteRe
         }
         remote.packedSgeLimit = static_cast<uint8_t>(limits.sge);
         remote.packedLegacyFold = limits.merge == packed::GatherLimits::LEGACY;
-        if (req.packed_rail_count()) {
+        if (req.packed_rail_count() || directWindow) {
 #ifdef USE_URMA
+            if (directWindow) {
+                auto *report = rsp.mutable_native_read();
+                report->set_rpc_write_plan_ns(native_read::Elapsed(planStart));
+                report->set_chain_limit(limits.chain);
+            }
             remote.packedInstance = &req.urma_instance_id();
-            auto rc = WritePackedRails(remote, spans, limits, end - remote.segOffset, req.packed_rail_count(),
+            const auto count = std::max<uint32_t>(1, req.packed_rail_count());
+            auto rc = WritePackedRails(remote, spans, limits, end - remote.segOffset, count,
                                        pinned, rsp, posts, pending, context);
             if (pending) {
                 packed::Fence<Sources>::Hold(std::move(pinned));
                 RETURN_STATUS(K_URMA_WAIT_TIMEOUT, "Packed rail completion unconfirmed");
             }
             RETURN_IF_NOT_OK(rc);
+            if (directWindow) {
+                auto *report = rsp.mutable_native_read();
+                report->set_bytes(end - remote.segOffset);
+                report->set_posts(posts);
+                report->set_completed(report->wrs());
+                report->set_rpc_write_batches(1);
+            }
 #else
             RETURN_STATUS(K_NOT_SUPPORTED, "Packed rails require URMA");
 #endif

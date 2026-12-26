@@ -64,7 +64,7 @@ inline bool ParsePackedDevices(const std::string &config, std::vector<PackedDevi
 }
 
 template <class Request>
-bool ValidPackedPeers(const Request &parent, size_t count)
+bool ValidPackedPeers(const Request &parent, size_t count, bool acceptClient = false)
 {
     if (count > MAX_PACKED_RAILS || count != 1 + static_cast<size_t>(parent.packed_rails_size())) {
         return false;
@@ -72,13 +72,16 @@ bool ValidPackedPeers(const Request &parent, size_t count)
     if (count == 1) {
         return true;
     }
-    if (!parent.client_id().empty() || parent.urma_instance_id().empty() || parent.eid().empty()
-        || parent.jfr_ids_size() != 1 || parent.address().host().empty() || !parent.address().port()) {
+    const bool client = !parent.client_id().empty();
+    if (parent.urma_instance_id().empty() || parent.eid().empty() || parent.jfr_ids_size() != 1
+        || (client && (!acceptClient || parent.client_entity_id().empty()))
+        || (!client && (parent.address().host().empty() || !parent.address().port()))) {
         return false;
     }
     for (int i = 0; i < parent.packed_rails_size(); ++i) {
         const auto &p = parent.packed_rails(i);
-        if (p.packed_rails_size() || !p.client_id().empty() || !p.client_entity_id().empty()
+        if (p.packed_rails_size() || p.client_id() != parent.client_id()
+            || (client ? p.client_entity_id() != parent.client_entity_id() : !p.client_entity_id().empty())
             || p.address().host() != parent.address().host() || p.address().port() != parent.address().port()
             || p.urma_instance_id() != parent.urma_instance_id() || p.jfr_ids_size() != 1
             || p.eid().size() != parent.eid().size() || p.eid() == parent.eid()) {

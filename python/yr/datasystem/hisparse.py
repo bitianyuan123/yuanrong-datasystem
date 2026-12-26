@@ -965,8 +965,8 @@ class _NativeReadBatches:
 
     def __init__(self, minimum):
         self.limit = int(os.getenv("DS_NATIVE_READ_CONCURRENCY", "1"))
-        if self.limit not in (2, 4, 8) or not 0 < minimum <= _PACKED_BYTES:
-            raise ValueError("native sharding requires 2, 4 or 8 lanes and a positive threshold <= 64 MiB")
+        if not 2 <= self.limit <= 8 or not 0 < minimum <= _PACKED_BYTES:
+            raise ValueError("native sharding requires 2 to 8 lanes and a positive threshold <= 64 MiB")
         self.minimum = minimum
         self._busy = threading.Lock()
         self._pool = None

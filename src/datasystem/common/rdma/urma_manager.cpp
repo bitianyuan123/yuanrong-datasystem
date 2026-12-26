@@ -382,6 +382,21 @@ Status UrmaManager::GetUrmaDeviceName(std::vector<std::string> &candidates, int 
     return Status::OK();
 }
 
+static Status CheckPackedEid(urma_device_t *device, const PackedDevice &spec)
+{
+    uint32_t count = 0;
+    auto *list = ds_urma_get_eid_list(device, &count);
+    CHECK_FAIL_RETURN_STATUS(list, K_URMA_ERROR, FormatString("Cannot enumerate EIDs for %s", spec.name));
+    Raii release([list] { ds_urma_free_eid_list(list); });
+    for (uint32_t i = 0; i < count; ++i) {
+        if (list[i].eid_index == static_cast<uint32_t>(spec.eid)) {
+            LOG(INFO) << "[URMA_RAILS] verified device=" << spec.name << " eid_index=" << spec.eid;
+            return Status::OK();
+        }
+    }
+    RETURN_STATUS(K_INVALID, FormatString("No eid_index %d on %s (%u EIDs)", spec.eid, spec.name, count));
+}
+
 Status UrmaManager::Init(const HostPort &hostport)
 {
     PerfPoint perfPoint(PerfKey::URMA_MANAGER_INIT);
@@ -401,10 +416,10 @@ Status UrmaManager::Init(const HostPort &hostport)
         }
         waitInit_.Set();
     });
-    if (!clientMode_) {
-        CHECK_FAIL_RETURN_STATUS(ParsePackedDevices(GetStringFromEnv("DS_HISPARSE_UDMA_RAILS", ""), packedDevices_),
-                                 K_INVALID, "Expected a list of unique physical device:eid pairs");
-    }
+    const auto *railEnv = clientMode_ ? "DS_HISPARSE_CLIENT_UDMA_RAILS" : "DS_HISPARSE_UDMA_RAILS";
+    CHECK_FAIL_RETURN_STATUS(ParsePackedDevices(GetStringFromEnv(railEnv, ""), packedDevices_), K_INVALID,
+                             FormatString("%s expects unique physical device:eid_index pairs", railEnv));
+    LOG(INFO) << "[URMA_RAILS] configuration=" << railEnv << " explicit_devices=" << packedDevices_.size();
     RETURN_IF_NOT_OK(UrmaInit());
     std::vector<std::string> candidates;
     int eidIndex = -1;
@@ -428,6 +443,9 @@ Status UrmaManager::Init(const HostPort &hostport)
             lastErr = s;
             LOG(WARNING) << FormatString("UrmaGetDeviceByName failed for candidate %s: %s", candidate, s.GetMsg());
             continue;
+        }
+        if (!packedDevices_.empty()) {
+            RETURN_IF_NOT_OK(CheckPackedEid(device, packedDevices_.front()));
         }
         int candEidIndex = eidIndex;
         if (candEidIndex < 0) {
@@ -459,6 +477,8 @@ Status UrmaManager::Init(const HostPort &hostport)
     RETURN_IF_NOT_OK(lastErr);
     RETURN_IF_NOT_OK(InitLocalUrmaInfo(hostport));
     RETURN_IF_NOT_OK(InitPackedRails(hostport));
+    LOG(INFO) << "[URMA_RAILS] initialized logical_devices=" << PackedRailCount()
+              << " bonding=" << urmaResource_->IsBonding() << " explicit_devices=" << packedDevices_.size();
     jfcNeedsRearm_ = false;
     serverStop_ = false;
     serverEventThread_ = std::make_unique<Thread>(&UrmaManager::ServerEventHandleThreadMain, this);
@@ -574,6 +594,7 @@ Status UrmaManager::InitPackedRails(const HostPort &address)
         rail->urmaResource_->SetPackedSecondary();
         urma_device_t *device = nullptr;
         RETURN_IF_NOT_OK(UrmaGetDeviceByName(spec.name, device));
+        RETURN_IF_NOT_OK(CheckPackedEid(device, spec));
         RETURN_IF_NOT_OK(rail->urmaResource_->Init(device, spec.eid, false));
         RETURN_IF_NOT_OK(rail->InitLocalUrmaInfo(address));
         rail->localUrmaInfo_.uniqueInstanceId = localUrmaInfo_.uniqueInstanceId;
@@ -595,7 +616,7 @@ Status UrmaManager::InitPackedRails(const HostPort &address)
 
 Status UrmaManager::AddPackedHandshakes(const std::string &peer, UrmaHandshakeReqPb &req)
 {
-    if (!req.client_id().empty() || packedRails_.empty()) {
+    if (packedRails_.empty() || (!req.client_id().empty() && req.client_entity_id().empty())) {
         return Status::OK();
     }
     for (const auto &rail : packedRails_) {
@@ -614,6 +635,10 @@ Status UrmaManager::AddPackedHandshakes(const std::string &peer, UrmaHandshakeRe
         }
         auto &extra = *req.add_packed_rails();
         info.ToProto(extra);
+        if (!req.client_id().empty()) {
+            extra.set_client_id(req.client_id());
+            extra.set_client_entity_id(req.client_entity_id());
+        }
         RETURN_IF_NOT_OK(rail->GetSegmentInfo(extra));
     }
     return Status::OK();
@@ -624,7 +649,7 @@ Status UrmaManager::ExchangePackedHandshakes(const UrmaHandshakeReqPb &req, Urma
     if (!req.packed_rails_size()) {
         return ExchangeJfr(req, rsp);
     }
-    CHECK_FAIL_RETURN_STATUS(ValidPackedPeers(req, PackedRailCount()), K_INVALID, "Invalid packed worker handshake");
+    CHECK_FAIL_RETURN_STATUS(ValidPackedPeers(req, PackedRailCount(), true), K_INVALID, "Invalid packed peer handshake");
     std::vector<UrmaHandshakeRspPb> replies(packedRails_.size());
     for (size_t i = 0; i < packedRails_.size(); ++i) {
         RETURN_IF_NOT_OK(packedRails_[i]->ExchangeJfr(req.packed_rails(i), replies[i]));
@@ -634,6 +659,8 @@ Status UrmaManager::ExchangePackedHandshakes(const UrmaHandshakeReqPb &req, Urma
     for (auto &reply : replies) {
         rsp.mutable_hand_shake()->add_packed_rails()->Swap(reply.mutable_hand_shake());
     }
+    LOG(INFO) << "[URMA_RAILS] handshake logical_devices=" << PackedRailCount()
+              << " client=" << !req.client_id().empty();
     return Status::OK();
 }
 
@@ -968,13 +995,13 @@ Status UrmaManager::UrmaGetEffectiveDevices(const std::string &configuredName, s
 
 Status UrmaManager::UrmaGetDeviceByName(const std::string &deviceName, urma_device_t *&urmaDevice)
 {
-    LOG(INFO) << "UrmaManager::UrmaGetDeviceByName()";
+    LOG(INFO) << "[URMA_RAILS] lookup device=" << deviceName;
     urmaDevice = ds_urma_get_device_by_name(const_cast<char *>(deviceName.c_str()));
     if (urmaDevice) {
         LOG(INFO) << "urma get device by name success";
         return Status::OK();
     }
-    RETURN_STATUS_LOG_ERROR(K_URMA_ERROR, FormatString("Failed to urma get device by name, errno = %d", errno));
+    RETURN_STATUS_LOG_ERROR(K_URMA_ERROR, FormatString("URMA device %s not found, errno = %d", deviceName, errno));
 }
 
 Status UrmaManager::UrmaGetEidList(urma_device_t *&urmaDevice, urma_eid_info_t *&eidList, uint32_t &eidCount)
@@ -4499,6 +4526,12 @@ bool UrmaManager::IsUbNumaAffinityConfigured() const
 
 Status UrmaManager::RemoveRemoteClient(ClientKey clientEntityId)
 {
+    for (auto &rail : packedRails_) {
+        auto rc = rail->RemoveRemoteClient(clientEntityId);
+        if (rc.GetCode() != K_NOT_FOUND) {
+            LOG_IF_ERROR(rc, "Failed to remove secondary URMA client");
+        }
+    }
     std::shared_ptr<UrmaConnection> removedConnection;
     std::string remoteConnectionId;
     std::unique_lock<std::shared_timed_mutex> mapLock(remoteMapMutex_);

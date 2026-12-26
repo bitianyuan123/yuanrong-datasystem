@@ -93,6 +93,8 @@ message BatchGetObjectRemoteReqPb {
   repeated uint64 interval_offsets = 41;
   repeated uint64 interval_sizes = 42;
   uint32 packed_rail_count = 43;
+  // Optional pinned source generation for a packed WRITE directly into the proxy READ window.
+  string packed_source_instance = 44;
 
   // put to the end, the previous data is used to generate AK and SK signatures.
   uint64 timestamp = 100;

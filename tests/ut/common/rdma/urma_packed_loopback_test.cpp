@@ -16,7 +16,7 @@
 
 // Run only as the dedicated ds_ut_urma_packed_loopback target or via
 // bazel test --config=urma_mock //tests/ut/common/rdma:urma_packed_loopback_test
-// The worker pair uses two rails. The SDK client imports only the primary rail. A non-converged Jetty
+// The worker pair uses two rails. Test primary-only and dual-rail SDK clients. A non-converged Jetty
 // warning during shutdown means provider cleanup was deferred. Passing checks do not prove flush convergence.
 #include <spawn.h>
 #include <sys/mman.h>
@@ -189,7 +189,7 @@ void ReadAsClient(UrmaManager &manager, int fd, size_t segments)
     UrmaHandshakeReqPb req;
     ASSERT_PACKED_OK(ConstructHandshakePb(peer, req, "native-read-client"));
     ASSERT_FALSE(req.client_id().empty());
-    ASSERT_EQ(req.packed_rails_size(), 0);
+    ASSERT_TRUE(ValidPackedPeers(req, manager.PackedRailCount(), true));
     ASSERT_TRUE(Send(fd, req.SerializeAsString()));
     UrmaHandshakeRspPb reply;
     ASSERT_TRUE(reply.ParseFromString(Receive(fd)));
@@ -237,6 +237,11 @@ void ReadAsClient(UrmaManager &manager, int fd, size_t segments)
         ASSERT_TRUE(stats.drained);
         ASSERT_EQ(target[0], CANARY);
     }
+    if (manager.PackedRailCount() > 1) {
+        auto truncated = reply;
+        truncated.mutable_hand_shake()->clear_packed_rails();
+        ASSERT_EQ(FinalizeOutboundConnection(truncated).GetCode(), K_NOT_SUPPORTED);
+    }
     ASSERT_PACKED_OK(FinalizeOutboundConnection(reply));
     for (uint64_t step = 0; step < 3; ++step) {
         std::shared_ptr<UrmaManager::BufferHandle> slot;
@@ -259,6 +264,25 @@ void ReadAsClient(UrmaManager &manager, int fd, size_t segments)
             ASSERT_EQ(target[i], static_cast<uint8_t>(from + 3));
         }
         ASSERT_EQ(target[584], CANARY);
+    }
+    if (manager.PackedRailCount() > 1) {
+        constexpr size_t count = 32768;
+        std::shared_ptr<UrmaManager::BufferHandle> slot;
+        ASSERT_PACKED_OK(manager.GetMemoryBufferHandle(slot, count));
+        auto *target = static_cast<uint8_t *>(slot->GetPointer());
+        std::memset(target, CANARY, count);
+        std::vector<NativeReadSpan> spans{ { binding, 0, count, remote.urma_instance_id() } };
+        ASSERT_PACKED_OK(CheckNativeReadImports(spans));
+        NativeReadStats stats;
+        ASSERT_PACKED_OK(UrmaReadRanges(spans, pool.first, pool.second, reinterpret_cast<uint64_t>(target), count,
+                                        stats, [] { return 2500; }));
+        ASSERT_EQ(stats.rails, RAILS);
+        ASSERT_EQ(stats.railBytes[0], count / 2);
+        ASSERT_EQ(stats.railBytes[1], count / 2);
+        ASSERT_TRUE(stats.drained);
+        for (size_t i = 0; i < count; ++i) {
+            ASSERT_EQ(target[i], static_cast<uint8_t>(i + 3));
+        }
     }
     ASSERT_TRUE(Send(fd, "read"));
 }
@@ -303,9 +327,11 @@ void RunPeer(int socketFd, bool source)
     auto &manager = UrmaManager::Instance();
     if (clientTest && !source) {
         ASSERT_EQ(setenv("DS_UB_DEV_NAME", "udma2", 1), 0);
+        const bool multi = std::strcmp(std::getenv("DS_MOCK_NATIVE_CLIENT"), "2") == 0;
+        ASSERT_EQ(setenv("DS_HISPARSE_CLIENT_UDMA_RAILS", multi ? "udma2:0,udma5:0" : "", 1), 0);
         UrmaManager::SetClientUrmaConfig(FastTransportMode::UB, 64UL << 20);
         ASSERT_PACKED_OK(InitializeFastTransportManager(HostPort(HOST, TARGET_PORT)));
-        ASSERT_EQ(manager.PackedRailCount(), 1u);
+        ASSERT_EQ(manager.PackedRailCount(), multi ? RAILS : 1u);
         ASSERT_NO_FATAL_FAILURE(ReadAsClient(manager, socketFd, 1));
         ASSERT_NO_FATAL_FAILURE(ReadAsClient(manager, socketFd, 2));
         return;
@@ -326,7 +352,11 @@ void RunPeer(int socketFd, bool source)
         ASSERT_NE(next, MAP_FAILED);
         ASSERT_PACKED_OK(manager.RegisterSegment(reinterpret_cast<uint64_t>(next), size));
         ASSERT_NO_FATAL_FAILURE(ExportToClient(socketFd, next, size));
-        ASSERT_PACKED_OK(manager.RemoveRemoteClient(ClientKey::Intern("native-read-client")));
+        const auto key = ClientKey::Intern("native-read-client");
+        const bool multi = std::strcmp(std::getenv("DS_MOCK_NATIVE_CLIENT"), "2") == 0;
+        ASSERT_EQ(manager.PackedRail(1).HasRemoteClient(key), multi);
+        ASSERT_PACKED_OK(manager.RemoveRemoteClient(key));
+        ASSERT_FALSE(manager.PackedRail(1).HasRemoteClient(key));
         return;
     }
     if (source) {
@@ -374,14 +404,14 @@ TEST(UrmaPackedLoopbackTest, IndependentWorkers)
 }
 
 // The client and the worker use incompatible singleton configurations. Start a fresh client process.
-TEST(UrmaPackedLoopbackTest, ClientReadsFromWorker)
+void RunClientRead(const char *count)
 {
     char path[] = "/proc/self/exe";
     char filter[] = "--gtest_filter=UrmaPackedLoopbackTest.IndependentWorkers";
     char output[] = "--gtest_output=";
     char *args[] = { path, filter, output, nullptr };
     pid_t pid;
-    ASSERT_EQ(setenv("DS_MOCK_NATIVE_CLIENT", "1", 1), 0);
+    ASSERT_EQ(setenv("DS_MOCK_NATIVE_CLIENT", count, 1), 0);
     const auto rc = posix_spawn(&pid, path, nullptr, nullptr, args, environ);
     unsetenv("DS_MOCK_NATIVE_CLIENT");
     ASSERT_EQ(rc, 0);
@@ -389,6 +419,16 @@ TEST(UrmaPackedLoopbackTest, ClientReadsFromWorker)
     ASSERT_EQ(waitpid(pid, &status, 0), pid);
     ASSERT_TRUE(WIFEXITED(status));
     ASSERT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST(UrmaPackedLoopbackTest, ClientReadsFromWorker)
+{
+    ASSERT_NO_FATAL_FAILURE(RunClientRead("1"));
+}
+
+TEST(UrmaPackedLoopbackTest, ClientReadsFromBothRails)
+{
+    ASSERT_NO_FATAL_FAILURE(RunClientRead("2"));
 }
 
 #undef ASSERT_PACKED_OK

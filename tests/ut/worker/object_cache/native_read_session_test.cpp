@@ -268,6 +268,88 @@ TEST_F(NativeReadSessionTest, AdaptiveScheduleMergesPeerCountsAndKeepsPeaks)
     EXPECT_EQ(session.counters.at("peak_active_reads"), 4U);
 }
 
+TEST_F(NativeReadSessionTest, RpcWriteOnlyForEnoughDistinctSourceRuns)
+{
+    GrantedSpans spans(4);
+    const auto &grant = session.bindings.at("x");
+    ASSERT_TRUE(spans.Append(grant, 0, 584).IsOk());
+    ASSERT_TRUE(spans.Append(grant, 584, 584).IsOk());
+    EXPECT_FALSE(spans.PreferWrite(0));
+    EXPECT_TRUE(spans.PreferWrite(1));
+    EXPECT_FALSE(spans.PreferWrite(2));
+    ASSERT_TRUE(spans.Append(grant, 1752, 584).IsOk());
+    EXPECT_TRUE(spans.PreferWrite(2));
+    auto other = grant;
+    ASSERT_TRUE(spans.Append(other, 2336, 584).IsOk());
+    EXPECT_TRUE(spans.PreferWrite(3));
+    EXPECT_FALSE(spans.PreferWrite(4));
+    spans.Reset();
+    EXPECT_FALSE(spans.PreferWrite(1));
+}
+
+TEST_F(NativeReadSessionTest, RpcWriteRejectsMissingOrPartialAcknowledgmentBeforePublish)
+{
+    NativeReadReplyPb ack;
+    NativeReadStats stats;
+    EXPECT_TRUE(ConfirmPackedWrite(ack, 149504, 2, stats).IsError());
+    ack.set_rpc_write_batches(1);
+    ack.set_bytes(149504);
+    ack.set_wrs(20);
+    ack.set_completed(19);
+    ack.set_rpc_write_spans(256);
+    ack.set_chain_limit(20);
+    ack.set_posts(2);
+    ack.add_read_rail_bytes(74752);
+    ack.add_read_rail_bytes(74752);
+    EXPECT_TRUE(ConfirmPackedWrite(ack, 149504, 2, stats).IsError());
+    ack.set_completed(20);
+    EXPECT_TRUE(ConfirmPackedWrite(ack, 149504, 1, stats).IsError());
+    ack.set_read_rail_bytes(1, 74751);
+    EXPECT_TRUE(ConfirmPackedWrite(ack, 149504, 2, stats).IsError());
+    ack.set_read_rail_bytes(1, 74752);
+    stats = {};
+    auto submit = [&](const auto &, NativeReadStats &result) {
+        return ConfirmPackedWrite(ack, 149504, 2, result);
+    };
+    GrantedSpans spans(4);
+    for (size_t i = 0; i < 4; ++i) {
+        ASSERT_TRUE(spans.Append(session.bindings.at("x"), 0, 37376).IsOk());
+    }
+    ASSERT_TRUE(spans.Read(session, 149504, slot, output, submit, nullptr).IsOk());
+    session.Record(output);
+    EXPECT_EQ(session.counters.at("rpc_write_batches"), 1U);
+    EXPECT_EQ(session.counters.at("rpc_write_spans"), 256U);
+    EXPECT_EQ(session.counters.at("wrs"), 20U);
+    EXPECT_EQ(session.counters.at("completed"), 20U);
+    EXPECT_EQ(session.counters.at("rail_1_bytes"), 74752U);
+}
+
+TEST_F(NativeReadSessionTest, MergeRailTotalsAndDeepWindowHighWaterMarks)
+{
+    NativeReadStats stats;
+    stats.autoBatches = 1;
+    stats.selectedDepth = 16;
+    stats.peakOutstandingWrs = 500;
+    stats.readyReaps = 15;
+    stats.railBytes = { 80, 32, 0, 10 };
+    NativeReadReplyPb part;
+    RecordSchedule(stats, part);
+    MergeSchedule(part, output);
+    stats.selectedDepth = 8;
+    stats.peakOutstandingWrs = 200;
+    stats.railBytes = { 12, 16 };
+    RecordSchedule(stats, part);
+    MergeSchedule(part, output);
+    session.Record(output);
+    EXPECT_EQ(session.counters.at("peak_depth"), 16U);
+    EXPECT_EQ(session.counters.at("auto_depth_gt4"), 2U);
+    EXPECT_EQ(session.counters.at("ready_reaps"), 30U);
+    EXPECT_EQ(session.counters.at("peak_outstanding_wrs"), 500U);
+    EXPECT_EQ(session.counters.at("rail_0_bytes"), 92U);
+    EXPECT_EQ(session.counters.at("rail_1_bytes"), 48U);
+    EXPECT_EQ(session.counters.at("rail_3_bytes"), 10U);
+}
+
 TEST(NativeReadProfile, DisjointClientClocksAndSuccessfulBatchesOnly)
 {
     using Profile = ClientReadProfile;
@@ -319,7 +401,9 @@ TEST(NativeReadProfile, DisjointClientClocksAndSuccessfulBatchesOnly)
 TEST_F(NativeReadSessionTest, OrderedControlFencesOutOfOrderResidentReads)
 {
     EXPECT_EQ(ReadConcurrency(1), 1u);
-    EXPECT_EQ(ReadConcurrency(3), 1u);
+    EXPECT_EQ(ReadConcurrency(3), 3u);
+    EXPECT_EQ(ReadConcurrency(7), 7u);
+    EXPECT_EQ(ReadConcurrency(0), 1u);
     EXPECT_EQ(ReadConcurrency(16), 1u);
     EXPECT_EQ(ReadConcurrency(8), 8u);
     ASSERT_TRUE(session.AdvanceProxy(5, Op::PREPARE, false));

@@ -298,8 +298,14 @@ private:
                      std::shared_ptr<ServerUnaryWriterReader<GetRspPb, GetReqPb>> api);
     Status LoadPacked(const GetReqPb &req, const std::vector<std::string> &keys,
                       const std::vector<packed::Group> &groups, std::vector<RpcMessage> &output, bool allowHints);
+    struct PackedTarget {
+        std::shared_ptr<ShmUnit> unit;
+        uint64_t offset;
+        uint64_t bytes;
+        NativeReadStats &stats;
+    };
     Status FetchPacked(const std::string &address, BatchGetObjectRemoteReqPb &batch, std::vector<RpcMessage> &out,
-                       bool &rejected);
+                       bool &rejected, PackedTarget *target = nullptr);
 
     struct PeerTransportEntry {
         std::shared_ptr<WorkerRemoteWorkerTransApi> api;

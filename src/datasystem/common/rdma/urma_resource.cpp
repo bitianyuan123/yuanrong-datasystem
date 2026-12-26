@@ -228,7 +228,7 @@ Status UrmaContext::BondpDisableMSN() const
 Status UrmaContext::ChangeBondingBalanceMode() const
 {
 #ifdef BONDP_USER_CTL_BONDING
-    LOG(INFO) << "Try change binding mode balance";
+    LOG(INFO) << "Try changing URMA bonding mode to BALANCE at PORT level";
     CHECK_FAIL_RETURN_STATUS(raw_ != nullptr, K_INVALID, "URMA context is null");
 
     bondp_set_bonding_mode_in_t mode{ .bonding_mode = BONDP_BONDING_MODE_BALANCE,
@@ -243,6 +243,9 @@ Status UrmaContext::ChangeBondingBalanceMode() const
     if (ret != URMA_SUCCESS) {
         RETURN_STATUS(K_URMA_ERROR, FormatString("Failed to set bonding balance mode, ret = %d", ret));
     }
+    LOG(INFO) << "[URMA_RAILS] bonding BALANCE/PORT accepted by provider";
+#else
+    LOG(WARNING) << "[URMA_RAILS] compiled without BONDP_USER_CTL_BONDING, provider defaults apply";
 #endif
     return Status::OK();
 }

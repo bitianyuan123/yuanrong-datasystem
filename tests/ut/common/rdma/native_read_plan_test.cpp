@@ -49,7 +49,7 @@ struct Result {
     bool IsError() const { return !ok; }
 };
 
-NativeReadStats RunReadPlan(const Plan &plan, size_t ceiling = MAX_PIPELINE, size_t sge = 1)
+NativeReadStats RunReadPlan(const Plan &plan, size_t ceiling = DEFAULT_PIPELINE, size_t sge = 1)
 {
     NativeReadStats stats;
     size_t pending = 0;
@@ -82,7 +82,7 @@ NativeReadStats RunReadPlan(const Plan &plan, size_t ceiling = MAX_PIPELINE, siz
 
 TEST(NativeReadPlan, AutoUsesCompactedMissCountAndActualPayload)
 {
-    for (size_t chains = 1; chains <= MAX_PIPELINE; ++chains) {
+    for (size_t chains = 1; chains <= DEFAULT_PIPELINE; ++chains) {
         std::vector<Span> spans;
         for (size_t i = 0; i < chains * CHAIN; ++i) {
             spans.push_back({ {}, i * 3, 1 });
@@ -182,7 +182,7 @@ TEST(NativeReadPlan, AutoStopsAndDrainsAfterPartialFirstPost)
         completed += out.count;
         return Result{};
     };
-    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, CHAIN, MAX_PIPELINE).IsError());
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, CHAIN, DEFAULT_PIPELINE).IsError());
     EXPECT_EQ(stats.posts, 1u);
     EXPECT_EQ(stats.autoPipelined, 0u);
     EXPECT_EQ(stats.completed, 3u);
@@ -201,20 +201,88 @@ TEST(NativeReadPlan, AutoSharesOutstandingWrBudgetAfterScatterAndReleasesDemand)
     }
     EXPECT_EQ(ReadPressure(true).Active(), 1u);
     Plan plan;
-    for (size_t i = 0; i < CHAIN * MAX_PIPELINE; ++i) {
+    for (size_t i = 0; i < CHAIN * DEFAULT_PIPELINE; ++i) {
         ASSERT_TRUE(plan.Add(0, 100, 100 + i, 500 + 2 * i, 1, UINT32_MAX));
     }
     plan.activeReads = 2;
     auto single = RunReadPlan(plan);
     EXPECT_EQ(single.selectedDepth, 2u);
     EXPECT_EQ(single.peakChains, 2u);
-    auto packed = RunReadPlan(plan, MAX_PIPELINE, 2);
-    EXPECT_EQ(packed.selectedDepth, MAX_PIPELINE);
-    EXPECT_EQ(packed.peakChains, MAX_PIPELINE);
+    auto packed = RunReadPlan(plan, DEFAULT_PIPELINE, 2);
+    EXPECT_EQ(packed.selectedDepth, DEFAULT_PIPELINE);
+    EXPECT_EQ(packed.peakChains, DEFAULT_PIPELINE);
     EXPECT_EQ(packed.wrs * 2, single.wrs);
     EXPECT_EQ(packed.bytes, single.bytes);
     plan.activeReads = 16;
     EXPECT_EQ(RunReadPlan(plan).selectedDepth, 1u);
+}
+
+TEST(NativeReadPlan, Logical64KUsesBoundedWindowsAndRecyclesEverySlot)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 500, MAX_WR, 1));
+    ASSERT_FALSE(plan.Add(0, 100, 200000, 300000, 1, 1));
+    auto stats = RunReadPlan(plan, MAX_PIPELINE);
+    EXPECT_EQ(stats.selectedDepth, 64u);
+    EXPECT_EQ(stats.peakOutstandingWrs, 2048u);
+    EXPECT_EQ(stats.wrs, 65536u);
+    EXPECT_EQ(stats.posts, 2048u);
+    EXPECT_EQ(stats.railBytes[0], MAX_WR);
+}
+
+TEST(NativeReadPlan, DelayedFirstRailDoesNotStopRefillOnReadyRail)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 500, 7, 1));
+    ASSERT_TRUE(plan.Add(1, 100, 100, 600, 11, 1));
+    NativeReadStats stats;
+    std::vector<uint64_t> reaped;
+    auto post = [&](size_t, const Piece *pieces, size_t n, Submitted &out) {
+        out.keys[0] = pieces[0].destination;
+        out.bytes = out.count = n;
+        ++stats.posts;
+        return Result{};
+    };
+    auto ready = [](const Submitted &work) { return work.keys[0] >= 600; };
+    auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+        reaped.push_back(out.keys[0]);
+        completed += out.count;
+        return Result{};
+    };
+    ASSERT_TRUE(Execute<Result>(plan, stats, post, wait, 2, 2, true, ready).IsOk());
+    ASSERT_EQ(reaped.size(), 10u);
+    EXPECT_TRUE(std::all_of(reaped.begin(), reaped.begin() + 6, [](auto key) { return key >= 600; }));
+    std::sort(reaped.begin(), reaped.end());
+    EXPECT_EQ(reaped, (std::vector<uint64_t>{ 500, 502, 504, 506, 600, 602, 604, 606, 608, 610 }));
+    EXPECT_GT(stats.readyReaps, 0u);
+    EXPECT_EQ(stats.peakOutstandingWrs, 8u);
+    EXPECT_EQ(stats.completed, 18u);
+}
+
+TEST(NativeReadPlan, ReadyFirstStopsOnErrorAndDrainsTheAcceptedPrefix)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 1000, 400, 1));
+    for (bool partial : { false, true }) {
+        NativeReadStats stats;
+        auto post = [&](size_t, const Piece *, size_t n, Submitted &out) {
+            out.keys[0] = ++stats.posts;
+            bool failed = partial && stats.posts == 8;
+            out.count = failed ? 1 : n;
+            return Result{ !failed };
+        };
+        auto ready = [](const Submitted &work) { return work.keys[0] == 8; };
+        auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+            bool failed = !partial && out.keys[0] == 8;
+            completed += out.count - size_t(failed);
+            return Result{ !failed };
+        };
+        EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, 8, 8, true, ready).IsError());
+        EXPECT_EQ(stats.posts, 8u);
+        EXPECT_EQ(stats.wrs, partial ? 57u : 64u);
+        EXPECT_EQ(stats.completed, partial ? 57u : 63u);
+        EXPECT_EQ(stats.drained, partial);
+    }
 }
 
 TEST(NativeReadPlan, CompactAndFoldButNeverBridgeGaps)

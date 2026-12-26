@@ -394,13 +394,15 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                                     localBase, localSize };
     static const auto chain = GetUint32FromEnv("DS_NATIVE_READ_CHAIN", urma_read::CHAIN);
     static const auto adaptive = GetUint32FromEnv("DS_NATIVE_READ_AUTO", 0);
-    static const auto depth = GetUint32FromEnv("DS_NATIVE_READ_PIPELINE", adaptive ? urma_read::MAX_PIPELINE : 1);
+    static const auto depth = GetUint32FromEnv("DS_NATIVE_READ_PIPELINE", adaptive ? urma_read::DEFAULT_PIPELINE : 1);
+    static const auto readyFirst = GetUint32FromEnv("DS_NATIVE_READ_READY_FIRST", 0);
     static const auto refill = GetUint32FromEnv("DS_NATIVE_READ_REFILL", 1);
     static const auto groupWait = GetUint32FromEnv("DS_NATIVE_READ_GROUP_WAIT", 1);
     static const auto dstSge = GetUint32FromEnv("DS_NATIVE_READ_DST_SGE", 1);
     static const auto requireRegistered = GetUint32FromEnv("DS_NATIVE_READ_REQUIRE_REGISTERED", 0);
     CHECK_FAIL_RETURN_STATUS(depth && depth <= urma_read::MAX_PIPELINE && groupWait <= 1 && refill <= 1 && dstSge
-                                 && dstSge <= urma_read::MAX_DST_SGE && requireRegistered <= 1 && adaptive <= 1,
+                                 && dstSge <= urma_read::MAX_DST_SGE && requireRegistered <= 1 && adaptive <= 1
+                                 && readyFirst <= 1 && (!readyFirst || (groupWait && refill)),
                              K_INVALID, "Invalid native READ configuration");
     endpoint.trace = UrmaManager::TraceNativeReads();
     if (endpoint.trace) {
@@ -463,7 +465,9 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         }
         return rc;
     };
-    auto rc = urma_read::Execute<Status>(plan, stats, post, wait, chain, depth, refill != 0);
+    auto ready = [](const urma_read::Submitted &work) { return work.group && work.group->Ready(); };
+    auto rc = urma_read::Execute<Status>(plan, stats, post, wait, chain, depth, refill != 0,
+                                         readyFirst ? +ready : nullptr);
     RETURN_IF_NOT_OK(rc);
     CHECK_FAIL_RETURN_STATUS(stats.wrs && stats.drained, K_URMA_ERROR, "Native READ completion mismatch");
 #ifdef __aarch64__

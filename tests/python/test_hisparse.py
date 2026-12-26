@@ -728,8 +728,20 @@ class NativeParallelTest(unittest.TestCase):
             self.assertEqual(stats["native_calls"], 1)
             self.assertIsNone(store._reads.parallel._pool)
 
+    def test_non_power_of_two_sharing(self):
+        store, _, items = self.setup_batch("worker", 1, 3)
+        leases, stats = store.acquire_scoped_sparse_reads(items)
+        try:
+            self.assertEqual(stats["native_calls"], 3)
+            self.assertEqual([bytes(x.view) for x in leases],
+                             [bytes([i]) * 2 for i in (0, 10, 1, 11, 2, 12, 3, 13)])
+        finally:
+            for lease in leases:
+                lease.release()
+        self.assertEqual(store.window_used, 0)
+
     def test_invalid_parallel_configuration(self):
-        for mode, minimum in ((1, 1), (3, 1), (8, -1), (8, 1 << 27)):
+        for mode, minimum in ((1, 1), (9, 1), (8, -1), (8, 1 << 27)):
             with self.assertRaises(ValueError):
                 self.setup_batch("client", minimum, mode)
 

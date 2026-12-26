@@ -342,6 +342,15 @@ message NativeReadReplyPb {
   uint64 trace_proxy_window_ns = 60;
   uint64 trace_event_routes = 61;
   uint32 event_mode_mask = 62;
+  repeated uint64 read_rail_bytes = 63;
+  uint64 peak_outstanding_wrs = 64;
+  uint64 ready_reaps = 65;
+  uint64 peak_depth = 66;
+  uint64 auto_depth_gt4 = 67;
+  uint64 rpc_write_batches = 68;
+  uint64 rpc_write_ns = 69;
+  uint64 rpc_write_plan_ns = 70;
+  uint64 rpc_write_spans = 71;
   bool c4_planes = 80;
 }
 
