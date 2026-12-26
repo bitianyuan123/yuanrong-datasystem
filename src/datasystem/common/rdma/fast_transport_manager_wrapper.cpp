@@ -235,8 +235,11 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     static const auto depth = GetUint32FromEnv("DS_NATIVE_READ_PIPELINE", adaptive ? urma_read::DEFAULT_PIPELINE : 1);
     static const auto jetties = GetUint32FromEnv("DS_NATIVE_READ_JETTIES", 1);
     static const auto submitters = GetUint32FromEnv("DS_NATIVE_READ_SUBMITTERS", 1);
+    static const auto crossRail = GetUint32FromEnv("DS_NATIVE_READ_RAIL_PARALLEL", 0);
+    CHECK_FAIL_RETURN_STATUS(crossRail <= 1 && (!crossRail || (count > 1 && jetties)), K_INVALID,
+                             "Parallel rails require explicit devices and Jetty configuration");
     CHECK_FAIL_RETURN_STATUS(submitters && submitters <= urma_read::MAX_READ_JETTIES
-                                 && (submitters == 1 || jetties >= submitters),
+                                 && (submitters == 1 || jetties >= submitters || (crossRail && count >= submitters)),
                              K_INVALID, "Native READ submitters exceed configured Jettys");
     static const auto jettyAuto = GetUint32FromEnv("DS_NATIVE_READ_JETTY_AUTO", 1);
     static const auto runTarget = GetUint32FromEnv("DS_NATIVE_READ_JETTY_RUNS", 64);
@@ -269,6 +272,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                                                nextRail.Next(count), plan, threshold, adaptive ? pressure.Active() : 0, c4Planes),
                              K_INVALID, "Invalid native READ ranges or mixed peer instances");
     plan.submitters = submitters;
+    plan.parallelRails = crossRail;
     if (jetties) {
         static urma_read::RailCursor nextQueue;
         plan.Schedule(jetties, chain, depth, jettyAuto ? pressure.Active() : 1, jettyAuto ? runTarget : 0,
@@ -331,11 +335,12 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         return rc;
     };
     auto ready = [](const urma_read::Submitted &work) { return work.group && work.group->Ready(); };
-    auto parallel = [&](size_t rail, urma_read::PostTask<Status> *tasks, size_t n) {
-        auto &issuer = manager.PackedRail(rail);
-        stats.eventModeMask |= issuer.NativeEventModeMask();
+    auto parallel = [&](size_t, urma_read::PostTask<Status> *tasks, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            stats.eventModeMask |= manager.PackedRail(tasks[i].rail).NativeEventModeMask();
+        }
         urma_read::SubmitParallel(tasks, n, submitters, remainingMs(), stats, [&](auto &task) {
-            return issuer.PostNativeReads(endpoint, task.pieces, task.count, *task.out, task.posts);
+            return manager.PackedRail(task.rail).PostNativeReads(endpoint, task.pieces, task.count, *task.out, task.posts);
         });
     };
     auto rc = urma_read::Execute<Status>(plan, stats, post, wait, chain, depth, refill != 0,
