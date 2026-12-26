@@ -141,13 +141,15 @@ WorkerOcServiceGetImpl::WorkerOcServiceGetImpl(WorkerOcServiceCrudParam &initPar
 }
 
 Status WorkerOcServiceGetImpl::FetchPacked(const std::string &address, BatchGetObjectRemoteReqPb &batch,
-                                           std::vector<RpcMessage> &out, bool &rejected)
+                                           std::vector<RpcMessage> &out, bool &rejected, PackedTarget *target)
 {
     rejected = false;
     out.reserve(batch.requests_size());
     std::shared_ptr<WorkerRemoteWorkerOCApi> stub;
     RETURN_IF_NOT_OK(CreateRemoteWorkerApi(address, localAddress_, akSkManager_, stub));
     const bool dma = IsUrmaEnabled();
+    CHECK_FAIL_RETURN_STATUS(!target || (dma && !batch.packed_source_instance().empty()),
+                             K_NOT_SUPPORTED, "Packed WRITE requires URMA and a pinned generation");
     std::shared_ptr<ShmUnit> destination;
     uint64_t total = 0;
     for (const auto &item : batch.requests()) {
@@ -155,10 +157,19 @@ Status WorkerOcServiceGetImpl::FetchPacked(const std::string &address, BatchGetO
     }
     if (dma) {
         CHECK_FAIL_RETURN_STATUS(!packed::Fence<ShmUnit>::Closed(), K_RUNTIME_ERROR, "Packed target is quarantined");
-        destination = std::make_shared<ShmUnit>();
-        RETURN_IF_NOT_OK(AllocateMemoryForObject(batch.requests(0).object_key(), total, 0, false, evictionManager_,
-                                                 *destination));
-        RETURN_IF_NOT_OK(FillRequestUrmaInfo(localAddress_, destination->GetPointer(), destination->GetOffset(), 0,
+        if (target) {
+            destination = target->unit;
+            CHECK_FAIL_RETURN_STATUS(destination && IsRegisterWholeArenaEnabled() && total == target->bytes
+                                         && target->offset <= destination->size
+                                         && total <= destination->size - target->offset,
+                                     K_INVALID, "Invalid packed WRITE window");
+        } else {
+            destination = std::make_shared<ShmUnit>();
+            RETURN_IF_NOT_OK(AllocateMemoryForObject(batch.requests(0).object_key(), total, 0, false, evictionManager_,
+                                                     *destination));
+        }
+        RETURN_IF_NOT_OK(FillRequestUrmaInfo(localAddress_, destination->GetPointer(), destination->GetOffset(),
+                                            target ? target->offset : 0,
                                             *batch.mutable_requests(0), destination->GetNumaId()));
         std::string instance;
         RETURN_IF_NOT_OK(GetLocalTransportInstanceId(instance));
@@ -176,6 +187,9 @@ Status WorkerOcServiceGetImpl::FetchPacked(const std::string &address, BatchGetO
     bool exposed = false;
     Raii retire([&] {
         if (dma && exposed) {
+            if (target) {
+                target->stats.drained = false;
+            }
             packed::Fence<ShmUnit>::Hold(std::move(destination));
         }
     });
@@ -193,7 +207,7 @@ Status WorkerOcServiceGetImpl::FetchPacked(const std::string &address, BatchGetO
                 rejected = rc.GetCode() == K_WORKER_PULL_OBJECT_NOT_FOUND;
             }
         }
-        if (rc.GetCode() == K_URMA_NEED_CONNECT) {
+        if (!target && rc.GetCode() == K_URMA_NEED_CONNECT) {
             exposed = false;
             if (attempt == 0) {
                 auto reconnect = TryReconnectRemoteWorker(address, rc);
@@ -225,12 +239,19 @@ Status WorkerOcServiceGetImpl::FetchPacked(const std::string &address, BatchGetO
                                      && reply.data_source() == (dma ? DataTransferSource::DATA_ALREADY_TRANSFERRED
                                                                    : DataTransferSource::DATA_IN_PAYLOAD),
                                  K_RUNTIME_ERROR, "Invalid packed payload descriptor");
+        if (target) {
+            continue;
+        }
         if (dma) {
             ShmGuard guard(destination, total, 0);
             RETURN_IF_NOT_OK(guard.TransferTo(out, offset, item.read_size()));
         }
         CHECK_FAIL_RETURN_STATUS(out[i].Size() == item.read_size(), K_RUNTIME_ERROR, "Short packed payload");
         offset += item.read_size();
+    }
+    if (target) {
+        const auto rails = std::max<uint32_t>(1, batch.packed_rail_count());
+        RETURN_IF_NOT_OK(native_read::ConfirmPackedWrite(rsp.native_read(), total, rails, target->stats));
     }
     exposed = false;
     return Status::OK();
@@ -384,6 +405,7 @@ Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::
         summary->set_trace_proxy_alloc_ns(native_read::Elapsed(phase));
         phase = native_read::Clock::now();
     }
+    static const auto writeRuns = GetUint64FromEnv("DS_NATIVE_READ_RPC_WRITE_MIN_RUNS", 0);
     native_read::GrantedSpans rows(req.read_size_list_size());
     for (size_t begin = 0; begin < groups.size();) {
         auto &src = state.bindings.at(keys[begin]);
@@ -393,7 +415,8 @@ Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::
         size_t end = begin;
         while (end < groups.size()) {
             const auto &grant = state.bindings.at(keys[end]);
-            if (grant.instance_id() != src.instance_id()) {
+            const auto &peer = grant.urma_info().request_address();
+            if (grant.instance_id() != src.instance_id() || peer.host() != addr.host() || peer.port() != addr.port()) {
                 break;
             }
             const auto &group = groups[end];
@@ -404,7 +427,35 @@ Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::
             bytes += group.bytes;
             ++end;
         }
+        std::optional<BatchGetObjectRemoteReqPb> write;
+        if (!req.native_read().c4_planes() && rows.PreferWrite(writeRuns)) {
+            write.emplace();
+            write->set_packed_source_instance(src.instance_id());
+            for (auto i = begin; i < end; ++i) {
+                const auto &grant = state.bindings.at(keys[i]);
+                auto *item = write->add_requests();
+                item->set_object_key(keys[i]);
+                item->set_version(grant.version());
+                item->set_data_size(grant.size());
+                item->set_read_offset(grant.size());
+                item->set_read_size(groups[i].bytes);
+                write->add_read_interval_counts(groups[i].count);
+                for (int j = groups[i].first; j < groups[i].first + groups[i].count; ++j) {
+                    write->add_interval_offsets(req.read_offset_list(j));
+                    write->add_interval_sizes(req.read_size_list(j));
+                }
+            }
+        }
         auto submit = [&](const auto &spans, NativeReadStats &stats) {
+            if (write) {
+                const auto rpcStart = native_read::Clock::now();
+                PackedTarget target{ dest, pointer - reinterpret_cast<uintptr_t>(dest->GetPointer()), bytes, stats };
+                std::vector<RpcMessage> payload;
+                bool rejected = false;
+                auto rc = FetchPacked(HostPort(addr.host(), addr.port()).ToString(), *write, payload, rejected, &target);
+                stats.rpcWriteNs = native_read::Elapsed(rpcStart);
+                return rc;
+            }
             auto remaining = [] { return reqTimeoutDuration.CalcRealRemainingTime(); };
             auto rc = UrmaReadRanges(spans, base, size, pointer, bytes, stats, remaining, req.native_read().c4_planes());
             if (rc.GetCode() == K_URMA_NEED_CONNECT && !stats.wrs && stats.drained) {

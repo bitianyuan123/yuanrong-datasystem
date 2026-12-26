@@ -191,13 +191,24 @@ constexpr size_t MAX_CONCURRENT_READS = 8;
 
 inline size_t ReadConcurrency(uint64_t requested)
 {
-    return requested == 2 || requested == 4 || requested == MAX_CONCURRENT_READS ? requested : 1;
+    return requested >= 1 && requested <= MAX_CONCURRENT_READS ? requested : 1;
 }
 
 inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &reply)
 {
     reply.set_event_mode_mask(stats.eventModeMask);
     reply.set_peak_chains(stats.peakChains);
+    reply.set_peak_outstanding_wrs(stats.peakOutstandingWrs);
+    reply.set_ready_reaps(stats.readyReaps);
+    reply.set_rpc_write_batches(stats.rpcWriteBatches);
+    reply.set_rpc_write_ns(stats.rpcWriteNs);
+    reply.set_rpc_write_plan_ns(stats.rpcWritePlanNs);
+    reply.set_rpc_write_spans(stats.rpcWriteSpans);
+    reply.set_peak_depth(stats.selectedDepth);
+    reply.clear_read_rail_bytes();
+    for (auto bytes : stats.railBytes) {
+        reply.add_read_rail_bytes(bytes);
+    }
     reply.set_pipeline_cap(stats.pipelineCap);
     reply.set_chain_limit(stats.chainLimit);
     reply.set_credit_stalls(stats.creditStalls);
@@ -242,11 +253,25 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
     reply.set_auto_depth_2(stats.selectedDepth == 2);
     reply.set_auto_depth_3(stats.selectedDepth == 3);
     reply.set_auto_depth_4(stats.selectedDepth == 4);
+    reply.set_auto_depth_gt4(stats.selectedDepth > 4);
 }
 
 inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &total)
 {
     total.set_peak_chains(std::max(total.peak_chains(), part.peak_chains()));
+    total.set_peak_outstanding_wrs(std::max(total.peak_outstanding_wrs(), part.peak_outstanding_wrs()));
+    total.set_peak_depth(std::max(total.peak_depth(), part.peak_depth()));
+    total.set_ready_reaps(total.ready_reaps() + part.ready_reaps());
+    total.set_rpc_write_batches(total.rpc_write_batches() + part.rpc_write_batches());
+    total.set_rpc_write_ns(total.rpc_write_ns() + part.rpc_write_ns());
+    total.set_rpc_write_plan_ns(total.rpc_write_plan_ns() + part.rpc_write_plan_ns());
+    total.set_rpc_write_spans(total.rpc_write_spans() + part.rpc_write_spans());
+    for (int i = 0; i < part.read_rail_bytes_size() && i < static_cast<int>(MAX_PACKED_RAILS); ++i) {
+        if (i == total.read_rail_bytes_size()) {
+            total.add_read_rail_bytes(0);
+        }
+        total.set_read_rail_bytes(i, total.read_rail_bytes(i) + part.read_rail_bytes(i));
+    }
     total.set_pipeline_cap(part.pipeline_cap());
     total.set_chain_limit(part.chain_limit());
     total.set_event_mode_mask(total.event_mode_mask() | part.event_mode_mask());
@@ -292,6 +317,7 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
     total.set_auto_depth_2(total.auto_depth_2() + part.auto_depth_2());
     total.set_auto_depth_3(total.auto_depth_3() + part.auto_depth_3());
     total.set_auto_depth_4(total.auto_depth_4() + part.auto_depth_4());
+    total.set_auto_depth_gt4(total.auto_depth_gt4() + part.auto_depth_gt4());
 }
 
 class ClientReadProfile {
@@ -554,6 +580,23 @@ struct Session {
         counters["wait_ns"] += stats.wait_ns();
         counters["peak_chains"] = std::max(counters["peak_chains"], stats.peak_chains());
         counters["credit_stalls"] += stats.credit_stalls();
+        counters["peak_outstanding_wrs"] = std::max(counters["peak_outstanding_wrs"], stats.peak_outstanding_wrs());
+        counters["peak_depth"] = std::max(counters["peak_depth"], stats.peak_depth());
+        counters["ready_reaps"] += stats.ready_reaps();
+        if (stats.rpc_write_batches()) {
+            counters["rpc_write_batches"] += stats.rpc_write_batches();
+            counters["rpc_write_ns"] += stats.rpc_write_ns();
+            counters["rpc_write_plan_ns"] += stats.rpc_write_plan_ns();
+            counters["rpc_write_spans"] += stats.rpc_write_spans();
+        }
+        counters["auto_depth_gt4"] += stats.auto_depth_gt4();
+        static constexpr const char *railNames[] = { "rail_0_bytes", "rail_1_bytes", "rail_2_bytes", "rail_3_bytes" };
+        static_assert(sizeof(railNames) / sizeof(*railNames) == MAX_PACKED_RAILS);
+        for (int i = 0; i < stats.read_rail_bytes_size() && i < static_cast<int>(MAX_PACKED_RAILS); ++i) {
+            if (stats.read_rail_bytes(i)) {
+                counters[railNames[i]] += stats.read_rail_bytes(i);
+            }
+        }
         counters["pipeline_cap"] = stats.pipeline_cap();
         counters["chain_limit"] = stats.chain_limit();
         if (stats.trace_batches()) {
@@ -706,6 +749,37 @@ inline Status CheckGrant(const NativeReadGrantPb &grant)
     return Status::OK();
 }
 
+inline Status ConfirmPackedWrite(const NativeReadReplyPb &ack, uint64_t bytes, size_t rails, NativeReadStats &stats)
+{
+    CHECK_FAIL_RETURN_STATUS(ack.rpc_write_batches() == 1 && ack.bytes() == bytes && bytes && rails
+                                 && rails <= MAX_PACKED_RAILS && ack.read_rail_bytes_size() == static_cast<int>(rails)
+                                 && ack.posts() && ack.posts() <= ack.wrs() && ack.wrs() == ack.completed()
+                                 && ack.chain_limit() && ack.chain_limit() <= 32
+                                 && ack.wrs() <= ack.rpc_write_spans() && ack.rpc_write_spans() <= bytes
+                                 && (ack.wrs() - 1) / ack.chain_limit() < ack.posts(),
+                             K_INVALID, "Missing packed WRITE completion");
+    uint64_t remaining = bytes;
+    for (size_t i = 0; i < rails; ++i) {
+        auto n = ack.read_rail_bytes(i);
+        CHECK_FAIL_RETURN_STATUS(n <= remaining, K_INVALID, "Invalid packed WRITE rail size");
+        remaining -= n;
+        stats.railBytes[i] = n;
+        stats.rails += n != 0;
+    }
+    CHECK_FAIL_RETURN_STATUS(!remaining, K_INVALID, "Incomplete packed WRITE");
+    stats.bytes = bytes;
+    stats.wrs = stats.completed = stats.dstSges = ack.wrs();
+    stats.posts = ack.posts();
+    stats.postNs = ack.post_ns();
+    stats.waitNs = ack.wait_ns();
+    stats.chainLimit = ack.chain_limit();
+    stats.pipelineCap = stats.selectedDepth = 1;
+    stats.rpcWriteBatches = 1;
+    stats.rpcWriteSpans = ack.rpc_write_spans();
+    stats.rpcWritePlanNs = ack.rpc_write_plan_ns();
+    return Status::OK();
+}
+
 class GrantedSpans {
 public:
     explicit GrantedSpans(size_t count) { spans_.reserve(count); }
@@ -723,6 +797,24 @@ public:
         spans_.push_back({ grant.urma_info(), off, len, grant.instance_id() });
         total_ += len;
         return Status::OK();
+    }
+
+    bool PreferWrite(size_t minimumRuns) const
+    {
+        if (!minimumRuns || spans_.size() < minimumRuns) {
+            return false;
+        }
+        size_t runs = 0;
+        const NativeReadSpan *previous = nullptr;
+        for (const auto &span : spans_) {
+            if (!previous || &previous->remote != &span.remote || previous->offset + previous->length != span.offset) {
+                if (++runs >= minimumRuns) {
+                    return true;
+                }
+            }
+            previous = &span;
+        }
+        return false;
     }
 
     template <typename Submit>

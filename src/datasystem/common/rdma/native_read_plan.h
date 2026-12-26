@@ -50,6 +50,12 @@ struct NativeReadStats {
     uint64_t autoStriped = 0;
     uint64_t selectedDepth = 0;
     uint64_t peakChains = 0;
+    uint64_t peakOutstandingWrs = 0;
+    uint64_t readyReaps = 0;
+    uint64_t rpcWriteBatches = 0;
+    uint64_t rpcWriteNs = 0;
+    uint64_t rpcWritePlanNs = 0;
+    uint64_t rpcWriteSpans = 0;
     uint32_t pipelineCap = 0;
     uint32_t chainLimit = 0;
     uint64_t activeReads = 0;
@@ -64,7 +70,8 @@ struct NativeReadStats {
 namespace urma_read {
 constexpr size_t CHAIN = 32;
 static_assert(CHAIN == ROUTE_WIDTH);
-constexpr size_t MAX_PIPELINE = 4;
+constexpr size_t DEFAULT_PIPELINE = 4;
+constexpr size_t MAX_PIPELINE = 64;
 constexpr size_t MAX_DST_SGE = 6;
 static_assert(CHAIN <= 32, "completion mask has 32 slots");
 constexpr size_t MAX_WR = 65536;
@@ -152,6 +159,8 @@ public:
         }
     }
 
+    bool Ready() const { return (bits_.load(std::memory_order_acquire) & mask_) == mask_; }
+
     bool Success(size_t count, int64_t timeoutMs)
     {
         if (timeoutMs < 0 || (uint64_t{ 1 } << count) - 1 != mask_) {
@@ -177,50 +186,78 @@ class ReadCredits {
 public:
     static constexpr size_t LIMIT = 192;
 
+    struct Pool {
+        explicit Pool(size_t capacity) : limit(capacity) {}
+        std::mutex mutex;
+        std::condition_variable cv;
+        const size_t limit;
+        size_t used = 0;
+        size_t waiters = 0;
+    };
+
+    // Called before publishing the Jetty. Admit against SQ and shared CQ atomically.
+    void Configure(size_t wrLimit, std::shared_ptr<Pool> shared)
+    {
+        limit_ = wrLimit;
+        shared_ = std::move(shared);
+    }
+
     bool TryTake(size_t count)
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (closed_ || count > LIMIT - used_) {
+        auto &pool = Shared();
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        if (closed_ || !Fits(pool, count)) {
             return false;
         }
         used_ += count;
+        pool.used += count;
         return true;
     }
 
     bool WaitForRetry(size_t count, int64_t ms)
     {
-        std::unique_lock<std::mutex> lock(mutex_);
-        ++waiters_;
-        bool ok = ms > 0 && cv_.wait_for(lock, std::chrono::milliseconds(ms),
-                                        [&] { return closed_ || count <= LIMIT - used_; });
-        --waiters_;
+        auto &pool = Shared();
+        std::unique_lock<std::mutex> lock(pool.mutex);
+        ++pool.waiters;
+        bool ok = ms > 0 && pool.cv.wait_for(lock, std::chrono::milliseconds(ms),
+                                            [&] { return closed_ || Fits(pool, count); });
+        --pool.waiters;
         return ok;
     }
 
     void Close()
     {
+        auto &pool = Shared();
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard<std::mutex> lock(pool.mutex);
             closed_ = true;
         }
-        cv_.notify_all();
+        pool.cv.notify_all();
     }
 
     void Release(size_t count)
     {
-        std::unique_lock<std::mutex> lock(mutex_);
+        auto &pool = Shared();
+        std::unique_lock<std::mutex> lock(pool.mutex);
         used_ -= count;
-        if (waiters_) {
+        pool.used -= count;
+        if (pool.waiters) {
             lock.unlock();
-            cv_.notify_all();
+            pool.cv.notify_all();
         }
     }
 
 private:
-    std::mutex mutex_;
-    std::condition_variable cv_;
+    Pool &Shared() { return shared_ ? *shared_ : local_; }
+    bool Fits(const Pool &pool, size_t count) const
+    {
+        return count <= limit_ - used_ && count <= pool.limit - pool.used;
+    }
+
+    Pool local_{ LIMIT };
+    std::shared_ptr<Pool> shared_;
+    size_t limit_ = LIMIT;
     size_t used_ = 0;
-    size_t waiters_ = 0;
     bool closed_ = false;
 };
 
@@ -407,7 +444,7 @@ size_t Accepted(const Wr *first, size_t count, const Wr *bad, bool success)
 // Keep at most depth chains per rail. A failed post can still own a prefix of its chain.
 template <typename Result, typename Post, typename Wait>
 Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, size_t chain = CHAIN,
-               size_t depth = 1, bool refill = true)
+               size_t depth = 1, bool refill = true, bool (*ready)(const Submitted &) = nullptr)
 {
     Result result;
     chain = std::clamp(chain, size_t{ 1 }, CHAIN);
@@ -422,37 +459,63 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         size_t rail;
         Submitted work;
     };
-    std::array<Flight, MAX_PACKED_RAILS * MAX_PIPELINE> pending;
+    std::array<Flight, MAX_PACKED_RAILS * DEFAULT_PIPELINE> local;
+    size_t capacity = 0;
+    for (const auto &list : plan.rails) {
+        capacity += std::min(depth, (list.size() + chain - 1) / chain);
+    }
+    std::unique_ptr<Flight[]> extra(capacity > local.size() ? new Flight[capacity] : nullptr);
+    auto *pending = extra ? extra.get() : local.data();
+    std::array<uint16_t, MAX_PACKED_RAILS * MAX_PIPELINE> order;
+    for (size_t i = 0; i < capacity; ++i) {
+        order[i] = static_cast<uint16_t>(i);
+    }
+    size_t outstanding = 0;
     std::array<size_t, MAX_PACKED_RAILS> active{};
     size_t first = 0;
     size_t size = 0;
     auto drain = [&] {
-        auto &item = pending[first];
+        if (ready && size > 1 && !ready(pending[order[first]].work)) {
+            for (size_t i = 1; i < size; ++i) {
+                auto &candidate = order[(first + i) % capacity];
+                if (ready(pending[candidate].work)) {
+                    std::swap(order[first], candidate);
+                    ++stats.readyReaps;
+                    break;
+                }
+            }
+        }
+        auto &item = pending[order[first]];
         auto rc = wait(item.rail, item.work, stats.completed);
         if (result.IsOk() && rc.IsError()) {
             result = rc;
         }
+        outstanding -= item.work.count;
         --active[item.rail];
         --size;
-        first = (first + 1) % pending.size();
+        first = (first + 1) % capacity;
     };
     stats.drained = false;
-    for (size_t pos = 0; pos < plan.longest && result.IsOk(); pos += chain) {
-        if ((!refill || depth == 1) && pos % (chain * depth) == 0) {
-            while (size) {
-                drain();
-            }
-        }
+    bool firstWave = true;
+    std::array<size_t, MAX_PACKED_RAILS> next{};
+    while (result.IsOk()) {
+        bool pendingWork = false;
+        bool progress = false;
         for (size_t rail = 0; rail < plan.rails.size() && result.IsOk(); ++rail) {
             const auto &list = plan.rails[rail];
+            auto &pos = next[rail];
             if (pos >= list.size()) {
+                continue;
+            }
+            pendingWork = true;
+            if (ready && active[rail] >= depth) {
                 continue;
             }
             while (active[rail] >= depth && result.IsOk()) {
                 drain();
             }
             while (result.IsOk()) {
-                auto &item = pending[(first + size) % pending.size()];
+                auto &item = pending[order[(first + size) % capacity]];
                 item.rail = rail;
                 auto &out = item.work;
                 out = Submitted{};
@@ -460,6 +523,9 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                 auto rc = post(rail, list.data() + pos, std::min(chain, list.size() - pos), out);
                 if (out.blockedCredits && !out.count) {
                     ++stats.creditStalls;
+                    if (size && ready) {
+                        break;
+                    }
                     if (size) {
                         drain();
                     }
@@ -469,6 +535,8 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                 if (out.count) {
                     ++active[rail];
                     ++size;
+                    outstanding += out.count;
+                    stats.peakOutstandingWrs = std::max<uint64_t>(stats.peakOutstandingWrs, outstanding);
                     stats.peakChains = std::max<uint64_t>(stats.peakChains, size);
                     if (pos == 0) {
                         firstWaveWr = std::max(firstWaveWr, out.count);
@@ -480,12 +548,26 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                     stats.railBytes[rail] += out.bytes;
                     stats.bytes += out.bytes;
                 }
+                pos += chain;
+                progress = true;
                 break;
             }
         }
+        if (!pendingWork) {
+            break;
+        }
         // The first actual post already paid for source ordering and scatter packing.
-        if (pos == 0 && plan.activeReads) {
+        if (firstWave && plan.activeReads) {
             depth = result.IsOk() ? plan.SelectDepth(chain, ceiling, firstWaveWr) : 1;
+        }
+        firstWave = false;
+        if (!progress && size) {
+            drain();
+        }
+        if ((!refill || (depth == 1 && !ready)) && *std::max_element(active.begin(), active.end()) >= depth) {
+            while (size) {
+                drain();
+            }
         }
     }
     stats.selectedDepth = depth;

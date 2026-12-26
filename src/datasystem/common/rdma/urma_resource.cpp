@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <sstream>
 #include <utility>
 
@@ -39,6 +40,7 @@
 #include "datasystem/common/util/format.h"
 #include "datasystem/common/util/raii.h"
 #include "datasystem/common/util/status_helper.h"
+#include "datasystem/common/rdma/packed_rails.h"
 #include "datasystem/common/rdma/urma_dlopen_util.h"
 #include "datasystem/utils/status.h"
 
@@ -86,7 +88,7 @@ Status UrmaContext::Create(urma_device_t *device, uint32_t eidIndex, std::unique
 Status UrmaContext::ChangeBondingBalanceMode() const
 {
 #ifdef BONDP_USER_CTL_BONDING
-    LOG(INFO) << "Try change binding mode balance";
+    LOG(INFO) << "Try changing URMA bonding mode to BALANCE at PORT level";
     CHECK_FAIL_RETURN_STATUS(raw_ != nullptr, K_INVALID, "URMA context is null");
 
     bondp_set_bonding_mode_in_t mode{ .bonding_mode = BONDP_BONDING_MODE_BALANCE,
@@ -101,6 +103,9 @@ Status UrmaContext::ChangeBondingBalanceMode() const
     if (ret != URMA_SUCCESS) {
         RETURN_STATUS(K_URMA_ERROR, FormatString("Failed to set bonding balance mode, ret = %d", ret));
     }
+    LOG(INFO) << "[URMA_RAILS] bonding BALANCE/PORT accepted by provider";
+#else
+    LOG(WARNING) << "[URMA_RAILS] compiled without BONDP_USER_CTL_BONDING, provider defaults apply";
 #endif
     return Status::OK();
 }
@@ -262,7 +267,7 @@ Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::share
     }
 
     urma_jfs_cfg_t jfsConfig{};
-    jfsConfig.depth = isSendJetty ? JETTY_SIZE : RECV_JETTY_JFS_DEPTH;
+    jfsConfig.depth = isSendJetty ? resource.sendDepth_ : RECV_JETTY_JFS_DEPTH;
     jfsConfig.trans_mode = URMA_TM_RM;
     jfsConfig.priority = resource.GetJfsPriority();
     const auto maxSge = 13;
@@ -289,6 +294,14 @@ Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::share
                                                       "suggest: %s",
                                                       errno, URMA_ERROR_SUGGEST));
     jetty = std::make_shared<UrmaJetty>(raw, sharedJfr, &resource);
+    if (isSendJetty && resource.nativeJfcCredits_) {
+        const auto depth = std::min(jfsConfig.depth, raw->jetty_cfg.jfs_cfg.depth);
+        CHECK_FAIL_RETURN_STATUS(depth >= JETTY_SIZE, K_URMA_ERROR, "Provider returned insufficient JFS depth");
+        const auto limit = depth * 3 / 4;
+        jetty->nativeReadCredits_.Configure(limit, resource.nativeJfcCredits_);
+        LOG(INFO) << "[URMA_RAILS] send_jetty=" << jetty->GetJettyId() << " jfs_depth=" << depth
+                  << " native_read_limit=" << limit;
+    }
     LOG(INFO) << "urma create jetty id " << jetty->GetJettyId() << " success. jetty count: " << counter_.load();
     return Status::OK();
 }
@@ -578,6 +591,18 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
     RETURN_IF_NOT_OK(UrmaJfce::Create(context_->Raw(), jfce_));
     RETURN_IF_NOT_OK(UrmaJfc::Create(context_->Raw(), urmaDeviceAttribute_, jfc_,
                                      FLAGS_urma_event_mode ? jfce_->Raw() : nullptr));
+    const auto &cap = urmaDeviceAttribute_.dev_cap;
+    const auto actualJfc = std::min(cap.max_jfc_depth, jfc_->Raw()->jfc_cfg.depth);
+    const auto *requested = std::getenv("DS_NATIVE_READ_JFS_DEPTH");
+    LOG(INFO) << "[URMA_RAILS] max_jfs_depth=" << cap.max_jfs_depth << " max_jfc_depth=" << cap.max_jfc_depth
+              << " jfc_depth=" << actualJfc << " requested_jfs_depth=" << (requested ? requested : "default");
+    CHECK_FAIL_RETURN_STATUS(ParseNativeJfsDepth(requested ? requested : "", cap.max_jfs_depth, actualJfc, sendDepth_),
+                             K_INVALID, "DS_NATIVE_READ_JFS_DEPTH must be a power of two in [256,65536] within JFS/JFC limits");
+    if (sendDepth_ > JETTY_SIZE) {
+        const auto sharedLimit = static_cast<size_t>(actualJfc) * 3 / 4;
+        nativeJfcCredits_ = std::make_shared<urma_read::ReadCredits::Pool>(sharedLimit);
+        LOG(INFO) << "[URMA_RAILS] shared_native_read_limit=" << sharedLimit;
+    }
     if (FLAGS_urma_event_mode) {
         RETURN_IF_NOT_OK(jfc_->Rearm());
     }
@@ -684,6 +709,8 @@ void UrmaResource::Clear()
     device_ = nullptr;
     isBonding_ = false;
     jettyPriority_ = 0;
+    nativeJfcCredits_.reset();
+    sendDepth_ = JETTY_SIZE;
     jfc_.reset();
     jfce_.reset();
     context_.reset();

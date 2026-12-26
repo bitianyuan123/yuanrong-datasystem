@@ -169,7 +169,12 @@ struct BatchTrace {
         postCallNs += chain.postEnd - chain.postBegin;
         pollToNotifyNs += chain.notify - chain.poll.end;
         if (chain.postEnd < chain.poll.begin && intervals.count < intervals.values.size()) {
-            intervals.values[intervals.count++] = { chain.postEnd, chain.poll.begin };
+            auto i = intervals.count++;
+            while (i && intervals.values[i - 1].postEnd > chain.postEnd) {
+                intervals.values[i] = intervals.values[i - 1];
+                --i;
+            }
+            intervals.values[i] = { chain.postEnd, chain.poll.begin };
         }
         if (chain.poll.end > chain.postEnd) {
             postToPollNs += chain.poll.end - chain.postEnd;

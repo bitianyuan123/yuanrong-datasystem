@@ -318,7 +318,7 @@
 ### Concurrent native reads
 
 - Independent calls on one KVClient can overlap only after every physical key in that call has a
-  binding. `DS_NATIVE_READ_CONCURRENCY` is read once per process (1 by default, 2, 4, or 8).
+  binding. `DS_NATIVE_READ_CONCURRENCY` is read once per process (1 through 8, default 1).
   Client and proxy Worker must both support parallel admission. Session counters distinguish
   hot_batches, peak_inflight, queue_waits and queue_wait_ns. A peak counts admissions, not CQEs.
 - With a native reader, `HISPARSE_NATIVE_READ_SHARD_BYTES` defaults to zero. A positive threshold

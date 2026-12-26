@@ -796,6 +796,9 @@ private:
     const urma_token_t urmaToken_ = { 0xACFE };  // default token
     uint8_t jfsPriority_ = 0;
     uint8_t jettyPriority_ = 0;
+    friend class UrmaJetty;
+    uint32_t sendDepth_ = 256;
+    std::shared_ptr<urma_read::ReadCredits::Pool> nativeJfcCredits_;
     bool packedSecondary_ = false;
     bool isBonding_ = false;
     urma_device_t *device_ = nullptr;

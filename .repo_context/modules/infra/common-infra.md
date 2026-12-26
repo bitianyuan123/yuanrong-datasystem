@@ -135,18 +135,26 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     actual route usage. The wire `event_mode_mask` and session `event_mode_3_batches` identify the configured
     issuer. A single WR or disabled grouped waits use normal events even with mode 3 configured.
   - Native READ uses one CQ poller per rail. In event mode the poller rearms before draining and dispatches each
-    batch immediately. `common/rdma/native_read_plan.h` limits each rail to `DS_NATIVE_READ_PIPELINE` chains.
+    batch immediately. `common/rdma/native_read_plan.h` limits each rail to `DS_NATIVE_READ_PIPELINE` chains (1 through 64).
     With depth above one, `DS_NATIVE_READ_REFILL=1` (default) replenishes a free slot without a whole-wave
     barrier. Set it to `0` before process start for comparison. Errors stop new posts and drain accepted prefixes.
     Multi-rail starts rotate across threads. A single rail bypasses the rotation counter.
+  - `DS_NATIVE_READ_READY_FIRST=1` with grouped waits and refill can reclaim ready chains out of order.
+    Every WR still requires its own completion. `peak_outstanding_wrs` includes completed but unreaped WRs.
+    Explicit rails use `DS_HISPARSE_UDMA_RAILS` for Workers and `DS_HISPARSE_CLIENT_UDMA_RAILS` for Clients.
+    Leave both unset for the native bonding device. Logical rail bytes do not prove physical port distribution.
+  - `DS_NATIVE_READ_RPC_WRITE_MIN_RUNS` on the proxy defaults to 0. A positive threshold routes compact
+    destinations with enough separate source runs to the versioned packed WRITE protocol before posting.
+    Validate B generation and completion, then publish A's original shared window. Never retry a partial DMA.
   - `DS_NATIVE_READ_AUTO=1` uses the payload and stripe threshold to size rail fanout and preserves short
     range boundaries when possible. After the first posts it caps per-rail depth by the remaining chain demand,
     packed WR counts and simultaneously active AUTO calls in this process. The relaxed caller counter does not
     grant WR credits. The pipeline setting is then a ceiling (default 4). Fixed mode remains the default
     with depth 1. Configure the issuing client or proxy worker before its first READ. Peak chains count
     posted chains awaiting reclamation across rails, including completions not yet observed by the caller.
-  - B089 has one shared send Jetty per peer. Native READ reserves at most 192 of its 256 WRs after SGE
-    coalescing. On pressure, callers drain their own oldest chain before waiting outside map locks.
+  - B089 has one shared send Jetty per peer. Native READ defaults to 192 credits on a 256-entry send queue.
+    An explicit `DS_NATIVE_READ_JFS_DEPTH` above 256 must fit the provider and JFC. Native READ then uses
+    at most 75% of each send queue and 75% of the shared JFC. This option changes every send Jetty in the process. On pressure, callers drain their own oldest chain before waiting outside map locks.
     Unconfirmed completions keep their credits until Jetty replacement. Check sampled
     `URMA_NATIVE_READ_PRESSURE` logs and `tests/ut/common/rdma/native_read_plan_test.cpp`.
   - `rdma` always builds fast-transport wrapper pieces and conditionally adds URMA and RDMA implementations.

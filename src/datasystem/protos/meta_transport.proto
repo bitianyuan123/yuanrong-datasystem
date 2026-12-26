@@ -67,7 +67,7 @@ message UrmaHandshakeReqPb {
     repeated UrmaImportSegmentPb seg_infos = 6;
     string client_id = 7;
     string client_entity_id = 8;
-    // Additional physical contexts, in configured order. Worker handshakes only, one level deep.
+    // Additional physical contexts, in configured order. One level deep, same peer identity.
     repeated UrmaHandshakeReqPb packed_rails = 40;
 }
 

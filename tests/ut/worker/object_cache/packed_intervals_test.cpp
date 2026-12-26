@@ -29,6 +29,7 @@
 #include <gtest/gtest.h>
 
 #include "datasystem/common/util/raii.h"
+#include "datasystem/protos/meta_transport.pb.h"
 
 namespace datasystem {
 namespace test {
@@ -46,6 +47,66 @@ TEST(PackedIntervalsTest, AbsentLocalObjectsUseNoErrorAndNeverReserveASlot)
     EXPECT_EQ(held, byGet);
     byGet.reset();
     EXPECT_EQ(table.Get("remote", byGet).GetCode(), K_NOT_FOUND);
+}
+
+TEST(PackedIntervalsTest, PackedClientUsesOneIdentityAcrossAllDevices)
+{
+    UrmaHandshakeReqPb client;
+    client.set_client_id("client");
+    client.set_client_entity_id("registered-entity");
+    client.set_urma_instance_id("instance");
+    client.set_eid("a");
+    client.add_jfr_ids(1);
+    auto copy = client;
+    copy.set_eid("b");
+    client.add_packed_rails()->CopyFrom(copy);
+    ASSERT_TRUE(ValidPackedPeers(client, 2, true));
+    EXPECT_FALSE(ValidPackedPeers(client, 2));
+    EXPECT_FALSE(ValidPackedPeers(client, 1, true));
+    auto *second = client.mutable_packed_rails(0);
+    second->set_client_id("other-client");
+    EXPECT_FALSE(ValidPackedPeers(client, 2, true));
+    second->CopyFrom(copy);
+    second->set_client_entity_id("other-entity");
+    EXPECT_FALSE(ValidPackedPeers(client, 2, true));
+    second->CopyFrom(copy);
+    second->set_urma_instance_id("stale");
+    EXPECT_FALSE(ValidPackedPeers(client, 2, true));
+    second->CopyFrom(copy);
+    second->set_eid("a");
+    EXPECT_FALSE(ValidPackedPeers(client, 2, true));
+    second->CopyFrom(copy);
+    second->add_packed_rails()->CopyFrom(copy);
+    EXPECT_FALSE(ValidPackedPeers(client, 2, true));
+    second->CopyFrom(copy);
+    second->clear_client_entity_id();
+    client.clear_client_entity_id();
+    EXPECT_FALSE(ValidPackedPeers(client, 2, true));
+    client.clear_client_id();
+    second->clear_client_id();
+    EXPECT_FALSE(ValidPackedPeers(client, 2, true));
+    client.mutable_address()->set_host("worker");
+    client.mutable_address()->set_port(42);
+    second->mutable_address()->CopyFrom(client.address());
+    EXPECT_TRUE(ValidPackedPeers(client, 2));
+    second->mutable_address()->set_port(43);
+    EXPECT_FALSE(ValidPackedPeers(client, 2));
+}
+
+TEST(PackedIntervalsTest, ExplicitSendDepthMustFitBothQueues)
+{
+    uint32_t depth = 0;
+    ASSERT_TRUE(ParseNativeJfsDepth("", 0, 0, depth));
+    EXPECT_EQ(depth, 256u);
+    ASSERT_TRUE(ParseNativeJfsDepth("1024", 2048, 1024, depth));
+    EXPECT_EQ(depth, 1024u);
+    ASSERT_TRUE(ParseNativeJfsDepth("65536", 65536, 65536, depth));
+    EXPECT_EQ(depth, 65536u);
+    EXPECT_FALSE(ParseNativeJfsDepth("65536", 32768, 65536, depth));
+    EXPECT_FALSE(ParseNativeJfsDepth("65536", 65536, 32768, depth));
+    for (const auto *value : { "0", "128", "300", "1024K", "-1", "131072", "4294967296" }) {
+        EXPECT_FALSE(ParseNativeJfsDepth(value, UINT32_MAX, UINT32_MAX, depth));
+    }
 }
 
 TEST(PackedIntervalsTest, DeviceSelectionRequiresNamedDistinctPhysicalPorts)
