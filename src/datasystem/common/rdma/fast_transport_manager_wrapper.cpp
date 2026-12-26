@@ -401,6 +401,14 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     static const auto depth = GetUint32FromEnv("DS_NATIVE_READ_PIPELINE", adaptive ? urma_read::DEFAULT_PIPELINE : 1);
     static const auto jetties = GetUint32FromEnv("DS_NATIVE_READ_JETTIES", 0);
     static const auto submitters = GetUint32FromEnv("DS_NATIVE_READ_SUBMITTERS", 1);
+    static const auto alignRows = GetUint32FromEnv("DS_NATIVE_READ_ALIGN_ROWS", 0);
+    static const auto wrBudget = GetUint32FromEnv("DS_NATIVE_READ_WR_BUDGET", 0);
+    CHECK_FAIL_RETURN_STATUS(alignRows <= 1 && wrBudget <= MAX_PACKED_RAILS * urma_read::MAX_PIPELINE * urma_read::CHAIN,
+                             K_INVALID, "Invalid READ row alignment or per-call WR budget");
+    static const auto postBurst = GetUint32FromEnv("DS_NATIVE_READ_POST_BURST", 1);
+    CHECK_FAIL_RETURN_STATUS(postBurst && postBurst <= urma_read::MAX_POST_BURST
+                                 && (postBurst == 1 || submitters > 1),
+                             K_INVALID, "Native post burst requires parallel submitters and 1..8 chains");
     static const auto crossRail = GetUint32FromEnv("DS_NATIVE_READ_RAIL_PARALLEL", 0);
     CHECK_FAIL_RETURN_STATUS(crossRail <= 1 && (!crossRail || (count > 1 && jetties)), K_INVALID,
                              "Parallel rails require explicit devices and Jetty configuration");
@@ -435,13 +443,17 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     urma_read::ReadPressure pressure(adaptive || (jetties > 1 && jettyAuto));
     urma_read::Plan plan;
     CHECK_FAIL_RETURN_STATUS(urma_read::Build(spans, destination, capacity, static_cast<uint32_t>(limit), count,
-                                               nextRail.Next(count), plan, threshold, adaptive ? pressure.Active() : 0, c4Planes),
+                                               nextRail.Next(count), plan, threshold, adaptive ? pressure.Active() : 0,
+                                               c4Planes, alignRows != 0),
                              K_INVALID, "Invalid native READ ranges or mixed peer instances");
+    const size_t boundedDepth = plan.BoundedDepth(chain, depth, wrBudget);
+    CHECK_FAIL_RETURN_STATUS(boundedDepth, K_INVALID, "WR budget must cover one chain per active rail");
     plan.submitters = submitters;
     plan.parallelRails = crossRail;
+    plan.postBurst = postBurst;
     if (jetties) {
         static urma_read::RailCursor nextQueue;
-        plan.Schedule(jetties, chain, depth, jettyAuto ? pressure.Active() : 1, jettyAuto ? runTarget : 0,
+        plan.Schedule(jetties, chain, boundedDepth, jettyAuto ? pressure.Active() : 1, jettyAuto ? runTarget : 0,
                       jettyAuto ? byteTarget : 0, nextQueue.Next(jetties));
     }
     // A missing import must be detected before posting any other chain. Only zero-WR failures can refresh.
@@ -498,8 +510,9 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
             return manager.PackedRail(task.rail).PostNativeReads(endpoint, task.pieces, task.count, *task.out, task.posts);
         });
     };
-    auto rc = urma_read::Execute<Status>(plan, stats, post, wait, chain, depth, refill != 0,
+    auto rc = urma_read::Execute<Status>(plan, stats, post, wait, chain, boundedDepth, refill != 0,
                                          readyFirst ? +ready : nullptr, parallel);
+    stats.pipelineCap = depth;
     RETURN_IF_NOT_OK(rc);
     CHECK_FAIL_RETURN_STATUS(stats.wrs && stats.drained, K_URMA_ERROR, "Native READ completion mismatch");
 #ifdef __aarch64__

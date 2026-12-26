@@ -82,6 +82,55 @@ NativeReadStats RunReadPlan(const Plan &plan, size_t ceiling = DEFAULT_PIPELINE,
     return stats;
 }
 
+TEST(NativeReadPlan, AlignUniformSpansAcrossFourRailsWithinOneWrBudget)
+{
+    std::vector<Span> rows;
+    for (size_t i = 0; i < 745; ++i) {
+        rows.push_back({ {}, i * 1024, 584 });
+    }
+    Plan plan;
+    ASSERT_TRUE(Build(rows, 90000, rows.size() * 584, 4096, 4, 3, plan, 16384, 0, false, true));
+    EXPECT_EQ(plan.fanout, 4u);
+    EXPECT_EQ(plan.BoundedDepth(32, 16, 0), 16u);
+    EXPECT_EQ(plan.BoundedDepth(32, 16, 512), 4u);
+    EXPECT_EQ(plan.BoundedDepth(32, 16, 127), 0u);
+    EXPECT_EQ(plan.BoundedDepth(32, 16, 8192), 16u);
+    size_t i = 0;
+    for (size_t r : { 3u, 0u, 1u, 2u }) {
+        EXPECT_EQ(plan.rails[r].size(), r == 3 ? 187u : 186u);
+        for (const auto &piece : plan.rails[r]) {
+            EXPECT_EQ(piece.destination, 90000 + i * 584);
+            EXPECT_EQ(piece.source, 1032 + i * 1024);
+            EXPECT_EQ(piece.size, 584u);
+            ++i;
+        }
+    }
+    EXPECT_EQ(i, rows.size());
+    auto stats = RunReadPlan(plan, plan.BoundedDepth(CHAIN, 16, 512));
+    EXPECT_EQ(stats.wrs, rows.size());
+    EXPECT_LE(stats.peakOutstandingWrs, 512u);
+    rows[0].length = 576;
+    Plan mixed;
+    ASSERT_TRUE(Build(rows, 90000, rows.size() * 584, 4096, 4, 3, mixed, 16384, 0, false, true));
+    EXPECT_EQ(RunReadPlan(mixed).bytes, rows.size() * 584 - 8);
+}
+
+TEST(NativeReadPlan, PortEidOptInRequiresUniquePairs)
+{
+    std::vector<PackedDevice> devices;
+    const char *four = "udma0:5,udma0:7,udma1:5,udma1:8";
+    ASSERT_FALSE(ParsePackedDevices(four, devices));
+    ASSERT_TRUE(ParsePackedDevices(four, devices, true));
+    ASSERT_EQ(devices.size(), 4U);
+    EXPECT_EQ(devices[1].eid, 7);
+    EXPECT_EQ(devices[3].name, "udma1");
+    for (const char *bad : { "udma0:5,udma0:05", "udma0:5,udma0:6,udma0:5", "udma1:-1", "bonding_dev_0:1",
+                             "udma0:1,udma0:2,udma0:3,udma0:4,udma0:5" }) {
+        EXPECT_FALSE(ParsePackedDevices(bad, devices, true));
+        EXPECT_EQ(devices.size(), 4U);
+    }
+}
+
 TEST(NativeReadPlan, AutoUsesCompactedMissCountAndActualPayload)
 {
     for (size_t chains = 1; chains <= DEFAULT_PIPELINE; ++chains) {

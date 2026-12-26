@@ -78,6 +78,7 @@ constexpr size_t CHAIN = 32;
 static_assert(CHAIN == ROUTE_WIDTH);
 constexpr size_t DEFAULT_PIPELINE = 4;
 constexpr size_t MAX_PIPELINE = 64;
+constexpr size_t MAX_POST_BURST = 8;
 constexpr size_t MAX_DST_SGE = 6;
 static_assert(CHAIN <= 32, "completion mask has 32 slots");
 constexpr size_t MAX_WR = 65536;
@@ -267,6 +268,7 @@ struct Plan {
     size_t jettyLimit = 0;
     size_t submitters = 1;
     bool parallelRails = false;
+    size_t postBurst = 1;
     size_t laneBase = 0;
     std::array<size_t, MAX_PACKED_RAILS> lanes{};
     std::array<size_t, MAX_PACKED_RAILS> widths{};
@@ -306,6 +308,11 @@ struct Plan {
             lanes[r] = std::min(target, list.size());
             widths[r] = std::min(chain, list.size() / lanes[r]);
         }
+    }
+
+    size_t BoundedDepth(size_t chain, size_t depth, size_t wrBudget) const
+    {
+        return wrBudget ? std::min(depth, wrBudget / fanout / chain) : depth;
     }
 
     size_t SelectDepth(size_t chain, size_t ceiling, size_t firstWaveWr) const
@@ -381,7 +388,7 @@ bool BuildC4Planes(const std::vector<Span> &spans, uint64_t destination, uint32_
 template <class Span>
 bool Build(const std::vector<Span> &spans, uint64_t destination, uint64_t capacity, uint32_t limit,
            size_t count, size_t start, Plan &plan, uint64_t threshold = STRIPE_THRESHOLD, size_t activeReads = 0,
-           bool c4Planes = false)
+           bool c4Planes = false, bool alignRows = false)
 {
     if (spans.empty() || plan.longest || !count || count > MAX_PACKED_RAILS
         || !destination || capacity > UINT64_MAX - destination || !limit || spans.front().instanceId.empty()) {
@@ -389,7 +396,9 @@ bool Build(const std::vector<Span> &spans, uint64_t destination, uint64_t capaci
     }
     const auto &peer = spans.front().remote.request_address();
     uint64_t total = 0;
+    bool uniform = alignRows && !c4Planes && spans.front().length <= limit;
     for (const auto &span : spans) {
+        uniform &= span.length == spans.front().length;
         const auto &remote = span.remote;
         if (!span.length || span.length > capacity - total || span.instanceId != spans.front().instanceId
             || !remote.seg_va() || !remote.client_id().empty() || remote.request_address().host() != peer.host()
@@ -417,6 +426,23 @@ bool Build(const std::vector<Span> &spans, uint64_t destination, uint64_t capaci
         return total == capacity && BuildC4Planes(spans, destination, limit, start, stripe, plan);
     }
     uint64_t current = 0;
+    if (uniform && active > 1 && spans.size() >= active && spans.size() <= MAX_WR * active) {
+        size_t i = 0;
+        for (size_t r = 0; r < active; ++r) {
+            const size_t end = i + spans.size() / active + (r < spans.size() % active);
+            const size_t rail = (start + r) % count;
+            for (; i < end; ++i) {
+                const auto &span = spans[i];
+                const auto base = span.remote.seg_va();
+                const auto source = base + span.remote.seg_data_offset() + span.offset;
+                if (!plan.Add(rail, base, source, destination + current, span.length, limit)) {
+                    return false;
+                }
+                current += span.length;
+            }
+        }
+        return true;
+    }
     for (const auto &span : spans) {
         uint64_t left = span.length;
         auto base = span.remote.seg_va();
@@ -455,7 +481,7 @@ size_t Accepted(const Wr *first, size_t count, const Wr *bad, bool success)
 template <typename Result>
 struct PostTask {
     size_t rail = 0;
-    Submitted *out;
+    Submitted *out = nullptr;
     const Piece *pieces;
     size_t count;
     Result result;
@@ -463,6 +489,8 @@ struct PostTask {
     uint64_t cpuNs = 0;
     uint64_t enter = 0;
     uint64_t leave = 0;
+    PostTask *next = nullptr;
+    bool skipped = false;
 };
 
 // Keep at most depth chains per rail. A failed post can still own a prefix of its chain.
@@ -579,12 +607,21 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
     };
     std::array<size_t, MAX_PACKED_RAILS> next{};
     size_t cursor = 0;
+    const size_t burst = std::clamp(plan.postBurst, size_t{ 1 }, MAX_POST_BURST);
+    static_assert(MAX_READ_JETTIES * MAX_POST_BURST <= 64);
+    std::unique_ptr<PostTask<Result>[]> scratch;
+    if constexpr (!std::is_same_v<Parallel, std::nullptr_t>) {
+        if (burst > 1 && plan.submitters > 1) {
+            scratch = std::make_unique<PostTask<Result>[]>(std::min(capacity, burst * MAX_READ_JETTIES));
+        }
+    }
     while (result.IsOk()) {
         bool pendingWork = false;
         bool progress = false;
         if constexpr (!std::is_same_v<Parallel, std::nullptr_t>) {
             if (plan.parallelRails && plan.fanout > 1 && plan.submitters > 1) {
-                std::array<PostTask<Result>, MAX_PACKED_RAILS> tasks;
+                std::array<PostTask<Result>, MAX_PACKED_RAILS> localTasks;
+                auto *tasks = scratch ? scratch.get() : localTasks.data();
                 size_t n = 0;
                 const auto begin = first + size;
                 for (size_t i = 0; i < plan.rails.size() && n < plan.submitters; ++i) {
@@ -593,6 +630,9 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                         continue;
                     }
                     auto &task = tasks[n];
+                    if (scratch) {
+                        task = {};
+                    }
                     task.rail = r;
                     task.out = &prepare(r, (begin + n) % capacity, next[r], true);
                     task.pieces = plan.rails[r].data() + next[r];
@@ -600,14 +640,38 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                     ++n;
                 }
                 if (n > 1) {
-                    parallel(tasks[0].rail, tasks.data(), n);
+                    size_t slots = n;
+                    // Each poster owns a sequence on one rail. It never waits for credits in the arena.
+                    if (scratch && !(firstWave && plan.activeReads)) {
+                        for (size_t i = 0; i < n; ++i) {
+                            auto *tail = tasks + i;
+                            const size_t r = tail->rail;
+                            const auto &pieces = plan.rails[r];
+                            const auto room = std::min(burst, std::min(depth, maximum[r]) - active[r]);
+                            for (size_t j = 1; j < room && next[r] + j * widths[r] < pieces.size(); ++j) {
+                                const auto offset = next[r] + j * widths[r];
+                                tail->next = tasks + slots;
+                                tail = tail->next;
+                                *tail = {};
+                                tail->rail = r;
+                                tail->out = &prepare(r, (begin + slots) % capacity, offset, true);
+                                tail->pieces = pieces.data() + offset;
+                                tail->count = std::min(widths[r], pieces.size() - offset);
+                                ++slots;
+                            }
+                        }
+                    }
+                    parallel(tasks[0].rail, tasks, n);
                     cursor = (tasks[n - 1].rail + 1) % plan.rails.size();
                     ++stats.parallelGroups;
-                    for (size_t i = 0; i < n; ++i) {
+                    for (size_t i = 0; i < slots; ++i) {
                         auto &task = tasks[i];
                         auto &out = *task.out;
                         stats.posts += task.posts;
                         stats.parallelPosts += task.posts;
+                        if (task.skipped) {
+                            continue;
+                        }
                         if (out.blockedCredits && !out.count) {
                             ++stats.creditStalls;
                             continue;
@@ -647,23 +711,35 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
             }
             const auto width = widths[rail];
             size_t slots = 1;
-            unsigned retry = 1;
+            uint64_t retry = 1;
             if constexpr (!std::is_same_v<Parallel, std::nullptr_t>) {
                 if (plan.submitters > 1 && plan.lanes[rail] > 1) {
                     slots = std::min({ plan.submitters, plan.lanes[rail], railDepth - active[rail],
                                        (list.size() - pos + width - 1) / width, MAX_READ_JETTIES });
                 }
                 if (slots > 1) {
-                    std::array<PostTask<Result>, MAX_READ_JETTIES> tasks;
+                    std::array<PostTask<Result>, MAX_READ_JETTIES> localTasks;
+                    auto *tasks = scratch ? scratch.get() : localTasks.data();
+                    const size_t posters = slots;
+                    if (scratch && !(firstWave && plan.activeReads)) {
+                        slots = std::min({ posters * burst, railDepth - active[rail],
+                                           (list.size() - pos + width - 1) / width });
+                    }
                     const auto begin = first + size;
                     for (size_t i = 0; i < slots; ++i) {
                         const auto offset = pos + i * width;
+                        if (scratch) {
+                            tasks[i] = {};
+                            if (i >= posters) {
+                                tasks[i - posters].next = tasks + i;
+                            }
+                        }
                         tasks[i].rail = rail;
                         tasks[i].out = &prepare(rail, (begin + i) % capacity, offset, true);
                         tasks[i].pieces = list.data() + offset;
                         tasks[i].count = std::min(width, list.size() - offset);
                     }
-                    parallel(rail, tasks.data(), slots);
+                    parallel(rail, tasks, posters);
                     ++stats.parallelGroups;
                     retry = 0;
                     // Compact accepted slots before retrying holes. Even a failed post may own a prefix.
@@ -672,9 +748,9 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                         auto &out = *task.out;
                         stats.posts += task.posts;
                         stats.parallelPosts += task.posts;
-                        if (out.blockedCredits && !out.count) {
-                            ++stats.creditStalls;
-                            retry |= 1U << i;
+                        if (task.skipped || (out.blockedCredits && !out.count)) {
+                            stats.creditStalls += !task.skipped;
+                            retry |= uint64_t{ 1 } << i;
                             continue;
                         }
                         if (result.IsOk() && task.result.IsError()) {
@@ -689,7 +765,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
             }
             // Retry only zero-WR stalls. The calling thread owns all drain and timeout decisions.
             for (size_t i = 0; retry && result.IsOk() && i < slots; ++i) {
-                if (!(retry & (1U << i))) {
+                if (!(retry & (uint64_t{ 1 } << i))) {
                     continue;
                 }
                 const auto offset = pos + i * width;
@@ -701,7 +777,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                         if (out.count) {
                             track(rail, out, offset);
                         }
-                        retry &= ~(1U << i);
+                        retry &= ~(uint64_t{ 1 } << i);
                         break;
                     }
                     ++stats.creditStalls;
@@ -732,7 +808,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         if (!progress && size) {
             drain();
             if (ready && plan.submitters > 1) {
-                for (size_t i = 1; i < plan.submitters && size && result.IsOk(); ++i) {
+                for (size_t i = 1; i < plan.submitters * burst && size && result.IsOk(); ++i) {
                     if (!drain(true)) {
                         break;
                     }
