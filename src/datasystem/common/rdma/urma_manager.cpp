@@ -217,7 +217,7 @@ Status UrmaManager::GetUrmaDeviceName(std::string &urmaDeviceName, int &eidIndex
     urmaDeviceName = GetStringFromEnv(ENV_UB_DEVICE_NAME.c_str(), DEFAULT_UB_DEVICE_NAME.c_str());
     eidIndex = GetInt32FromEnv(ENV_UB_DEVICE_EID.c_str(), 0);
     if (urmaDeviceName.empty()) {
-        RETURN_STATUS(K_INVALID, "env DS_URMA_DEV_NAME is empty");
+        RETURN_STATUS(K_INVALID, "env DS_UB_DEV_NAME is empty");
     }
     if (!urma_read::PollOptions::Strict()) {
         RETURN_IF_NOT_OK(UrmaGetEffectiveDevice(urmaDeviceName));
@@ -226,7 +226,7 @@ Status UrmaManager::GetUrmaDeviceName(std::string &urmaDeviceName, int &eidIndex
     return Status::OK();
 }
 
-static Status CheckPackedEid(urma_device_t *device, const PackedDevice &spec)
+static Status CheckPackedEid(urma_device_t *device, const PackedDevice &spec, std::string &expected)
 {
     uint32_t count = 0;
     auto *list = ds_urma_get_eid_list(device, &count);
@@ -234,6 +234,7 @@ static Status CheckPackedEid(urma_device_t *device, const PackedDevice &spec)
     Raii release([list] { ds_urma_free_eid_list(list); });
     for (uint32_t i = 0; i < count; ++i) {
         if (list[i].eid_index == static_cast<uint32_t>(spec.eid)) {
+            expected = UrmaManager::EidToStr(list[i].eid);
             LOG(INFO) << "[URMA_RAILS] verified device=" << spec.name << " eid_index=" << spec.eid;
             return Status::OK();
         }
@@ -261,9 +262,15 @@ Status UrmaManager::Init(const HostPort &hostport)
         waitInit_.Set();
     });
     const auto *railEnv = clientMode_ ? "DS_HISPARSE_CLIENT_UDMA_RAILS" : "DS_HISPARSE_UDMA_RAILS";
-    CHECK_FAIL_RETURN_STATUS(ParsePackedDevices(GetStringFromEnv(railEnv, ""), packedDevices_), K_INVALID,
+    std::string expectedEid;
+    uint32_t portEids = 0;
+    CHECK_FAIL_RETURN_STATUS(urma_read::Option(std::getenv("DS_URMA_PORT_EIDS"), 1, portEids)
+                                 && ParsePackedDevices(GetStringFromEnv(railEnv, ""), packedDevices_, portEids != 0)
+                                 && (!portEids || packedDevices_.size() > 1),
+                             K_INVALID,
                              FormatString("%s expects unique physical device:eid_index pairs", railEnv));
-    LOG(INFO) << "[URMA_RAILS] configuration=" << railEnv << " explicit_devices=" << packedDevices_.size();
+    LOG(INFO) << "[URMA_RAILS] configuration=" << railEnv << " explicit_contexts=" << packedDevices_.size()
+              << " port_eids=" << portEids;
     if (packedDevices_.empty() && urma_read::PollOptions::Strict()) {
         const auto *name = std::getenv(ENV_UB_DEVICE_NAME.c_str());
         const auto *eid = std::getenv(ENV_UB_DEVICE_EID.c_str());
@@ -286,7 +293,7 @@ Status UrmaManager::Init(const HostPort &hostport)
     if (!packedDevices_.empty() || urma_read::PollOptions::Strict()) {
         CHECK_FAIL_RETURN_STATUS(urmaDeviceName == reinterpret_cast<const char *>(urmaDevice->name), K_INVALID,
                                  "URMA device name does not match requested device");
-        RETURN_IF_NOT_OK(CheckPackedEid(urmaDevice, PackedDevice{ urmaDeviceName, eidIndex }));
+        RETURN_IF_NOT_OK(CheckPackedEid(urmaDevice, PackedDevice{ urmaDeviceName, eidIndex }, expectedEid));
     }
     if (eidIndex < 0) {
         RETURN_IF_NOT_OK(GetEidIndex(urmaDevice, eidIndex));
@@ -298,6 +305,8 @@ Status UrmaManager::Init(const HostPort &hostport)
     OsXprtPipln::SetIsClientMode(clientMode_);
     RETURN_IF_NOT_OK(urmaResource_->Init(urmaDevice, eidIndex, isBondingDevice));
     RETURN_IF_NOT_OK(InitLocalUrmaInfo(hostport));
+    CHECK_FAIL_RETURN_STATUS(expectedEid.empty() || expectedEid == localUrmaInfo_.eid, K_INVALID,
+                             "Primary URMA context EID differs from requested index");
     CHECK_FAIL_RETURN_STATUS(pollControl_.config.Configure(urmaResource_->IsBonding(), IsEventModeEnabled(),
                                                           0, std::max<size_t>(1, packedDevices_.size())),
                              K_INVALID, "Invalid URMA poll, affinity, completion or bonding configuration");
@@ -357,12 +366,15 @@ Status UrmaManager::InitPackedRails(const HostPort &address)
         RETURN_IF_NOT_OK(UrmaGetDeviceByName(spec.name, device));
         CHECK_FAIL_RETURN_STATUS(spec.name == reinterpret_cast<const char *>(device->name), K_INVALID,
                                  "Secondary rail device name mismatch");
-        RETURN_IF_NOT_OK(CheckPackedEid(device, spec));
+        std::string expectedEid;
+        RETURN_IF_NOT_OK(CheckPackedEid(device, spec, expectedEid));
         rail->pollControl_.index = i;
         CHECK_FAIL_RETURN_STATUS(rail->pollControl_.config.Configure(false, IsEventModeEnabled(), i, packedDevices_.size()),
                                  K_INVALID, "Invalid secondary URMA poll configuration");
         RETURN_IF_NOT_OK(rail->urmaResource_->Init(device, spec.eid, false));
         RETURN_IF_NOT_OK(rail->InitLocalUrmaInfo(address));
+        CHECK_FAIL_RETURN_STATUS(expectedEid == rail->localUrmaInfo_.eid, K_INVALID,
+                                 "Secondary URMA context EID differs from requested index");
         rail->localUrmaInfo_.uniqueInstanceId = localUrmaInfo_.uniqueInstanceId;
         for (uint32_t j = 0; j < PackedRailCount(); ++j) {
             CHECK_FAIL_RETURN_STATUS(PackedRail(j).localUrmaInfo_.eid != rail->localUrmaInfo_.eid,

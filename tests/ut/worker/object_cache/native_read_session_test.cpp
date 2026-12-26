@@ -325,6 +325,92 @@ TEST_F(NativeReadSessionTest, RpcWriteRejectsMissingOrPartialAcknowledgmentBefor
     EXPECT_EQ(session.counters.at("rail_1_bytes"), 74752U);
 }
 
+TEST(NativeReadPostGroup, BoundedPostBurstsDrainOnCreditStallAndPartialFailure)
+{
+    using namespace urma_read;
+    for (size_t rails : { 1u, 4u }) {
+        for (size_t burst : { 1u, 2u, 4u, 8u }) {
+            for (int fault : { 0, 1, 2, 3 }) {
+                Plan plan;
+                plan.parallelRails = rails > 1;
+                plan.fanout = plan.ports = rails;
+                plan.submitters = rails > 1 ? 4 : 8;
+                plan.postBurst = burst;
+                constexpr size_t rows = 273;
+                for (size_t r = 0; r < rails; ++r) {
+                    for (size_t i = 0; i < rows - r; ++i) {
+                        ASSERT_TRUE(plan.Add(r, 4096, 4096 + (r * rows + i) * 16, 32768 + (r * rows + i) * 8, 8, 64));
+                    }
+                }
+                plan.Schedule(rails > 1 ? 1 : 8, 4, 64, 1, 0, 0, 0);
+                NativeReadStats stats;
+                std::atomic<unsigned> stall{ 0 };
+                std::array<std::atomic<unsigned>, rows * 4> accepted{};
+                for (auto &item : accepted) {
+                    item.store(0);
+                }
+                auto submit = [&](size_t r, const Piece *p, size_t n, Submitted &out) {
+                    auto off = (p->destination - 32768) / 8;
+                    EXPECT_EQ(r, off / rows);
+                    const bool hit = off == (rails == 1 ? 156U : 12U);
+                    if (fault == 1 && hit && !stall.fetch_add(1)) {
+                        out.blockedCredits = n;
+                        return Status(K_TRY_AGAIN, "transient credit stall");
+                    }
+                    const bool failed = fault == 2 && hit;
+                    out.count = failed ? 1 : n;
+                    out.bytes = out.count * 8;
+                    out.jettyId = out.lane;
+                    out.keys[0] = off;
+                    for (size_t i = 0; i < out.count; ++i) {
+                        EXPECT_EQ(accepted[off + i].fetch_add(1), 0u);
+                    }
+                    return failed ? Status(K_URMA_ERROR, "partial post") : Status::OK();
+                };
+                auto post = [&](size_t r, const Piece *p, size_t n, Submitted &out) {
+                    ++stats.posts;
+                    return submit(r, p, n, out);
+                };
+                bool grouped = false;
+                auto parallel = [&](size_t, PostTask<Status> *tasks, size_t n) {
+                    grouped |= tasks[0].next != nullptr;
+                    SubmitParallel(tasks, n, plan.submitters, 5000, stats, [&](auto &task) {
+                        task.posts = 1;
+                        return submit(task.rail, task.pieces, task.count, *task.out);
+                    });
+                };
+                size_t drained = 0;
+                auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+                    drained += out.count;
+                    if (fault == 3 && out.keys[0] == 0) {
+                        return Status(K_URMA_WAIT_TIMEOUT, "late CQE");
+                    }
+                    completed += out.count;
+                    return Status::OK();
+                };
+                auto ready = [](const Submitted &out) { return out.keys[0] % 3 != 0; };
+                auto rc = Execute<Status>(plan, stats, post, wait, 4, 64, true, +ready, parallel);
+                EXPECT_EQ(rc.IsOk(), fault <= 1);
+                EXPECT_EQ(stats.drained, fault != 3);
+                EXPECT_EQ(drained, stats.wrs);
+                EXPECT_LE(stats.peakChains, rails * 64);
+                EXPECT_GT(stats.parallelGroups, 0u);
+                EXPECT_LE(stats.peakPosters, plan.submitters);
+                if (!fault && burst > 1) {
+                    EXPECT_TRUE(grouped);
+                }
+                if (fault == 1) {
+                    EXPECT_GT(stats.creditStalls, 0u);
+                }
+                if (fault <= 1) {
+                    EXPECT_EQ(stats.wrs, rails * rows - rails * (rails - 1) / 2);
+                    EXPECT_EQ(stats.bytes, stats.wrs * 8);
+                }
+            }
+        }
+    }
+}
+
 TEST(NativeReadPostGroup, ThreadBudgetAndExpiredDispatch)
 {
     NativeReadStats stats;

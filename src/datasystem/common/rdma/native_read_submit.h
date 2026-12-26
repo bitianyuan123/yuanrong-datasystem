@@ -31,31 +31,48 @@ void SubmitParallel(PostTask<Status> *tasks, size_t n, size_t submitters, int64_
     arena.execute([&] {
         tbb::task_group_context isolated(tbb::task_group_context::isolated);
         tbb::parallel_for(size_t{ 0 }, n, [&](size_t i) {
-            auto &task = tasks[i];
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
-            if (remainingMs <= elapsed) {
-                task.result = Status(K_URMA_WAIT_TIMEOUT, "Deadline before parallel READ post");
-                return;
-            }
-            ApiDeadlineGuard guard(remainingMs - elapsed);
-            const auto cpu = profile ? ThreadTimeNs() : 0;
-            task.enter = TraceNowNs();
-            task.result = post(task);
-            task.leave = TraceNowNs();
-            if (profile) {
-                task.cpuNs = ThreadElapsedNs(cpu);
+            for (auto *task = tasks + i; task; task = task->next) {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+                if (remainingMs <= elapsed) {
+                    task->result = Status(K_URMA_WAIT_TIMEOUT, "Deadline before parallel READ post");
+                } else {
+                    ApiDeadlineGuard guard(remainingMs - elapsed);
+                    const auto cpu = profile ? ThreadTimeNs() : 0;
+                    task->enter = TraceNowNs();
+                    task->result = post(*task);
+                    task->leave = TraceNowNs();
+                    if (profile) {
+                        task->cpuNs = ThreadElapsedNs(cpu);
+                    }
+                }
+                if (task->result.IsError() || (task->out && task->out->blockedCredits)) {
+                    for (auto *rest = task->next; rest; rest = rest->next) {
+                        rest->skipped = true;
+                    }
+                    break;
+                }
             }
         }, tbb::simple_partitioner{}, isolated);
     });
     stats.postNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
     for (size_t i = 0; i < n; ++i) {
-        uint32_t overlapping = 0;
-        for (size_t j = 0; j < n; ++j) {
-            overlapping += tasks[j].enter <= tasks[i].enter && tasks[i].enter < tasks[j].leave;
-        }
-        stats.peakPosters = std::max(stats.peakPosters, overlapping);
-        if (profile) {
-            stats.trace->postCpuNs += tasks[i].cpuNs;
+        for (auto *t = tasks + i; t && !t->skipped; t = t->next) {
+            if (profile) {
+                stats.trace->postCpuNs += t->cpuNs;
+            }
+            if (stats.peakPosters >= n || !t->enter || t->enter >= t->leave) {
+                continue;
+            }
+            uint32_t overlapping = 0;
+            for (size_t j = 0; j < n; ++j) {
+                for (auto *other = tasks + j; other && other->enter <= t->enter; other = other->next) {
+                    if (t->enter < other->leave) {
+                        ++overlapping;
+                        break;
+                    }
+                }
+            }
+            stats.peakPosters = std::max(stats.peakPosters, overlapping);
         }
     }
 }

@@ -31,7 +31,7 @@ struct PackedDevice {
 
 constexpr size_t MAX_PACKED_RAILS = 4;
 
-inline bool ParsePackedDevices(const std::string &config, std::vector<PackedDevice> &devices)
+inline bool ParsePackedDevices(const std::string &config, std::vector<PackedDevice> &devices, bool portEids = false)
 {
     std::vector<PackedDevice> parsed;
     size_t begin = 0;
@@ -43,14 +43,18 @@ inline bool ParsePackedDevices(const std::string &config, std::vector<PackedDevi
         if (name.empty() || name.size() > 63 || name.find("bond") == 0 || colon == std::string::npos
             || colon + 1 == spec.size() || parsed.size() == MAX_PACKED_RAILS
             || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
-                != std::string::npos
-            || std::any_of(parsed.begin(), parsed.end(), [&](const PackedDevice &d) { return d.name == name; })) {
+                != std::string::npos) {
             return false;
         }
         int eid = 0;
         auto last = spec.data() + spec.size();
         auto result = std::from_chars(spec.data() + colon + 1, last, eid);
         if (result.ec != std::errc{} || result.ptr != last || spec[colon + 1] == '-') {
+            return false;
+        }
+        if (std::any_of(parsed.begin(), parsed.end(), [&](const PackedDevice &d) {
+                return d.name == name && (!portEids || d.eid == eid);
+            })) {
             return false;
         }
         parsed.push_back({ name, eid });
