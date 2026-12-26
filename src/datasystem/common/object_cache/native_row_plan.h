@@ -461,7 +461,8 @@ inline std::shared_ptr<Plan> Build(const Selection &selection, const std::vector
         || slices.size() / selection.pages.size() != bounds.size()) {
         throw std::invalid_argument("Inconsistent native row plan");
     }
-    if (bounds.size() > MAX_SPANS / selection.items.size() / src.segments.size()) {
+    const size_t sourcesPerRow = IsInterleavedC4(src) ? 1 : src.segments.size();
+    if (bounds.size() > MAX_SPANS / selection.items.size() / sourcesPerRow) {
         return nullptr;
     }
     src.Validate();
@@ -471,7 +472,9 @@ inline std::shared_ptr<Plan> Build(const Selection &selection, const std::vector
             throw std::invalid_argument("Incompatible native segments");
         }
     }
-    if (lengths.size() <= MAX_SPANS && std::all_of(lengths.begin(), lengths.end(), [](uint64_t n) {
+    const size_t destinationSpans = bounds.size() * selection.items.size() * src.segments.size();
+    if (destinationSpans <= (1U << PackedPiece::BITS) && lengths.size() <= MAX_SPANS
+        && std::all_of(lengths.begin(), lengths.end(), [](uint64_t n) {
             return n <= PackedPiece::LIMIT;
         })) {
         return BuildSorted<PackedPiece>(selection, lengths, slices, src, dst, bounds);

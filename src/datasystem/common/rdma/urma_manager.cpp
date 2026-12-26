@@ -18,6 +18,7 @@
  * Description: Urma manager for urma context, jfce, jfs, jfr, jfc queues, etc.
  */
 #include "datasystem/common/rdma/urma_manager.h"
+#include "datasystem/common/shared_memory/mmap/explicit_huge_page.h"
 
 #include <sys/mman.h>
 #include <ub/umdk/urma/urma_opcode.h>
@@ -426,7 +427,15 @@ Status UrmaManager::InitMemoryBufferPool()
 
     AllocatorFuncRegister regFunc;
     auto hostAllocFunc = [this](void **ptr, size_t maxSize) -> Status {
-        memoryBuffer_ = mmap(nullptr, maxSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        memory::ExplicitHugePage page;
+        CHECK_FAIL_RETURN_STATUS(
+            memory::ExplicitHugePage::Parse(std::getenv("DS_URMA_CLIENT_HUGEPAGE_MB"), maxSize, false, page),
+            K_INVALID, "Explicit Client HugeTLB requires 2 or 1024 MiB, supported headers and an aligned pool");
+        memoryBuffer_ = mmap(nullptr, maxSize, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | page.mapFlags, -1, 0);
+        if (page.bytes && memoryBuffer_ != MAP_FAILED) {
+            LOG(INFO) << "[URMA_HUGETLB] Client pool bytes=" << maxSize << " page_bytes=" << page.bytes;
+        }
         *ptr = memoryBuffer_;
         if (memoryBuffer_ == MAP_FAILED) {
             RETURN_STATUS(K_OUT_OF_MEMORY, "Failed to allocate memory buffer pool for client");
@@ -1740,6 +1749,9 @@ Status UrmaManager::CheckNativeReadSegments(const urma_read::Endpoint &peer,
             previous = segment;
         }
     }
+    if (urmaResource_->NativeReadJettys() > 1) {
+        return found->second->PrepareNativeReadJettys(*urmaResource_);
+    }
     return Status::OK();
 }
 
@@ -1818,21 +1830,15 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
         out.trace->prepareNs = urma_read::TraceNowNs() - prepareStart;
     }
     std::shared_ptr<UrmaJetty> jetty;
-    RETURN_IF_NOT_OK(GetJettyFromConnection(connection, jetty));
-    auto *target = connection->GetTargetJetty();
-    auto *raw = jetty->Raw();
-    CHECK_FAIL_RETURN_STATUS(target && raw,
-                             K_URMA_ERROR, "Missing native READ endpoint");
-#ifndef USE_URMA_MOCK
-    CHECK_FAIL_RETURN_STATUS(peer.dstSgeLimit == 1 || peer.dstSgeLimit <= raw->jetty_cfg.jfs_cfg.max_sge,
-                             K_NOT_SUPPORTED, "Native READ scatter exceeds the jetty SGE limit");
-#else
-    CHECK_FAIL_RETURN_STATUS(peer.dstSgeLimit == 1, K_NOT_SUPPORTED, "Mock READ does not support scatter");
-#endif
-    out.credits = std::shared_ptr<urma_read::ReadCredits>(jetty, &jetty->nativeReadCredits_);
-    if (!out.credits->TryTake(count)) {
-        out.blockedCredits = count;
-        return Status(K_TRY_AGAIN, "Native READ send queue full");
+    if (urmaResource_->NativeReadJettys() > 1) {
+        RETURN_IF_NOT_OK(connection->ReserveNativeReadJetty(*urmaResource_, count, out, jetty));
+    } else {
+        RETURN_IF_NOT_OK(GetJettyFromConnection(connection, jetty));
+        out.credits = std::shared_ptr<urma_read::ReadCredits>(jetty, &jetty->nativeReadCredits_);
+        if (!out.credits->TryTake(count)) {
+            out.blockedCredits = count;
+            return Status(K_TRY_AGAIN, "Native READ send queue full");
+        }
     }
     size_t created = 0;
     Raii cancel([&] {
@@ -1843,6 +1849,17 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
             DeleteEvent(out.keys[i]);
         }
     });
+    auto *target = connection->GetTargetJetty();
+    auto *raw = jetty->Raw();
+    CHECK_FAIL_RETURN_STATUS(target && raw,
+                             K_URMA_ERROR, "Missing native READ endpoint");
+#ifndef USE_URMA_MOCK
+    CHECK_FAIL_RETURN_STATUS(peer.dstSgeLimit == 1 || peer.dstSgeLimit <= raw->jetty_cfg.jfs_cfg.max_sge,
+                             K_NOT_SUPPORTED, "Native READ scatter exceeds the jetty SGE limit");
+#else
+    CHECK_FAIL_RETURN_STATUS(peer.dstSgeLimit == 1, K_NOT_SUPPORTED, "Mock READ does not support scatter");
+#endif
+    out.jettyId = jetty->GetJettyId();
     const auto buildStart = out.trace ? urma_read::TraceNowNs() : 0;
     const bool compact = nativeRoutes_ && out.group;
     const auto routeBase = compact ? urma_read::ReserveRouteIds(requestId_, count) : 0;

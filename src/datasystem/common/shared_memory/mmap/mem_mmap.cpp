@@ -19,6 +19,7 @@
  */
 
 #include "datasystem/common/shared_memory/mmap/mem_mmap.h"
+#include "datasystem/common/shared_memory/mmap/explicit_huge_page.h"
 
 #include <fcntl.h>
 #include <optional>
@@ -64,10 +65,15 @@ Status MemMmap::Initialize(uint64_t size, bool populate, bool hugepage)
     std::string tmpfs = "datasystem";
     std::string hugeTlbOpenHint = "";
 
+    ExplicitHugePage page;
+    CHECK_FAIL_RETURN_STATUS(ExplicitHugePage::Parse(std::getenv("DS_URMA_WORKER_HUGEPAGE_MB"), size, true, page)
+                                 && (!page.bytes || hugepage),
+                             K_INVALID, "Explicit Worker HugeTLB requires --enable_huge_tlb, 2 or 1024 MiB, "
+                                        "supported headers and an aligned arena");
     unsigned int mfdFlag = MFD_ALLOW_SEALING;
     if (hugepage) {
 #ifdef MFD_HUGETLB
-        mfdFlag = MFD_ALLOW_SEALING | MFD_HUGETLB;
+        mfdFlag = MFD_ALLOW_SEALING | MFD_HUGETLB | page.fileFlags;
         hugeTlbOpenHint = " huge tlb is open, this probably means you have to increase /proc/sys/vm/nr_hugepages";
 #else
         RETURN_STATUS(StatusCode::K_RUNTIME_ERROR, "Huge tlb not support!");
@@ -79,15 +85,23 @@ Status MemMmap::Initialize(uint64_t size, bool populate, bool hugepage)
     CHECK_FAIL_RETURN_STATUS(fd_ >= 0, StatusCode::K_RUNTIME_ERROR,
                              "memfd_create failed: " + StrErr(errno) + hugeTlbOpenHint);
 
+    if (!page.MatchesFile(fd_)) {
+        RETRY_ON_EINTR(close(fd_));
+        fd_ = -1;
+        RETURN_STATUS(K_RUNTIME_ERROR, "Unexpected Worker HugeTLB memfd page size");
+    }
     unsigned int flags = MAP_SHARED;
     if (hugepage) {
-        flags = MAP_SHARED | MAP_HUGETLB;
+        flags = MAP_SHARED | MAP_HUGETLB | page.mapFlags;
     }
     if (populate) {
         flags |= MAP_POPULATE;
     }
     type_ = "memory";
     RETURN_IF_NOT_OK(SetupFileMapping(size, flags, true));
+    if (page.bytes) {
+        LOG(INFO) << "[URMA_HUGETLB] Worker arena bytes=" << size << " page_bytes=" << page.bytes;
+    }
     if (FLAGS_enable_thp && !hugepage) {
         int ret = madvise(pointer_, mmapSize_, MADV_HUGEPAGE);
         if (ret != 0) {

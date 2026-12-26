@@ -18,6 +18,7 @@
 #include <thread>
 #include <gtest/gtest.h>
 #include "datasystem/common/object_cache/native_read.h"
+#include "datasystem/common/rdma/native_read_submit.h"
 #include "datasystem/common/object_cache/native_row_plan.h"
 
 namespace datasystem {
@@ -322,6 +323,62 @@ TEST_F(NativeReadSessionTest, RpcWriteRejectsMissingOrPartialAcknowledgmentBefor
     EXPECT_EQ(session.counters.at("wrs"), 20U);
     EXPECT_EQ(session.counters.at("completed"), 20U);
     EXPECT_EQ(session.counters.at("rail_1_bytes"), 74752U);
+}
+
+TEST(NativeReadPostGroup, ThreadBudgetAndExpiredDispatch)
+{
+    NativeReadStats stats;
+    std::array<urma_read::PostTask<Status>, 4> tasks{};
+    std::atomic<size_t> calls{ 0 };
+    auto send = [&](auto &task) {
+        ++calls;
+        EXPECT_TRUE(ApiDeadline::Instance().IsInitialized());
+        EXPECT_GT(ApiDeadline::Instance().ApiRemainingUs(), 0);
+        task.posts = 1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return Status::OK();
+    };
+    ApiDeadlineGuard caller(30000);
+    const auto remaining = ApiDeadline::Instance().ApiRemainingUs();
+    urma_read::SubmitParallel(tasks.data(), tasks.size(), 4, 5000, stats, send);
+    EXPECT_EQ(calls.load(), 4U);
+    EXPECT_GE(stats.peakPosters, 1U);
+    EXPECT_LE(stats.peakPosters, 4U);
+    EXPECT_LE(ApiDeadline::Instance().ApiRemainingUs(), remaining);
+    EXPECT_GT(ApiDeadline::Instance().ApiRemainingUs(), 5000000);
+    for (const auto &item : tasks) {
+        EXPECT_TRUE(item.result.IsOk());
+        EXPECT_EQ(item.posts, 1U);
+    }
+    std::array<urma_read::PostTask<Status>, 4> expired{};
+    urma_read::SubmitParallel(expired.data(), expired.size(), 4, 0, stats, send);
+    EXPECT_EQ(calls.load(), 4U);
+    for (const auto &item : expired) {
+        EXPECT_EQ(item.result.GetCode(), K_URMA_WAIT_TIMEOUT);
+        EXPECT_EQ(item.posts, 0U);
+    }
+}
+
+TEST_F(NativeReadSessionTest, JettyCountersSeparateSelectedAndObservedQueues)
+{
+    NativeReadStats stats;
+    stats.jettyLimit = 8;
+    stats.selectedJetties = 4;
+    stats.peakJetties = 3;
+    stats.minChain = 16;
+    NativeReadReplyPb part;
+    RecordSchedule(stats, part);
+    MergeSchedule(part, output);
+    stats.peakJetties = 1;
+    stats.minChain = 8;
+    RecordSchedule(stats, part);
+    MergeSchedule(part, output);
+    session.Record(output);
+    EXPECT_EQ(session.counters.at("jetty_limit"), 8U);
+    EXPECT_EQ(session.counters.at("peak_selected_jetties"), 4U);
+    EXPECT_EQ(session.counters.at("peak_jetties"), 3U);
+    EXPECT_EQ(session.counters.at("multi_jetty_groups"), 1U);
+    EXPECT_EQ(session.counters.at("effective_chain_sum"), 8U);
 }
 
 TEST_F(NativeReadSessionTest, MergeRailTotalsAndDeepWindowHighWaterMarks)

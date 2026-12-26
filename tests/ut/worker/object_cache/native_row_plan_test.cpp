@@ -97,6 +97,31 @@ TEST(NativeRows, ValidatedLayoutStillChecksEveryDestinationAndSource)
     EXPECT_THROW(build(37440), std::invalid_argument);
 }
 
+TEST(NativeRows, InterleavedBudgetCountsRemoteRunsNotLocalPlanes)
+{
+    for (int64_t n : { 8192, 8193, 10000 }) {
+        std::vector<Row> rows;
+        for (int64_t i = 0; i < n; ++i) {
+            rows.push_back({ 0, i, i });
+        }
+        auto selected = Select(rows, 64, n);
+        std::vector<Slice> pages;
+        for (size_t i = 0; i < selected->pages.size(); ++i) {
+            pages.push_back({ 0, i * 37376 });
+        }
+        const uint64_t capacity = n * 584;
+        auto plan = Build(*selected, { pages.size() * 37376 }, pages, interleaved, linear, { capacity });
+        ASSERT_TRUE(plan);
+        ASSERT_EQ(plan->ranges.size(), 1U);
+        ASSERT_EQ(plan->spans.size(), n * 2);
+        EXPECT_EQ(plan->spans.back(), (Row{ n * 584 - 8, n * 584 - 8, 8 }));
+        EXPECT_EQ(plan->size, capacity);
+        EXPECT_FALSE(Build(*selected, { pages.size() * 37440 }, pages, c4, linear, { capacity }));
+        EXPECT_THROW(Build(*selected, { pages.size() * 37376 }, pages, interleaved, linear, { capacity - 1 }),
+                     std::invalid_argument);
+    }
+}
+
 TEST(NativeRows, InterleavedKeepsTwoTargetSpansAndMergesOnlyAdjacentRows)
 {
     auto selection = Select({ { 0, 11, 4 }, { 0, 10, 5 }, { 0, 11, 8 } }, 64, 64);

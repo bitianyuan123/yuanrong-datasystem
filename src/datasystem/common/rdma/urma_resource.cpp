@@ -31,6 +31,7 @@
 #include <ub/umdk/urma/urma_opcode.h>
 #include <ub/umdk/urma/urma_ubagg.h>
 
+#include "datasystem/common/flags/flags.h"
 #include "datasystem/common/inject/inject_point.h"
 #include "datasystem/common/log/log.h"
 #include "datasystem/common/log/trace.h"
@@ -242,6 +243,7 @@ UrmaJetty::~UrmaJetty()
     oss << ", valid: " << (valid_.load() ? "true" : "false") << " ";
     const auto ret = ds_urma_delete_jetty(raw_);
     if (ret == URMA_SUCCESS) {
+        nativeReadCredits_.AfterJettyDeleted();
         oss << "success";
     } else {
         oss << FormatString("failed. ret = %d", ret);
@@ -294,6 +296,7 @@ Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::share
                                                       "suggest: %s",
                                                       errno, URMA_ERROR_SUGGEST));
     jetty = std::make_shared<UrmaJetty>(raw, sharedJfr, &resource);
+#ifndef USE_URMA_MOCK
     if (isSendJetty && resource.nativeJfcCredits_) {
         const auto depth = std::min(jfsConfig.depth, raw->jetty_cfg.jfs_cfg.depth);
         CHECK_FAIL_RETURN_STATUS(depth >= JETTY_SIZE, K_URMA_ERROR, "Provider returned insufficient JFS depth");
@@ -302,6 +305,7 @@ Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::share
         LOG(INFO) << "[URMA_RAILS] send_jetty=" << jetty->GetJettyId() << " jfs_depth=" << depth
                   << " native_read_limit=" << limit;
     }
+#endif
     LOG(INFO) << "urma create jetty id " << jetty->GetJettyId() << " success. jetty count: " << counter_.load();
     return Status::OK();
 }
@@ -429,6 +433,70 @@ std::shared_ptr<UrmaJetty> UrmaConnection::GetJetty() const
     return jetty_;
 }
 
+Status UrmaConnection::PrepareNativeReadJettys(UrmaResource &resource)
+{
+    std::lock_guard<std::mutex> lock(jettyMutex_);
+    return PrepareNativeReadJettysLocked(resource);
+}
+
+Status UrmaConnection::PrepareNativeReadJettysLocked(UrmaResource &resource)
+{
+    const auto width = resource.NativeReadJettys();
+    if (extraReadJettys_.size() + 1 == width) {
+        return Status::OK();
+    }
+#ifdef USE_URMA_MOCK
+    RETURN_STATUS(K_NOT_SUPPORTED, "The B089 mock does not report RM mode or provider queue depths");
+#else
+    CHECK_FAIL_RETURN_STATUS(jetty_ && jetty_->IsValid() && jetty_->Raw() && GetTargetJetty(), K_URMA_ERROR,
+                             "Missing primary native READ Jetty");
+    CHECK_FAIL_RETURN_STATUS(jetty_->Raw()->jetty_cfg.jfs_cfg.trans_mode == URMA_TM_RM
+                                 && GetTargetJetty()->trans_mode == URMA_TM_RM,
+                             K_NOT_SUPPORTED, "Multiple READ Jettys require an RM peer");
+    std::vector<std::shared_ptr<UrmaJetty>> extra;
+    extra.reserve(width - 1);
+    for (size_t i = 1; i < width; ++i) {
+        std::shared_ptr<UrmaJetty> jetty;
+        RETURN_IF_NOT_OK_APPEND_MSG(resource.CreateJetty(jetty), "Failed to allocate native READ Jetty pool");
+        CHECK_FAIL_RETURN_STATUS(jetty->Raw()->jetty_cfg.jfs_cfg.trans_mode == URMA_TM_RM, K_NOT_SUPPORTED,
+                                 "Native READ pool cannot share the target with an RC Jetty");
+        extra.emplace_back(std::move(jetty));
+    }
+    for (auto &jetty : extra) {
+        jetty->BindConnection(shared_from_this());
+    }
+    extraReadJettys_ = std::move(extra);
+    LOG(INFO) << "[URMA_RAILS] native_read_send_jettys=" << width << " RM shared target";
+    return Status::OK();
+#endif
+}
+
+Status UrmaConnection::ReserveNativeReadJetty(UrmaResource &resource, size_t count, urma_read::Submitted &submitted,
+                                             std::shared_ptr<UrmaJetty> &jetty)
+{
+    std::lock_guard<std::mutex> lock(jettyMutex_);
+    RETURN_IF_NOT_OK(PrepareNativeReadJettysLocked(resource));
+    const auto size = resource.NativeReadJettys();
+    CHECK_FAIL_RETURN_STATUS(submitted.laneCount && submitted.laneCount <= size
+                                 && submitted.lane < submitted.laneCount,
+                             K_INVALID, "Native READ Jetty window exceeds configured pool");
+    urma_read::ReadCredits::Queues queues;
+    for (size_t i = 0; i < size; ++i) {
+        queues[i] = &SendJetty(i)->nativeReadCredits_;
+    }
+    const urma_read::ReadCredits::Window window{ submitted.laneBase, submitted.laneCount, submitted.lane };
+    const auto slot = urma_read::ReadCredits::TryTakeLeast(queues, size, window, count, submitted.creditEpoch);
+    CHECK_FAIL_RETURN_STATUS(slot < size, K_URMA_ERROR, "No valid native READ Jetty");
+    jetty = SendJetty(slot);
+    submitted.lane = static_cast<uint32_t>(slot);
+    submitted.credits = std::shared_ptr<urma_read::ReadCredits>(jetty, queues[slot]);
+    if (submitted.creditEpoch) {
+        submitted.blockedCredits = count;
+        return Status(K_TRY_AGAIN, "Native READ Jetty or shared completion queue full");
+    }
+    return Status::OK();
+}
+
 Status UrmaConnection::ReCreateJetty(UrmaResource &resource, const std::shared_ptr<UrmaJetty> &failedJetty)
 {
     if (failedJetty == nullptr) {
@@ -437,66 +505,54 @@ Status UrmaConnection::ReCreateJetty(UrmaResource &resource, const std::shared_p
             << ", remoteInstanceId=" << urmaJfrInfo_.uniqueInstanceId;
         return Status::OK();
     }
-    // failedJetty must come from the UrmaEvent that reported the failure.
-    // connection->jetty_ may already have been swapped to a newly recreated Jetty
-    // by another thread. If we read jetty_ here and call MarkInvalid() on it,
-    // we may incorrectly invalidate the new healthy Jetty instead of the failed one.
+    Status rc;
     {
         std::lock_guard<std::mutex> lock(jettyMutex_);
-        // Keep MarkInvalid() and the recreate decision under jettyMutex_.
-        // The same Jetty may concurrently receive multiple CQE error-9 events:
-        // only one thread is allowed to mark it invalid and recreate jetty_,
-        // while other threads must wait here and observe the recreated state.
-        if (!failedJetty->MarkInvalid()) {
-            LOG_FIRST_AND_EVERY_N(WARNING, K_URMA_WARNING_LOG_EVERY_N)
-                << "[URMA_RECREATE_JETTY_SKIP] Jetty " << failedJetty->GetJettyId()
-                << " is already invalid, remoteAddress=" << urmaJfrInfo_.localAddress.ToString()
-                << ", remoteInstanceId=" << urmaJfrInfo_.uniqueInstanceId;
-            return Status::OK();
+        size_t lane = 0;
+        while (lane <= extraReadJettys_.size() && SendJetty(lane) != failedJetty) {
+            ++lane;
         }
-        LOG_FIRST_AND_EVERY_N(WARNING, K_URMA_WARNING_LOG_EVERY_N)
-            << "[URMA_RECREATE_JETTY] Mark Jetty " << failedJetty->GetJettyId()
-            << " invalid and recreate, remoteAddress=" << urmaJfrInfo_.localAddress.ToString()
-            << ", remoteInstanceId=" << urmaJfrInfo_.uniqueInstanceId;
-        CHECK_FAIL_RETURN_STATUS(jetty_ != nullptr, K_RUNTIME_ERROR, "Jetty already cleared for connection");
-        if (jetty_.get() != failedJetty.get()) {
-            LOG_FIRST_AND_EVERY_N(WARNING, K_URMA_WARNING_LOG_EVERY_N)
-                << "[URMA_RECREATE_JETTY_SKIP] Jetty " << failedJetty->GetJettyId()
-                << " is invalid but connection points to another Jetty, remoteAddress="
-                << urmaJfrInfo_.localAddress.ToString() << ", remoteInstanceId=" << urmaJfrInfo_.uniqueInstanceId;
+        // A late CQE must not invalidate a replacement or repopulate a disconnected pool.
+        if (lane > extraReadJettys_.size() || !failedJetty->MarkInvalid()) {
             return Status::OK();
         }
         METRIC_TIMER(metrics::KvMetricId::URMA_JETTY_RECREATE_LATENCY);
-        std::shared_ptr<UrmaJetty> newJetty;
-        RETURN_IF_NOT_OK_APPEND_MSG(resource.CreateJetty(newJetty), "Failed to recreate Jetty");
-        newJetty->BindConnection(shared_from_this());
-        jetty_ = std::move(newJetty);
-        LOG_FIRST_AND_EVERY_N(WARNING, K_URMA_WARNING_LOG_EVERY_N)
-            << "[URMA_RECREATE_JETTY] connection switched to newJettyId=" << jetty_->GetJettyId()
-            << ", remoteAddress=" << urmaJfrInfo_.localAddress.ToString()
-            << ", remoteInstanceId=" << urmaJfrInfo_.uniqueInstanceId;
+        std::shared_ptr<UrmaJetty> replacement;
+        rc = resource.CreateJetty(replacement);
+        if (rc.IsOk()) {
+            replacement->BindConnection(shared_from_this());
+            SendJetty(lane) = std::move(replacement);
+            LOG_FIRST_AND_EVERY_N(WARNING, K_URMA_WARNING_LOG_EVERY_N)
+                << "[URMA_RECREATE_JETTY] lane=" << lane << " oldJettyId=" << failedJetty->GetJettyId()
+                << " newJettyId=" << SendJetty(lane)->GetJettyId();
+        }
     }
-    return resource.AsyncModifyJettyToError(failedJetty);
+    auto retire = resource.AsyncModifyJettyToError(failedJetty);
+    return rc.IsError() ? rc : retire;
 }
 
 Status UrmaConnection::ModifyJettyToError(UrmaResource &resource)
 {
-    std::shared_ptr<UrmaJetty> jetty;
+    std::array<std::shared_ptr<UrmaJetty>, urma_read::ReadCredits::MAX_JETTIES> retire;
+    size_t count = 0;
     {
         std::lock_guard<std::mutex> lock(jettyMutex_);
         CHECK_FAIL_RETURN_STATUS(jetty_ != nullptr, K_RUNTIME_ERROR, "Jetty already cleared for connection");
-        jetty = jetty_;
-        if (!jetty->MarkInvalid()) {
-            LOG(WARNING) << "[URMA_MODIFY_JETTY_TO_ERROR_SKIP] Jetty " << jetty->GetJettyId()
-                      << " is already invalid, remoteAddress=" << urmaJfrInfo_.localAddress.ToString()
-                      << ", remoteInstanceId=" << urmaJfrInfo_.uniqueInstanceId;
-            return Status::OK();
+        for (size_t i = 0; i <= extraReadJettys_.size(); ++i) {
+            auto &jetty = SendJetty(i);
+            if (jetty->MarkInvalid()) {
+                retire[count++] = jetty;
+            }
         }
-        LOG(INFO) << "[URMA_MODIFY_JETTY_TO_ERROR] Mark Jetty " << jetty->GetJettyId()
-                  << " invalid, remoteAddress=" << urmaJfrInfo_.localAddress.ToString()
-                  << ", remoteInstanceId=" << urmaJfrInfo_.uniqueInstanceId;
     }
-    return resource.AsyncModifyJettyToError(jetty);
+    Status result;
+    for (size_t i = 0; i < count; ++i) {
+        auto rc = resource.AsyncModifyJettyToError(std::move(retire[i]));
+        if (result.IsOk() && rc.IsError()) {
+            result = rc;
+        }
+    }
+    return result;
 }
 
 urma_target_jetty_t *UrmaConnection::GetTargetJetty() const
@@ -557,6 +613,7 @@ void UrmaConnection::Clear()
 {
     {
         std::lock_guard<std::mutex> lock(jettyMutex_);
+        extraReadJettys_.clear();
         jetty_.reset();
     }
     tjetty_.reset();
@@ -591,18 +648,28 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
     RETURN_IF_NOT_OK(UrmaJfce::Create(context_->Raw(), jfce_));
     RETURN_IF_NOT_OK(UrmaJfc::Create(context_->Raw(), urmaDeviceAttribute_, jfc_,
                                      FLAGS_urma_event_mode ? jfce_->Raw() : nullptr));
+    nativeReadJettys_ = GetUint32FromEnv("DS_NATIVE_READ_JETTIES", 1);
+    CHECK_FAIL_RETURN_STATUS(nativeReadJettys_ && nativeReadJettys_ <= urma_read::ReadCredits::MAX_JETTIES,
+                             K_INVALID, "DS_NATIVE_READ_JETTIES must be in [1,8]");
+    const auto *requested = std::getenv("DS_NATIVE_READ_JFS_DEPTH");
+#ifdef USE_URMA_MOCK
+    CHECK_FAIL_RETURN_STATUS(nativeReadJettys_ == 1
+                                 && ParseNativeJfsDepth(requested ? requested : "", JETTY_SIZE, JETTY_SIZE, sendDepth_),
+                             K_NOT_SUPPORTED, "The B089 mock supports one Jetty at default depth");
+#else
     const auto &cap = urmaDeviceAttribute_.dev_cap;
     const auto actualJfc = std::min(cap.max_jfc_depth, jfc_->Raw()->jfc_cfg.depth);
-    const auto *requested = std::getenv("DS_NATIVE_READ_JFS_DEPTH");
     LOG(INFO) << "[URMA_RAILS] max_jfs_depth=" << cap.max_jfs_depth << " max_jfc_depth=" << cap.max_jfc_depth
               << " jfc_depth=" << actualJfc << " requested_jfs_depth=" << (requested ? requested : "default");
     CHECK_FAIL_RETURN_STATUS(ParseNativeJfsDepth(requested ? requested : "", cap.max_jfs_depth, actualJfc, sendDepth_),
                              K_INVALID, "DS_NATIVE_READ_JFS_DEPTH must be a power of two in [256,65536] within JFS/JFC limits");
-    if (sendDepth_ > JETTY_SIZE) {
+    if (sendDepth_ > JETTY_SIZE || nativeReadJettys_ > 1) {
+        CHECK_FAIL_RETURN_STATUS(actualJfc >= sendDepth_, K_NOT_SUPPORTED, "Insufficient native READ JFC depth");
         const auto sharedLimit = static_cast<size_t>(actualJfc) * 3 / 4;
         nativeJfcCredits_ = std::make_shared<urma_read::ReadCredits::Pool>(sharedLimit);
         LOG(INFO) << "[URMA_RAILS] shared_native_read_limit=" << sharedLimit;
     }
+#endif
     if (FLAGS_urma_event_mode) {
         RETURN_IF_NOT_OK(jfc_->Rearm());
     }
@@ -711,6 +778,7 @@ void UrmaResource::Clear()
     jettyPriority_ = 0;
     nativeJfcCredits_.reset();
     sendDepth_ = JETTY_SIZE;
+    nativeReadJettys_ = 1;
     jfc_.reset();
     jfce_.reset();
     context_.reset();

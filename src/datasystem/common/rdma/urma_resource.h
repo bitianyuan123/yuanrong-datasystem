@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include <tbb/concurrent_hash_map.h>
 
 #include <ub/umdk/urma/urma_api.h>
@@ -415,6 +416,7 @@ public:
 
 private:
     friend class UrmaManager;
+    friend class UrmaConnection;
     urma_read::ReadCredits nativeReadCredits_;
     static std::atomic<uint32_t> counter_;
     urma_jetty_t *raw_ = nullptr;
@@ -552,6 +554,10 @@ public:
      */
     std::shared_ptr<UrmaJetty> GetJetty() const;
 
+    Status PrepareNativeReadJettys(UrmaResource &resource);
+    Status ReserveNativeReadJetty(UrmaResource &resource, size_t count, urma_read::Submitted &submitted,
+                                  std::shared_ptr<UrmaJetty> &jetty);
+
     /**
      * @brief Recreate the connection Jetty for a failed request Jetty.
      *        The failure marker and replacement are both performed while holding the
@@ -607,7 +613,15 @@ public:
     void Clear();
 
 private:
+    Status PrepareNativeReadJettysLocked(UrmaResource &resource);
+
+    std::shared_ptr<UrmaJetty> &SendJetty(size_t lane)
+    {
+        return lane == 0 ? jetty_ : extraReadJettys_[lane - 1];
+    }
+
     mutable std::mutex jettyMutex_;
+    std::vector<std::shared_ptr<UrmaJetty>> extraReadJettys_;
     std::shared_ptr<UrmaJetty> jetty_;
     std::unique_ptr<UrmaTargetJetty> tjetty_;
     UrmaJfrInfo urmaJfrInfo_;
@@ -731,6 +745,11 @@ public:
      */
     Status CreateJetty(std::shared_ptr<UrmaJetty> &jetty, JettyType jettyType = JettyType::SEND);
 
+    uint32_t NativeReadJettys() const
+    {
+        return nativeReadJettys_;
+    }
+
     /**
      * @brief Asynchronously move a Jetty to error state for later cleanup.
      * @param[in] jetty Jetty to retire.
@@ -798,6 +817,7 @@ private:
     uint8_t jettyPriority_ = 0;
     friend class UrmaJetty;
     uint32_t sendDepth_ = 256;
+    uint32_t nativeReadJettys_ = 1;
     std::shared_ptr<urma_read::ReadCredits::Pool> nativeJfcCredits_;
     bool packedSecondary_ = false;
     bool isBonding_ = false;

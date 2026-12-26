@@ -16,6 +16,7 @@
 #include <thread>
 #include <unordered_set>
 #include "datasystem/common/rdma/native_read_plan.h"
+#include "datasystem/common/shared_memory/mmap/explicit_huge_page.h"
 
 namespace datasystem::urma_read {
 namespace {
@@ -303,6 +304,71 @@ TEST(NativeReadPlan, SharedJfcBudgetAndJettyCloseAreIndependent)
     a.Release(368);
     EXPECT_TRUE(b.TryTake(168));
     b.Release(400);
+    EXPECT_EQ(pool->used, 0u);
+}
+
+TEST(NativeReadPlan, NativeJettyWindowSharesCqAndUsesIdleSqBeforeFallback)
+{
+    auto pool = std::make_shared<ReadCredits::Pool>(64);
+    ReadCredits a, b, c;
+    for (auto *lane : { &a, &b, &c }) {
+        lane->Configure(24, pool);
+    }
+    ReadCredits::Queues queues{ &a, &b, &c };
+    uint64_t epoch = 0;
+    auto take = [&](size_t width, size_t first, size_t n) {
+        return ReadCredits::TryTakeLeast(queues, 3, { 2, width, first }, n, epoch);
+    };
+    EXPECT_EQ(take(2, 1, 16), 0u);
+    EXPECT_EQ(take(2, 1, 16), 2u);
+    EXPECT_EQ(take(2, 0, 8), 2u);
+    EXPECT_EQ(take(2, 0, 8), 0u);
+    EXPECT_EQ(take(2, 0, 16), 1u);
+    EXPECT_EQ(epoch, 0u);
+    EXPECT_EQ(pool->used, 64u);
+    EXPECT_EQ(take(1, 0, 8), 2u);
+    EXPECT_NE(epoch, 0u);
+    b.Release(16);
+    EXPECT_TRUE(c.WaitForRetry(8, 50, epoch));
+    EXPECT_EQ(take(1, 0, 8), 1u);
+    b.Release(8);
+    b.Close();
+    EXPECT_EQ(take(1, 0, 8), 2u);
+    EXPECT_NE(epoch, 0u);
+    a.Release(24);
+    EXPECT_EQ(take(1, 0, 8), 0u);
+    EXPECT_EQ(epoch, 0u);
+    a.Release(8);
+    c.Release(24);
+    c.Close();
+    a.Close();
+    EXPECT_EQ(take(3, 0, 1), 3u);
+    EXPECT_EQ(take(4, 0, 1), 3u);
+    EXPECT_EQ(take(3, 3, 1), 3u);
+    EXPECT_EQ(pool->used, 0u);
+}
+
+TEST(NativeReadPlan, NativeJettyReplacementKeepsOldCqChargesAndWakesBlockedSenders)
+{
+    auto pool = std::make_shared<ReadCredits::Pool>(32);
+    ReadCredits a, failed, replacement;
+    for (auto *lane : { &a, &failed, &replacement }) {
+        lane->Configure(32, pool);
+    }
+    ReadCredits::Queues queues{ &a, &failed };
+    uint64_t epoch = 0;
+    ASSERT_EQ(ReadCredits::TryTakeLeast(queues, 2, { 0, 2, 1 }, 32, epoch), 1u);
+    failed.Close();
+    queues[1] = &replacement;
+    ASSERT_EQ(ReadCredits::TryTakeLeast(queues, 2, { 0, 2, 0 }, 32, epoch), 0u);
+    ASSERT_NE(epoch, 0u);
+    auto waiter = std::async(std::launch::async, [&] { return a.WaitForRetry(32, 3000, epoch); });
+    failed.AfterJettyDeleted();
+    ASSERT_TRUE(waiter.get());
+    ASSERT_EQ(ReadCredits::TryTakeLeast(queues, 2, { 1, 1, 0 }, 32, epoch), 1u);
+    EXPECT_EQ(epoch, 0u);
+    EXPECT_FALSE(failed.TryTake(1));
+    replacement.Release(32);
     EXPECT_EQ(pool->used, 0u);
 }
 
@@ -1143,5 +1209,213 @@ TEST(NativeReadPlan, ProviderBadWrMustBelongToSubmittedList)
     EXPECT_EQ(Accepted(chain, 4, &other, false), 4u);
     EXPECT_EQ(Accepted<int>(chain, 4, nullptr, false), 4u);
 }
+
+TEST(NativeReadPlan, JettySelectionUsesMergedRangesPayloadAndPressure)
+{
+    Plan plan;
+    for (size_t i = 0; i < 256; ++i) {
+        ASSERT_TRUE(plan.Add(0, 1000, 1000 + i * 1024, 2000 + i * 584, 584, UINT32_MAX));
+    }
+    plan.Schedule(8, 16, 8, 1, 64, 32768, 2);
+    EXPECT_EQ(plan.lanes[0], 4U);
+    EXPECT_EQ(plan.widths[0], 16U);
+    plan.Schedule(8, 16, 8, 4, 64, 32768, 2);
+    EXPECT_EQ(plan.lanes[0], 2U);
+    plan.Schedule(8, 16, 8, 1, 0, 0, 3);
+    EXPECT_EQ(plan.lanes[0], 8U);
+    Plan compact;
+    for (size_t i = 0; i < 64; ++i) {
+        ASSERT_TRUE(compact.Add(0, 1000, 1000 + i * 584, 2000 + i * 584, 584, UINT32_MAX));
+    }
+    compact.Schedule(8, 16, 8, 1, 64, 32768, 0);
+    EXPECT_EQ(compact.lanes[0], 1U);
+    EXPECT_EQ(compact.rails[0].size(), 1U);
+}
+
+TEST(NativeReadPlan, LargeContinuousSourcePartitionsWithoutPadding)
+{
+    Plan plan;
+    constexpr uint32_t bytes = (1U << 20) + 113;
+    ASSERT_TRUE(plan.Add(0, 1000, 1300, 2300, bytes, UINT32_MAX));
+    plan.Schedule(8, 32, 4, 1, 64, 32768, 0);
+    ASSERT_EQ(plan.rails[0].size(), 4U);
+    EXPECT_EQ(plan.widths[0], 1U);
+    uint64_t offset = 0;
+    for (auto &piece : plan.rails[0]) {
+        EXPECT_EQ(piece.source, 1300 + offset);
+        EXPECT_EQ(piece.destination, 2300 + offset);
+        EXPECT_EQ(piece.segment, 1000U);
+        offset += piece.size;
+    }
+    EXPECT_EQ(offset, bytes);
+    auto stats = RunReadPlan(plan, 4);
+    EXPECT_EQ(stats.wrs, 4U);
+    EXPECT_EQ(stats.bytes, bytes);
+    EXPECT_EQ(stats.peakChains, 4U);
+}
+
+TEST(NativeReadPlan, JettysShareBatchAndDrainPartialFailure)
+{
+    for (bool fail : { false, true }) {
+        Plan plan;
+        for (size_t i = 0; i < 128; ++i) {
+            ASSERT_TRUE(plan.Add(0, 1000, 1000 + i * 2048, 9000 + i * 584, 584, UINT32_MAX));
+        }
+        plan.Schedule(4, 16, 4, 1, 0, 0, 2);
+        size_t posts = 0;
+        size_t waits = 0;
+        NativeReadStats stats;
+        auto post = [&](size_t, const Piece *, size_t n, Submitted &out) {
+            EXPECT_EQ(out.laneCount, 4U);
+            EXPECT_EQ(out.laneBase, 2U);
+            EXPECT_EQ(out.lane, posts % 4);
+            out.jettyId = 200 + out.lane;
+            ++posts;
+            const bool partial = fail && posts == 4;
+            out.count = partial ? 3 : n;
+            out.bytes = out.count * 584;
+            return Result{ !partial };
+        };
+        auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+            EXPECT_GE(posts, 4U);
+            ++waits;
+            completed += out.count;
+            return Result{};
+        };
+        auto rc = Execute<Result>(plan, stats, post, wait, 16, 4);
+        EXPECT_EQ(rc.IsError(), fail);
+        EXPECT_EQ(stats.peakJetties, 4U);
+        EXPECT_EQ(stats.selectedJetties, 4U);
+        EXPECT_EQ(stats.wrs, fail ? 51U : 128U);
+        EXPECT_EQ(waits, posts);
+        EXPECT_TRUE(stats.drained);
+    }
+}
+
+TEST(NativeReadPlan, RepeatedJettyHandlesDoNotProveIndependentQueues)
+{
+    Plan plan;
+    for (size_t i = 0; i < 8; ++i) {
+        ASSERT_TRUE(plan.Add(0, 1000, 1000 + i * 4096, 9000 + i * 584, 584, UINT32_MAX));
+    }
+    plan.Schedule(4, 32, 4, 1, 0, 0, 0);
+    NativeReadStats stats;
+    auto post = [](size_t, const Piece *, size_t n, Submitted &out) {
+        out.jettyId = 73;
+        out.count = n;
+        return Result{};
+    };
+    auto wait = [](size_t, const Submitted &out, uint64_t &completed) {
+        completed += out.count;
+        return Result{};
+    };
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, 32, 4).IsOk());
+    EXPECT_EQ(stats.peakJetties, 1U);
+    EXPECT_EQ(stats.selectedJetties, 4U);
+    EXPECT_EQ(stats.minChain, 2U);
+    EXPECT_EQ(stats.peakChains, 4U);
+}
+
+TEST(NativeReadPlan, ExplicitHugePagesRejectUnsupportedSizesAndPartialPools)
+{
+    memory::ExplicitHugePage result;
+    ASSERT_TRUE(memory::ExplicitHugePage::Parse(nullptr, 7, false, result));
+    EXPECT_EQ(result.mapFlags, 0U);
+    EXPECT_FALSE(memory::ExplicitHugePage::Parse("1024", 1U << 28, true, result));
+    EXPECT_FALSE(memory::ExplicitHugePage::Parse("1024", (1U << 30) + 1, true, result));
+    EXPECT_FALSE(memory::ExplicitHugePage::Parse("1GB", 1U << 30, true, result));
+#if defined(MAP_HUGETLB) && defined(MAP_HUGE_SHIFT) && defined(MFD_HUGE_SHIFT) && defined(MFD_HUGETLB)
+    ASSERT_TRUE(memory::ExplicitHugePage::Parse("2", 1U << 28, true, result));
+    EXPECT_EQ(result.mapFlags >> MAP_HUGE_SHIFT, 21U);
+    EXPECT_EQ(result.fileFlags >> MFD_HUGE_SHIFT, 21U);
+    ASSERT_TRUE(memory::ExplicitHugePage::Parse("1024", 1U << 30, false, result));
+    EXPECT_EQ(result.mapFlags >> MAP_HUGE_SHIFT, 30U);
+    EXPECT_EQ(result.fileFlags, 0U);
+    EXPECT_FALSE(result.MatchesFile(-1));
+#endif
+}
+
+TEST(NativeReadPlan, ParallelQueueRetriesOnlyBlockedSlotsAndRetainsFailedPrefix)
+{
+    for (bool fail : { false, true }) {
+        Plan plan;
+        for (size_t i = 0; i < 256; ++i) {
+            ASSERT_TRUE(plan.Add(0, 1000, 1000 + i * 1024, 2000 + i * 584, 584, UINT32_MAX));
+        }
+        plan.Schedule(4, 16, 4, 1, 0, 0, 0);
+        plan.submitters = 4;
+        NativeReadStats stats;
+        std::array<size_t, 16> calls{};
+        auto submit = [&](size_t, const Piece *piece, size_t n, Submitted &out) {
+            const size_t i = (piece->source - 1000) / 16384;
+            ++calls[i];
+            if (i % 4 == 1 && calls[i] == 1) {
+                out.blockedCredits = n;
+                return Result{ false };
+            }
+            const bool partial = fail && i == 2;
+            out.jettyId = 11 + out.lane;
+            out.count = partial ? 5 : n;
+            out.bytes = out.count * 584;
+            return Result{ !partial };
+        };
+        auto group = [&](size_t rail, PostTask<Result> *tasks, size_t n) {
+            EXPECT_EQ(n, 4U);
+            for (size_t i = n; i-- > 0;) {
+                auto &t = tasks[i];
+                t.result = submit(rail, t.pieces, t.count, *t.out);
+                t.posts = t.out->count != 0;
+            }
+        };
+        auto wait = [](size_t, const Submitted &out, uint64_t &completed) {
+            completed += out.count;
+            return Result{};
+        };
+        auto rc = Execute<Result>(plan, stats, submit, wait, 16, 4, false, nullptr, group);
+        EXPECT_EQ(rc.IsError(), fail);
+        EXPECT_TRUE(stats.drained);
+        EXPECT_EQ(stats.completed, fail ? 37U : 256U);
+        EXPECT_EQ(stats.bytes, stats.completed * 584);
+        EXPECT_EQ(stats.parallelPosts, fail ? 3U : 12U);
+        EXPECT_EQ(stats.creditStalls, fail ? 1U : 4U);
+        for (size_t i = 0; i < calls.size(); ++i) {
+            EXPECT_EQ(calls[i], fail ? (i < 4 ? 1U : 0U) : (i % 4 == 1 ? 2U : 1U));
+        }
+    }
+}
+
+TEST(NativeReadPlan, FourPostersRefillCompletedChainsWithoutBlockingOnSlowHead)
+{
+    Plan plan;
+    for (size_t i = 0; i < 128; ++i) {
+        ASSERT_TRUE(plan.Add(0, 1000, 1000 + i * 1024, 2000 + i * 584, 584, UINT32_MAX));
+    }
+    plan.Schedule(4, 16, 4, 1, 0, 0, 0);
+    plan.submitters = 4;
+    NativeReadStats stats;
+    auto submit = [](size_t, const Piece *piece, size_t n, Submitted &out) {
+        out.count = n;
+        out.jettyId = static_cast<uint32_t>(piece->source);
+        return Result{};
+    };
+    auto group = [&](size_t rail, PostTask<Result> *tasks, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            auto &t = tasks[i];
+            t.result = submit(rail, t.pieces, t.count, *t.out);
+            t.posts = 1;
+        }
+    };
+    auto wait = [](size_t, const Submitted &out, uint64_t &completed) {
+        completed += out.count;
+        return Result{};
+    };
+    auto ready = [](const Submitted &out) { return out.jettyId != 1000; };
+    EXPECT_TRUE(Execute<Result>(plan, stats, submit, wait, 16, 4, true, +ready, group).IsOk());
+    EXPECT_TRUE(stats.drained);
+    EXPECT_EQ(stats.completed, 128U);
+    EXPECT_GE(stats.parallelGroups, 2U);
+    EXPECT_GT(stats.readyReaps, 0U);
+}
+
 }  // namespace
 }  // namespace datasystem::urma_read
