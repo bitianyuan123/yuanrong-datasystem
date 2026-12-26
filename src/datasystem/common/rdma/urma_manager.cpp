@@ -128,6 +128,11 @@ UrmaManager &UrmaManager::Instance()
 UrmaManager::UrmaManager()
 {
     VLOG(RPC_LOG_LEVEL) << "UrmaManager::UrmaManager()";
+    nativeEventMode_ = GetUint32FromEnv("DS_NATIVE_READ_EVENTS", 0);
+    nativeWrMetrics_ = GetUint32FromEnv("DS_NATIVE_READ_WR_METRICS", 1);
+    if (nativeEventMode_ == 2) {
+        nativeSlots_ = std::make_unique<urma_read::DirectEvents<UrmaEvent>>();
+    }
     // Zero the whole flag word before setting individual bitfields.
     // Setting only .bs.xxx members leaves uninitialized bits in the rest of the
     // word (other bitfields / padding / reserved), which become heap garbage
@@ -170,6 +175,7 @@ UrmaManager::~UrmaManager()
         urmaResource_->Clear();
     }
     tbbEventMap_.clear();
+    nativeSlots_.reset();
     retainedDestinations_.clear();
     if (!packedSecondary_) {
         UrmaUninit();
@@ -859,8 +865,12 @@ Status UrmaManager::CheckAndNotify()
     for (auto it = finishedRequests_.begin(); it != finishedRequests_.end();) {
         auto requestId = *it;
         TbbEventMap::accessor record;
-        if (tbbEventMap_.find(record, requestId)) {
-            auto event = record->second;
+        std::shared_ptr<UrmaEvent> event;
+        const bool indexed = nativeSlots_ && nativeSlots_->Find(requestId, event);
+        if (indexed || tbbEventMap_.find(record, requestId)) {
+            if (!indexed) {
+                event = record->second;
+            }
             auto failedIt = failedRequests_.find(requestId);
             if (failedIt != failedRequests_.end()) {
                 event->SetFailed(failedIt->second);
@@ -870,10 +880,12 @@ Status UrmaManager::CheckAndNotify()
             event->ObserveReadCompletion(nativePoll_);
             event->NotifyAll();
             event->CompleteReadGroup();
-            if (event->HasRetainedGatherSource()) {
-                tbbEventMap_.erase(record);
-            } else {
-                record.release();
+            if (!indexed) {
+                if (event->HasRetainedGatherSource()) {
+                    tbbEventMap_.erase(record);
+                } else {
+                    record.release();
+                }
             }
             // delete the event and
             VLOG(1) << "[UrmaEventHandler] Notifying the request id: " << requestId;
@@ -898,11 +910,16 @@ Status UrmaManager::CheckAndNotify()
 
 void UrmaManager::DeleteEvent(uint64_t requestId)
 {
-    tbbEventMap_.erase(requestId);
+    if (!nativeSlots_ || !nativeSlots_->Erase(&requestId, 1)) {
+        tbbEventMap_.erase(requestId);
+    }
 }
 
 Status UrmaManager::GetEvent(uint64_t requestId, std::shared_ptr<UrmaEvent> &event)
 {
+    if (nativeSlots_ && nativeSlots_->Find(requestId, event)) {
+        return Status::OK();
+    }
     TbbEventMap::accessor mapAccessor;
     if (tbbEventMap_.find(mapAccessor, requestId)) {
         event = mapAccessor->second;
@@ -921,8 +938,14 @@ Status UrmaManager::CreateEvent(uint64_t requestId, const std::shared_ptr<UrmaCo
     if (!jetty->IsValid()) {
         RETURN_STATUS(K_URMA_ERROR, "Urma jetty is invalid");
     }
-    metrics::GetHistogram(static_cast<uint16_t>(metrics::KvMetricId::URMA_INFLIGHT_WR_COUNT))
-        .Observe(static_cast<int64_t>(tbbEventMap_.size()));
+    if (!batch || nativeWrMetrics_) {
+        metrics::GetHistogram(static_cast<uint16_t>(metrics::KvMetricId::URMA_INFLIGHT_WR_COUNT))
+            .Observe(static_cast<int64_t>(InflightEvents()));
+    }
+    if (nativeSlots_) {
+        std::shared_ptr<UrmaEvent> prior;
+        CHECK_FAIL_RETURN_STATUS(!nativeSlots_->Find(requestId, prior), K_DUPLICATED, "Duplicate READ event id");
+    }
     TbbEventMap::accessor mapAccessor;
     auto res = tbbEventMap_.insert(mapAccessor, requestId);
     if (!res) {
@@ -1001,7 +1024,7 @@ Status UrmaManager::WaitToFinish(uint64_t requestId, int64_t timeoutMs, bool ret
                         << ", src address:" << localUrmaInfo_.localAddress.ToString()
                         << ", target address:" << event->GetRemoteAddress() << ", dataSize:" << event->GetDataSize()
                         << ", cpuid:" << sched_getcpu() << ", status: " << waitRc.ToString()
-                        << ", urma_inflight_wr_count: " << tbbEventMap_.size()
+                        << ", urma_inflight_wr_count: " << InflightEvents()
                         << ", suggest: " << URMA_ELAPSED_TOTAL_SUGGEST);
     RETURN_IF_NOT_OK(waitRc);
     waitPoint.Record();
@@ -1180,7 +1203,7 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
             const struct timespec ts {
                 0, 1000
             };
-            if (!tbbEventMap_.empty()) {
+            if (InflightEvents()) {
                 METRIC_TIMER(metrics::KvMetricId::URMA_NANOSLEEP_LATENCY);
                 nanosleep(&ts, nullptr);
             } else {
@@ -1440,7 +1463,7 @@ Status UrmaManager::UrmaWriteImpl(const UrmaWriteArgs &args, std::vector<uint64_
         LOG_EVERY_T(INFO, LOG_TIME_LIMIT_LEVEL1)
             << "URMA write useNumaAffinity:" << useNumaAffinity << ", src:" << static_cast<uint32_t>(args.srcChipId)
             << ", dst:" << static_cast<uint32_t>(args.dstChipId) << ", jetty id:" << jettyId
-            << ", urma_inflight_wr_count:" << tbbEventMap_.size();
+            << ", urma_inflight_wr_count:" << InflightEvents();
         if (useNumaAffinity) {
             INJECT_POINT("UrmaManager.UrmaWriteNumaAffinity");
             ret = PostJettyRw(args.jetty->Raw(), URMA_OPC_WRITE, args.targetJetty, args.remoteSeg, args.localSeg,
@@ -1558,7 +1581,7 @@ Status UrmaManager::UrmaWritePayload(const UrmaRemoteAddrPb &urmaInfo, const uin
 namespace {
 struct ReadWork {
     std::array<urma_sge_t, urma_read::CHAIN> sources;
-    std::array<urma_sge_t, urma_read::CHAIN> destinations;
+    std::array<urma_sge_t, urma_read::CHAIN * 2> destinations;
     std::array<urma_jfs_wr_t, urma_read::CHAIN> wrs;
     size_t numWr = 0;
 
@@ -1566,10 +1589,13 @@ struct ReadWork {
                    urma_target_seg_t *local, size_t dstSgeLimit, uint64_t maxBytes)
     {
         std::fill_n(sources.begin(), count, urma_sge_t{});
-        std::fill_n(destinations.begin(), count, urma_sge_t{});
+        const bool planes = pieces[0].scaleDelta != 0;
+        CHECK_FAIL_RETURN_STATUS(!planes || (dstSgeLimit >= 2 && maxBytes >= 584), K_INVALID, "Invalid C4 scatter");
+        const size_t stride = planes ? 2 : 1;
+        std::fill_n(destinations.begin(), count * stride, urma_sge_t{});
         std::fill_n(wrs.begin(), count, urma_jfs_wr_t{});
         std::array<urma_read::Piece, urma_read::CHAIN> sorted;
-        if (dstSgeLimit > 1 && count > 1) {
+        if (!planes && dstSgeLimit > 1 && count > 1) {
             auto bySource = [](const auto &a, const auto &b) {
                 return a.segment == b.segment ? a.source < b.source : a.segment < b.segment;
             };
@@ -1600,12 +1626,24 @@ struct ReadWork {
             sources[i].addr = piece.source;
             sources[i].len = piece.size;
             sources[i].tseg = remote;
-            destinations[i].addr = piece.destination;
-            destinations[i].len = piece.size;
-            destinations[i].tseg = local;
+            auto *dst = &destinations[i * stride];
+            dst->addr = piece.destination;
+            dst->len = planes ? 576 : piece.size;
+            dst->tseg = local;
+            if (planes) {
+                const auto left = local->seg.len - (piece.destination - local->seg.ubva.va);
+                CHECK_FAIL_RETURN_STATUS(piece.size == 584 && piece.scaleDelta >= 576 && piece.scaleDelta <= left - 8
+                                             && piece.destination <= UINT64_MAX - piece.scaleDelta - 8,
+                                         K_INVALID, "Invalid C4 scale destination");
+                dst[1].addr = piece.destination + piece.scaleDelta;
+                dst[1].len = 8;
+                dst[1].tseg = local;
+            } else if (piece.scaleDelta) {
+                return Status(K_INVALID, "Inconsistent native READ scatter");
+            }
         }
         for (size_t i = 0; i < count;) {
-            const auto n = urma_read::ScatterCount(pieces + i, count - i, dstSgeLimit, maxBytes);
+            const auto n = planes ? 1 : urma_read::ScatterCount(pieces + i, count - i, dstSgeLimit, maxBytes);
             for (size_t j = 1; j < n; ++j) {
                 sources[i].len += pieces[i + j].size;
             }
@@ -1613,7 +1651,7 @@ struct ReadWork {
             wr.opcode = URMA_OPC_READ;
             wr.flag.bs.complete_enable = 1;
             wr.rw.src = { .sge = &sources[i], .num_sge = 1 };
-            wr.rw.dst = { .sge = &destinations[i], .num_sge = static_cast<uint32_t>(n) };
+            wr.rw.dst = { .sge = &destinations[i * stride], .num_sge = static_cast<uint32_t>(planes ? 2 : n) };
             i += n;
             wr.next = i == count ? nullptr : &wrs[numWr];
         }
@@ -1643,9 +1681,48 @@ Status UrmaManager::CheckNativeReadSegments(const urma_read::Endpoint &peer,
     return Status::OK();
 }
 
+Status UrmaManager::RegisterReadBlock(const std::shared_ptr<NativeEventBlock> &block, urma_read::Submitted &out,
+                                      size_t &created)
+{
+    const size_t count = block->size();
+    if (nativeWrMetrics_) {
+        auto samples = metrics::GetHistogram(static_cast<uint16_t>(metrics::KvMetricId::URMA_INFLIGHT_WR_COUNT));
+        const size_t initial = InflightEvents();
+        for (size_t i = 0; i < count; ++i) {
+            samples.Observe(static_cast<int64_t>(initial + i));
+        }
+    }
+    if (nativeSlots_) {
+        if (!tbbEventMap_.empty()) {
+            for (size_t i = 0; i < count; ++i) {
+                TbbEventMap::const_accessor prior;
+                CHECK_FAIL_RETURN_STATUS(!tbbEventMap_.find(prior, out.keys[i]), K_DUPLICATED, "Duplicate event id");
+            }
+        }
+        if (nativeSlots_->TryInsert(out.keys.data(), count, block)) {
+            out.directEvents = true;
+            created = count;
+            return Status::OK();
+        }
+    }
+    for (; created < count; ++created) {
+        const auto key = out.keys[created];
+        if (nativeSlots_) {
+            std::shared_ptr<UrmaEvent> prior;
+            CHECK_FAIL_RETURN_STATUS(!nativeSlots_->Find(key, prior), K_DUPLICATED, "Duplicate READ event id");
+        }
+        TbbEventMap::accessor item;
+        CHECK_FAIL_RETURN_STATUS(tbbEventMap_.insert(item, key), K_DUPLICATED, "Duplicate event id");
+        item->second = std::shared_ptr<UrmaEvent>(block, &*(*block)[created]);
+    }
+    return Status::OK();
+}
+
 Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_read::Piece *pieces, size_t count,
                                     urma_read::Submitted &out, uint64_t &posts)
 {
+    const auto prepareStart = peer.trace ? urma_read::TraceNowNs() : 0;
+    CHECK_FAIL_RETURN_STATUS(nativeEventMode_ <= 2 && nativeWrMetrics_ <= 1, K_INVALID, "Invalid READ event mode");
     CHECK_FAIL_RETURN_STATUS(pieces && count && count <= urma_read::CHAIN && !out.count, K_INVALID,
                              "Invalid native READ chain");
     std::shared_lock<std::shared_timed_mutex> lock(remoteMapMutex_);
@@ -1676,6 +1753,7 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     }
     if (peer.trace) {
         out.trace = std::make_shared<urma_read::ChainTrace>(count);
+        out.trace->prepareNs = urma_read::TraceNowNs() - prepareStart;
     }
     std::shared_ptr<UrmaJetty> jetty;
     RETURN_IF_NOT_OK(GetJettyFromConnection(connection, jetty));
@@ -1703,14 +1781,46 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
             DeleteEvent(out.keys[i]);
         }
     });
+    const auto buildStart = out.trace ? urma_read::TraceNowNs() : 0;
     const auto firstId = requestId_.fetch_add(count, std::memory_order_relaxed);
-    for (; created < count; ++created) {
-        auto &wr = work.wrs[created];
-        wr.tjetty = target;
-        wr.user_ctx = firstId + created;
-        RETURN_IF_NOT_OK(CreateEvent(wr.user_ctx, connection, jetty, peer.address, wr.rw.src.sge->len,
-                                     UrmaEvent::OperationType::READ, nullptr, &out, created));
-        out.keys[created] = wr.user_ctx;
+    const bool grouped = nativeEventMode_ && out.group;
+    if (grouped) {
+        auto block = std::make_shared<NativeEventBlock>(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto &wr = work.wrs[i];
+            wr.tjetty = target;
+            wr.user_ctx = firstId + i;
+            out.keys[i] = wr.user_ctx;
+            auto &event = (*block)[i].emplace(wr.user_ctx, jetty, std::string{}, std::string{}, wr.rw.src.sge->len,
+                                              UrmaEvent::OperationType::READ, nullptr);
+            event.AttachReadGroup(out.group, i);
+            if (out.trace) {
+                event.AttachReadTrace(out.trace, i);
+            }
+        }
+        CHECK_FAIL_RETURN_STATUS(jetty->IsValid(), K_URMA_ERROR, "Urma jetty is invalid");
+        const auto indexStart = out.trace ? urma_read::TraceNowNs() : 0;
+        auto registered = RegisterReadBlock(block, out, created);
+        RETURN_IF_NOT_OK(registered);
+        if (out.trace) {
+            out.trace->eventAllocNs = indexStart - buildStart;
+            out.trace->eventIndexNs = urma_read::TraceNowNs() - indexStart;
+        }
+    } else {
+        for (; created < count; ++created) {
+            auto &wr = work.wrs[created];
+            wr.tjetty = target;
+            wr.user_ctx = firstId + created;
+            RETURN_IF_NOT_OK(CreateEvent(wr.user_ctx, connection, jetty, peer.address, wr.rw.src.sge->len,
+                                         UrmaEvent::OperationType::READ, nullptr, &out, created));
+            out.keys[created] = wr.user_ctx;
+        }
+    }
+    if (out.trace) {
+        out.trace->eventBuildNs = urma_read::TraceNowNs() - buildStart;
+        out.trace->eventBlocks = grouped;
+        out.trace->eventEntries = out.directEvents ? 0 : created;
+        out.trace->wrMetricSamples = nativeWrMetrics_ ? created : 0;
     }
     urma_jfs_wr_t *bad = nullptr;
     ++posts;
@@ -1733,9 +1843,20 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
 Status UrmaManager::WaitNativeReads(const urma_read::Submitted &submitted, const std::function<int64_t()> &remainingMs,
                                     uint64_t &completed)
 {
-    if (submitted.group && submitted.group->Success(submitted.count, remainingMs())) {
-        for (size_t i = 0; i < submitted.count; ++i) {
-            DeleteEvent(submitted.keys[i]);
+    const auto start = submitted.trace ? urma_read::TraceNowNs() : 0;
+    const bool drained = submitted.group && submitted.group->Success(submitted.count, remainingMs());
+    const auto reap = submitted.trace ? urma_read::TraceNowNs() : 0;
+    if (submitted.trace && submitted.group) {
+        submitted.trace->groupWaitNs = reap - start;
+    }
+    if (drained) {
+        if (!submitted.directEvents || !nativeSlots_->Erase(submitted.keys.data(), submitted.count)) {
+            for (size_t i = 0; i < submitted.count; ++i) {
+                DeleteEvent(submitted.keys[i]);
+            }
+        }
+        if (submitted.trace) {
+            submitted.trace->eventReapNs = urma_read::TraceNowNs() - reap;
         }
         submitted.credits->Release(submitted.count);
         completed += submitted.count;

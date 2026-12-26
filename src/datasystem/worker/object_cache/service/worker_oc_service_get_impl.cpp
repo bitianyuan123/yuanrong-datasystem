@@ -348,7 +348,13 @@ Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::
                                                const worker::ClientInfo &client)
 {
     auto *summary = rsp.mutable_native_read();
+    summary->set_c4_planes(req.native_read().c4_planes());
     auto start = native_read::Clock::now();
+#ifdef USE_URMA
+    const bool trace = UrmaManager::TraceNativeReads();
+#else
+    constexpr bool trace = false;
+#endif
     uint64_t total = 0;
     std::vector<std::string> cold;
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -363,6 +369,7 @@ Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::
     }
     summary->set_binds(cold.size());
     summary->set_hits(keys.size() - cold.size());
+    auto phase = trace ? native_read::Clock::now() : start;
     auto dest = std::make_shared<ShmUnit>();
     const auto meta = GetMetadataSize();
     {
@@ -373,41 +380,48 @@ Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::
     uint64_t base, size;
     GetSegmentInfoFromShmUnit(dest, pointer, base, size);
     pointer += meta;
-    struct Range { size_t key; int index; };
-    std::vector<Range> rows;
-    rows.reserve(req.read_size_list_size());
+    if (trace) {
+        summary->set_trace_proxy_alloc_ns(native_read::Elapsed(phase));
+        phase = native_read::Clock::now();
+    }
+    native_read::GrantedSpans rows(req.read_size_list_size());
     for (size_t begin = 0; begin < groups.size();) {
         auto &src = state.bindings.at(keys[begin]);
         const auto &addr = src.urma_info().request_address();
-        rows.clear();
+        rows.Reset();
         uint64_t bytes = 0;
         size_t end = begin;
-        while (end < groups.size() && state.bindings.at(keys[end]).instance_id() == src.instance_id()) {
+        while (end < groups.size()) {
+            const auto &grant = state.bindings.at(keys[end]);
+            if (grant.instance_id() != src.instance_id()) {
+                break;
+            }
             const auto &group = groups[end];
             for (int j = 0; j < group.count; ++j) {
-                rows.push_back({ end, group.first + j });
+                const auto idx = group.first + j;
+                RETURN_IF_NOT_OK(rows.Append(grant, req.read_offset_list(idx), req.read_size_list(idx)));
             }
             bytes += group.bytes;
             ++end;
         }
         auto submit = [&](const auto &spans, NativeReadStats &stats) {
             auto remaining = [] { return reqTimeoutDuration.CalcRealRemainingTime(); };
-            auto rc = UrmaReadRanges(spans, base, size, pointer, bytes, stats, remaining);
+            auto rc = UrmaReadRanges(spans, base, size, pointer, bytes, stats, remaining, req.native_read().c4_planes());
             if (rc.GetCode() == K_URMA_NEED_CONNECT && !stats.wrs && stats.drained) {
                 auto reconnect = TryReconnectRemoteWorker(HostPort(addr.host(), addr.port()).ToString(), rc);
                 if (reconnect.GetCode() == K_TRY_AGAIN) {
                     stats = {};
-                    return UrmaReadRanges(spans, base, size, pointer, bytes, stats, remaining);
+                    return UrmaReadRanges(spans, base, size, pointer, bytes, stats, remaining, req.native_read().c4_planes());
                 }
                 return reconnect;
             }
             return rc;
         };
         NativeReadReplyPb part;
-        RETURN_IF_NOT_OK(native_read::Execute(
-            state, rows, [&](Range row) -> const std::string & { return keys[row.key]; },
-            [&](Range row) { return req.read_offset_list(row.index); },
-            [&](Range row) { return req.read_size_list(row.index); }, bytes, dest, part, submit, &access));
+        if (trace) {
+            summary->set_trace_proxy_assemble_ns(summary->trace_proxy_assemble_ns() + native_read::Elapsed(phase));
+        }
+        RETURN_IF_NOT_OK(rows.Read(state, bytes, dest, part, submit, &access));
         summary->set_bytes(summary->bytes() + part.bytes());
         summary->set_posts(summary->posts() + part.posts());
         summary->set_wrs(summary->wrs() + part.wrs());
@@ -422,6 +436,9 @@ Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::
         native_read::MergeSchedule(part, *summary);
         pointer += bytes;
         begin = end;
+        if (trace) {
+            phase = native_read::Clock::now();
+        }
     }
     CHECK_FAIL_RETURN_STATUS(client.AcceptsNativeReads(), K_NOT_READY, "Native read client detached during READ");
     dest->id = ShmKey::Intern(GetStringUuid());
@@ -434,6 +451,10 @@ Status WorkerOcServiceGetImpl::ReadNativeWindow(const GetReqPb &req, const std::
     view->set_data_size(total);
     view->set_metadata_size(meta);
     view->set_is_seal(true);
+    if (trace) {
+        summary->set_trace_proxy_publish_ns(native_read::Elapsed(phase));
+        summary->set_trace_proxy_window_ns(native_read::Elapsed(start));
+    }
     return Status::OK();
 }
 
@@ -479,6 +500,8 @@ Status WorkerOcServiceGetImpl::HandleNativeRead(const GetReqPb &req, const std::
 {
     using Op = NativeReadRequestPb;
     const auto &request = req.native_read();
+    CHECK_FAIL_RETURN_STATUS(!request.c4_planes() || request.operation() == Op::READ, K_INVALID,
+                             "C4 scatter requires a READ");
     CHECK_FAIL_RETURN_STATUS(request.session().size() == UUID_SIZE && !req.client_id().empty(), K_INVALID,
                              "Missing native read session");
     auto client = ClientManager::Instance().GetClientInfo(ClientKey::Intern(req.client_id()));

@@ -221,3 +221,13 @@
 - Depth counts apply per physical peer invocation. Peaks are maxima, not additive. pipeline_cap
   and chain_limit identify the issuer's settings. Legacy replies have zero diagnostics. The same
   lease, session fencing, CQ drain and SHM ownership rules apply to all policies.
+
+### Native proxy window
+
+- ReadNativeWindow appends each checked interval to GrantedSpans using a pinned peer binding.
+  Never retain those references beyond submission and drain. Check the per-peer byte sum and
+  quarantine missing completions. A READ may request two destination SGEs for a single C4 source.
+  Within each grant the destination contains all selected values followed by their scales.
+- DS_NATIVE_READ_TRACE=1 exposes proxy allocation, assembly, publication and total window time.
+  Compare these with READ time on the same request before attributing client RPC residuals to queues.
+  Run NativeReadSessionTest and NativeRows. Default READ, release, and recovery remain compatible.

@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <time.h>
 
 namespace datasystem {
 namespace urma_read {
@@ -26,6 +27,21 @@ inline uint64_t TraceNowNs()
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+inline uint64_t ThreadTimeNs()
+{
+    timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
+        return 0;
+    }
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
+}
+
+inline uint64_t ThreadElapsedNs(uint64_t start)
+{
+    const auto end = ThreadTimeNs();
+    return start && end > start ? end - start : 0;
 }
 
 struct PollTiming {
@@ -57,6 +73,15 @@ struct ChainTrace {
     uint64_t postBegin = 0;
     uint64_t postEnd = 0;
     uint64_t laneAcquire = 0;
+    uint64_t prepareNs = 0;
+    uint64_t eventBuildNs = 0;
+    uint64_t groupWaitNs = 0;
+    uint64_t eventReapNs = 0;
+    uint64_t eventBlocks = 0;
+    uint64_t eventEntries = 0;
+    uint64_t wrMetricSamples = 0;
+    uint64_t eventAllocNs = 0;
+    uint64_t eventIndexNs = 0;
 };
 
 struct TraceWindows {
@@ -104,6 +129,17 @@ struct BatchTrace {
     uint64_t earlyCqe = 0;
     uint64_t creditWaitNs = 0;
     uint64_t laneAcquireNs = 0;
+    uint64_t prepareNs = 0;
+    uint64_t eventBuildNs = 0;
+    uint64_t groupWaitNs = 0;
+    uint64_t eventReapNs = 0;
+    uint64_t postCpuNs = 0;
+    uint64_t waitCpuNs = 0;
+    uint64_t eventBlocks = 0;
+    uint64_t eventEntries = 0;
+    uint64_t wrMetricSamples = 0;
+    uint64_t eventAllocNs = 0;
+    uint64_t eventIndexNs = 0;
 
     void Observe(const ChainTrace &chain, uint64_t waitBegin, uint64_t returned)
     {
@@ -114,6 +150,15 @@ struct BatchTrace {
         }
         ++chains;
         laneAcquireNs += chain.laneAcquire;
+        prepareNs += chain.prepareNs;
+        eventBuildNs += chain.eventBuildNs;
+        groupWaitNs += chain.groupWaitNs;
+        eventReapNs += chain.eventReapNs;
+        eventBlocks += chain.eventBlocks;
+        eventEntries += chain.eventEntries;
+        wrMetricSamples += chain.wrMetricSamples;
+        eventAllocNs += chain.eventAllocNs;
+        eventIndexNs += chain.eventIndexNs;
         postCallNs += chain.postEnd - chain.postBegin;
         pollToNotifyNs += chain.notify - chain.poll.end;
         if (chain.postEnd < chain.poll.begin && intervals.count < intervals.values.size()) {

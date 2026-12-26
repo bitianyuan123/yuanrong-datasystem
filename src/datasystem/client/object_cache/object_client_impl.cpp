@@ -3143,6 +3143,7 @@ Status ObjectClientImpl::NativeReadRpc(NativeReadRequestPb::Operation op, const 
         control.set_session(nativeReader_.id);
     }
     control.set_sequence(nativeReader_.NextSequence());
+    control.set_c4_planes(plan && plan->c4Planes);
     std::shared_ptr<IClientWorkerApi> worker;
     std::unique_ptr<Raii> raii;
     RETURN_IF_NOT_OK(GetAvailableWorkerApi(worker, raii));
@@ -3607,7 +3608,8 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
     auto submit = [&](const auto &spans, NativeReadStats &stats) {
         auto read = [&] {
             return UrmaReadRanges(spans, window.base, window.length, reinterpret_cast<uintptr_t>(window.data),
-                                  total, stats, [] { return ApiDeadline::Instance().ApiRemainingUs() / 1000; });
+                                  total, stats, [] { return ApiDeadline::Instance().ApiRemainingUs() / 1000; },
+                                  plan && plan->c4Planes);
         };
         auto rc = read();
         if (rc.GetCode() != K_URMA_NEED_CONNECT || stats.wrs || !stats.drained) {
@@ -3743,6 +3745,7 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
         summary.Swap(result.mutable_native_read());
     } else {
         RETURN_IF_NOT_OK(PullNativeRanges(keys, ranges, total, window, summary, guard, sample ? &*sample : nullptr, plan));
+        summary.set_c4_planes(plan && plan->c4Planes);
     }
     if (sample) {
         sample->Mark(mode == "worker" ? Profile::PROXY_MAP : Profile::DIRECT_EXECUTE);
@@ -3750,9 +3753,14 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
     auto data = reinterpret_cast<uintptr_t>(window.data);
     CHECK_FAIL_RETURN_STATUS(window.base && data >= window.base && data - window.base < window.length
                                  && total <= window.length - (data - window.base)
+                                 && summary.c4_planes() == (plan && plan->c4Planes)
+                                 && (!summary.c4_planes() || summary.dst_sges() == 2 * summary.wrs())
                                  && summary.bytes() == total && summary.wrs() && summary.completed() == summary.wrs(),
                              K_RUNTIME_ERROR, "Native result size or completion mismatch");
     state.Record(summary);
+    if (summary.c4_planes()) {
+        ++state.counters["c4_plane_batches"];
+    }
     if (plan) {
         ++state.counters["compact_plan_batches"];
         state.counters["compact_plan_keys"] += plan->keys.size();

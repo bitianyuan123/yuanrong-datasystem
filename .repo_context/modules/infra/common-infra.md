@@ -115,6 +115,15 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     session. A strict intersection proves overlapping post-to-poll intervals, not concurrent DMA on the wire.
     Partial errors are drained and excluded. `native_read_session_test.cpp` exercises counter aggregation.
     Grouped events share the completion group's owned copy of the peer address and instance until final release.
+  - Compare native READ event registration at process startup with `DS_NATIVE_READ_EVENTS=0` (default),
+    `1` (grouped READs allocate an event block and retain individual TBB entries), and `2` (also try a 4096-slot
+    per-rail index with full request ID checks). A busy slot routes the whole chain to TBB. Unposted suffixes
+    and failed or late CQEs retain per-WR handling. Only successful, fully drained groups use bulk removal.
+    `DS_NATIVE_READ_WR_METRICS=0` skips the READ inflight histogram. Default 1 keeps a sample per WR.
+    Trace fields split preparation, event construction, group wait and event removal. Allocation/index time
+    is a subset of event construction for block modes. Thread CPU time covers the issuing thread only.
+    Compare `trace_event_entries` (TBB), `trace_event_blocks` and `trace_wr_metric_samples` with WR count
+    only after checking that every successful post has a valid trace. Disable tracing for final throughput.
   - Native READ uses one CQ poller per rail. In event mode the poller rearms before draining and dispatches each
     batch immediately. `common/rdma/native_read_plan.h` limits each rail to `DS_NATIVE_READ_PIPELINE` chains.
     With depth above one, `DS_NATIVE_READ_REFILL=1` (default) replenishes a free slot without a whole-wave
