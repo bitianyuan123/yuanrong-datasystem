@@ -15,12 +15,137 @@
  */
 
 #include <gtest/gtest.h>
+#include "datasystem/common/rdma/native_read_plan.h"
 #include "datasystem/common/object_cache/native_row_index.h"
 
 namespace datasystem::native_rows {
 namespace {
 const Layout c4{ 64, 37440, { { 0, 576, 576 }, { 36864, 8, 8 } } };
 const Layout linear{ 1, 584, { { 0, 576, 576 }, { 576, 8, 8 } } };
+
+const Layout interleaved{ 64, 37376, { { 0, 584, 576 }, { 576, 584, 8 } } };
+
+TEST(NativeRows, ValidatedLayoutStillChecksEveryDestinationAndSource)
+{
+    auto selection = Select({ { 0, 63, 64 } }, 64, 65);
+    auto build = [&](uint64_t bound) {
+        return Build(*selection, { 37376 }, { { 0, 0 } }, interleaved, c4, { bound });
+    };
+    EXPECT_THROW(build(37440 + 36864 + 7), std::invalid_argument);
+    EXPECT_TRUE(build(37440 + 36864 + 8));
+    selection->items[0].target = UINT64_MAX;
+    EXPECT_THROW(build(INT64_MAX), std::invalid_argument);
+    selection->items[0].target = 0;
+    selection->items[0].row = 64;
+    EXPECT_THROW(build(37440), std::invalid_argument);
+    selection->items[0].row = 0;
+    selection->items[0].page = SIZE_MAX;
+    EXPECT_THROW(build(37440), std::invalid_argument);
+}
+
+TEST(NativeRows, InterleavedKeepsTwoTargetSpansAndMergesOnlyAdjacentRows)
+{
+    auto selection = Select({ { 0, 11, 4 }, { 0, 10, 5 }, { 0, 11, 8 } }, 64, 64);
+    auto plan = Build(*selection, { 37376 }, { { 0, 0 } }, interleaved, c4, { 37440 });
+    ASSERT_TRUE(plan);
+    ASSERT_EQ(plan->ranges.size(), 1U);
+    EXPECT_EQ(plan->ranges[0].offset, 10 * 584U);
+    EXPECT_EQ(plan->size, 1168U);
+    EXPECT_EQ(plan->copied, 1752U);
+    EXPECT_FALSE(plan->c4Planes);
+    ASSERT_EQ(plan->spans.size(), 6U);
+    EXPECT_EQ(plan->spans[0], (Row{ 584, 4 * 576, 576 }));
+    EXPECT_EQ(plan->spans[1], (Row{ 1160, 36864 + 4 * 8, 8 }));
+    EXPECT_EQ(plan->spans[4][0], 584);
+    EXPECT_FALSE(IsInterleavedC4(c4));
+    EXPECT_FALSE(IsInterleavedC4(linear));
+}
+
+TEST(NativeRows, SparsePlanesKeepParentBoundariesAndDuplicateSelections)
+{
+    Plan plan;
+    plan.keys = { "a", "b" };
+    plan.sizes = { 1168, 584 };
+    plan.size = 1752;
+    plan.ranges = { { 0, 0, 584 }, { 0, 1168, 584 }, { 1, 0, 584 } };
+    for (int offset : { 584, 0, 584, 1168 }) {
+        plan.spans.push_back({ offset, 0, 576 });
+        plan.spans.push_back({ offset + 576, 0, 8 });
+    }
+    ScatterC4({ { 0, 0, 2 }, { 0, 1168, 0 }, { 0, 1168, 4 }, { 1, 0, 6 } }, plan);
+    EXPECT_TRUE(plan.c4Planes);
+    EXPECT_TRUE(ValidReadPlan(plan));
+    std::vector<int64_t> offsets;
+    for (const auto &span : plan.spans) {
+        offsets.push_back(span[0]);
+    }
+    EXPECT_EQ(offsets, (std::vector<int64_t>{ 576, 1160, 0, 1152, 576, 1160, 1168, 1744 }));
+    plan.ranges.front().offset = 1;
+    EXPECT_FALSE(ValidReadPlan(plan));
+}
+
+struct Remote {
+    uint64_t base;
+    uint64_t seg_va() const { return base; }
+    uint64_t seg_data_offset() const { return 0; }
+    std::string client_id() const { return {}; }
+    const Remote &request_address() const { return *this; }
+    std::string host() const { return "worker"; }
+    int port() const { return 7; }
+};
+struct Source {
+    const Remote &remote;
+    uint64_t offset;
+    uint64_t length;
+    std::string instanceId = "b";
+};
+
+TEST(NativeRows, PlaneSgeStaysWithinGrantAndWholeRowOnEachRail)
+{
+    const Remote a{ 2048 }, b{ 2048 };
+    std::vector<Source> rows{ { a, 0, 584 }, { a, 1168, 584 }, { b, 2336, 584 } };
+    urma_read::Plan plan;
+    ASSERT_TRUE(urma_read::Build(rows, 8192, 1752, 584, 2, 0, plan, 1, 1, true));
+    ASSERT_EQ(plan.rails[0].size(), 2U);
+    ASSERT_EQ(plan.rails[1].size(), 1U);
+    const auto &second = plan.rails[0][1];
+    EXPECT_EQ(second.source, 3216U);
+    EXPECT_EQ(second.destination, 8192 + 576U);
+    EXPECT_EQ(second.destination + second.scaleDelta, 8192 + 1160U);
+    EXPECT_EQ(plan.rails[0][0].scaleDelta, 1152U);
+    EXPECT_EQ(plan.rails[1][0].destination, 8192 + 1168U);
+    EXPECT_EQ(plan.rails[1][0].scaleDelta, 576U);
+    for (const auto &bad : std::vector<Source>{ { a, 1, 584 }, { b, 0, 583 } }) {
+        urma_read::Plan invalid;
+        EXPECT_FALSE(urma_read::Build(std::vector<Source>{ bad }, 8192, bad.length, 584, 1, 0, invalid, 1, 1, true));
+    }
+    urma_read::Plan invalid;
+    EXPECT_FALSE(urma_read::Build(rows, 8192, 1752, 583, 1, 0, invalid, 1, 1, true));
+    EXPECT_FALSE(urma_read::Build(rows, 8192, 1751, 584, 1, 0, invalid, 1, 1, true));
+}
+
+TEST(NativeRows, FourTimesSixtyFourHasNoReadAmplification)
+{
+    std::vector<Row> selected;
+    std::vector<Slice> slices;
+    for (int i = 0; i < 256; ++i) {
+        selected.push_back({ i / 64, (i % 64) * 64, i });
+        slices.push_back({ static_cast<size_t>(i / 64), (i % 64) * 37376U });
+    }
+    auto selection = Select(selected, 64, 256);
+    auto plan = Build(*selection, std::vector<uint64_t>(4, 64 * 37376), slices, interleaved, c4, { 4 * 37440 });
+    ASSERT_TRUE(plan);
+    EXPECT_EQ(plan->ranges.size(), 256U);
+    EXPECT_EQ(plan->spans.size(), 512U);
+    EXPECT_EQ(plan->size, 149504U);
+    for (auto &slice : slices) {
+        slice[1] = slice[1] / 37376 * 37440;
+    }
+    plan = Build(*selection, std::vector<uint64_t>(4, 64 * 37440), slices, c4, c4, { 4 * 37440 });
+    ASSERT_TRUE(plan);
+    EXPECT_EQ(plan->ranges.size(), 512U);
+    EXPECT_EQ(plan->size, 149504U);
+}
 
 TEST(NativeRows, DenseAndSparseDestinationsEnforceTheSameConflicts)
 {

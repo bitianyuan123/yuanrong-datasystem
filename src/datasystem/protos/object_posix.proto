@@ -269,6 +269,7 @@ message NativeReadRequestPb {
   bytes session = 2;
   uint64 sequence = 3;
   bytes retired_registration = 4;
+  bool c4_planes = 5;
 }
 
 message NativeReadGrantPb {
@@ -324,6 +325,22 @@ message NativeReadReplyPb {
   uint64 trace_early_cqe = 43;
   uint64 trace_credit_wait_ns = 44;
   uint64 trace_lane_acquire_ns = 45;
+  uint64 trace_prepare_ns = 46;
+  uint64 trace_event_build_ns = 47;
+  uint64 trace_group_wait_ns = 48;
+  uint64 trace_event_reap_ns = 49;
+  uint64 trace_post_cpu_ns = 50;
+  uint64 trace_wait_cpu_ns = 51;
+  uint64 trace_event_blocks = 52;
+  uint64 trace_event_entries = 53;
+  uint64 trace_wr_metric_samples = 54;
+  uint64 trace_event_alloc_ns = 55;
+  uint64 trace_event_index_ns = 56;
+  uint64 trace_proxy_alloc_ns = 57;
+  uint64 trace_proxy_assemble_ns = 58;
+  uint64 trace_proxy_publish_ns = 59;
+  uint64 trace_proxy_window_ns = 60;
+  bool c4_planes = 80;
 }
 
 message GetReqPb {

@@ -139,19 +139,14 @@ struct Layout {
     uint64_t bytes;
     std::vector<Segment> segments;
 
-    uint64_t Offset(uint64_t row, size_t part, uint64_t bound) const
+    void Validate() const
     {
-        const auto &[base, stride, length] = segments[part];
-        if (!rows || !bytes || bytes > MAX_BYTES || !length || length > bytes || base > bytes - length
-            || stride < length || rows - 1 > (bytes - length - base) / stride || row / rows > bound / bytes) {
-            throw std::invalid_argument("Invalid native row layout");
+        for (const auto &[base, stride, length] : segments) {
+            if (!rows || !bytes || bytes > MAX_BYTES || !length || length > bytes || base > bytes - length
+                || stride < length || rows - 1 > (bytes - length - base) / stride) {
+                throw std::invalid_argument("Invalid native row layout");
+            }
         }
-        const auto block = row / rows * bytes;
-        const auto off = base + (row % rows) * stride;
-        if (off + length > bound - block) {
-            throw std::invalid_argument("Native row exceeds buffer");
-        }
-        return block + off;
     }
 };
 
@@ -167,6 +162,7 @@ struct Plan {
     std::vector<uint64_t> sizes;
     uint64_t size = 0;
     uint64_t copied = 0;
+    bool c4Planes = false;
 };
 
 inline bool CompactPlanEnabled()
@@ -197,7 +193,8 @@ inline bool ValidReadPlan(const Plan &plan)
         const auto previous = total;
         while (cursor < plan.ranges.size() && plan.ranges[cursor].key == i) {
             const auto &part = plan.ranges[cursor++];
-            if (!part.length || part.offset < end || part.length > plan.size - total
+            if ((plan.c4Planes && (part.length != 584 || part.offset % 584))
+                || !part.length || part.offset < end || part.length > plan.size - total
                 || part.offset > UINT64_MAX - part.length) {
                 return false;
             }
@@ -233,7 +230,45 @@ struct Piece {
     size_t index;
 };
 
-inline bool Compact(std::vector<Piece> &pieces, Plan &out)
+inline bool IsInterleavedC4(const Layout &src)
+{
+    return src.rows == 64 && src.bytes == 64 * 584 && src.segments.size() == 2
+           && src.segments[0] == Segment{ 0, 584, 576 } && src.segments[1] == Segment{ 576, 584, 8 };
+}
+
+inline bool C4PlanesEnabled()
+{
+    static const bool enabled = [] {
+        const char *setting = std::getenv("DS_NATIVE_READ_C4_PLANES");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return enabled && CompactPlanEnabled();
+}
+
+// Each parent owns one compact window. Duplicate rows keep the same two offsets.
+inline void ScatterC4(const std::vector<Piece> &pieces, Plan &out)
+{
+    if (std::any_of(out.ranges.begin(), out.ranges.end(), [](const auto &range) {
+            return range.length != 584 || range.offset % 584;
+        })) {
+        return;
+    }
+    size_t key = SIZE_MAX;
+    int64_t base = 0;
+    for (const auto &p : pieces) {
+        auto &value = out.spans[p.index];
+        if (p.key != key) {
+            key = p.key;
+            base = value[0];
+        }
+        const auto row = (value[0] - base) / 584;
+        value[0] = base + row * 576;
+        out.spans[p.index + 1][0] = base + static_cast<int64_t>(out.sizes[key] / 584) * 576 + row * 8;
+    }
+    out.c4Planes = true;
+}
+
+inline bool Compact(std::vector<Piece> &pieces, Plan &out, bool interleaved = false)
 {
     auto bySource = [](const Piece &a, const Piece &b) {
         return std::tie(a.key, a.source) < std::tie(b.key, b.source);
@@ -244,7 +279,7 @@ inline bool Compact(std::vector<Piece> &pieces, Plan &out)
     size_t count = 0;
     for (const auto &p : pieces) {
         auto &span = out.spans[p.index];
-        const auto length = static_cast<uint64_t>(span[2]);
+        const auto length = interleaved ? uint64_t{ 584 } : static_cast<uint64_t>(span[2]);
         const bool newKey = out.ranges.empty() || out.ranges.back().key != p.key;
         if (newKey) {
             count = 0;
@@ -258,6 +293,9 @@ inline bool Compact(std::vector<Piece> &pieces, Plan &out)
         auto &range = out.ranges.back();
         const auto relative = p.source - range.offset;
         span[0] = static_cast<int64_t>(out.size - range.length + relative);
+        if (interleaved) {
+            out.spans[p.index + 1][0] = span[0] + 576;
+        }
         if (relative + length > range.length) {
             const auto extra = relative + length - range.length;
             if (extra > MAX_BYTES - out.size) {
@@ -284,40 +322,61 @@ inline std::shared_ptr<Plan> Build(const Selection &selection, const std::vector
     if (bounds.size() > MAX_SPANS / selection.items.size() / src.segments.size()) {
         return nullptr;
     }
+    src.Validate();
+    dst.Validate();
+    for (size_t i = 0; i < src.segments.size(); ++i) {
+        if (src.segments[i][2] != dst.segments[i][2]) {
+            throw std::invalid_argument("Incompatible native segments");
+        }
+    }
     auto result = std::make_shared<Plan>();
     std::vector<Piece> pieces;
     const size_t count = bounds.size() * selection.items.size() * src.segments.size();
     result->sizes.resize(lengths.size());
     result->spans.reserve(count);
     result->ranges.reserve(count);
-    pieces.reserve(count);
+    const bool joined = IsInterleavedC4(src);
+    pieces.reserve(joined ? count / 2 : count);
     for (size_t layer = 0; layer < bounds.size(); ++layer) {
         if (bounds[layer] > INT64_MAX) {
             throw std::invalid_argument("Native destination too large");
         }
+        const auto bound = bounds[layer];
+        const auto lastBlock = bound / dst.bytes;
         for (const auto &row : selection.items) {
+            const auto block = row.target / dst.rows;
+            const auto position = row.target % dst.rows;
+            if (row.page >= selection.pages.size() || row.row >= src.rows || block > lastBlock) {
+                throw std::invalid_argument("Invalid native row selection");
+            }
+            const auto start = block * dst.bytes;
             const auto &[key, base] = slices[layer * selection.pages.size() + row.page];
             if (key >= lengths.size() || base > lengths[key] || src.bytes > lengths[key] - base || base % src.bytes) {
                 throw std::invalid_argument("Invalid native page slice");
             }
             for (size_t i = 0; i < src.segments.size(); ++i) {
-                const auto length = src.segments[i][2];
-                if (length != dst.segments[i][2]) {
-                    throw std::invalid_argument("Incompatible native segments");
+                const auto &[offset, stride, length] = src.segments[i];
+                const auto from = base + offset + row.row * stride;
+                const auto to = start + dst.segments[i][0] + position * dst.segments[i][1];
+                if (to + length > bound) {
+                    throw std::invalid_argument("Native row exceeds buffer");
                 }
-                const auto from = base + src.Offset(row.row, i, src.bytes);
-                const auto to = dst.Offset(row.target, i, bounds[layer]);
-                pieces.push_back({ key, from, result->spans.size() });
+                if (!joined || !i) {
+                    pieces.push_back({ key, from, result->spans.size() });
+                }
                 result->spans.push_back({ 0, static_cast<int64_t>(to), static_cast<int64_t>(length) });
                 result->copied += length;
             }
         }
     }
-    if (!Compact(pieces, *result)) {
+    if (!Compact(pieces, *result, joined)) {
         return nullptr;
     }
     if (std::find(result->sizes.begin(), result->sizes.end(), 0) != result->sizes.end()) {
         throw std::invalid_argument("Unused native parent");
+    }
+    if (joined && C4PlanesEnabled()) {
+        ScatterC4(pieces, *result);
     }
     return result;
 }

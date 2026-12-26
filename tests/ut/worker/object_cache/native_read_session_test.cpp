@@ -154,6 +154,17 @@ TEST_F(NativeReadSessionTest, TraceRequiresTwoSuccessfulSubmissionsToOneSession)
             stats.trace->chains = stats.trace->waitPending = 1;
             stats.trace->pendingNs = 80;
             stats.trace->notifyToReturnNs = 10;
+            stats.trace->prepareNs = 1;
+            stats.trace->eventBuildNs = 2;
+            stats.trace->groupWaitNs = 3;
+            stats.trace->eventReapNs = 4;
+            stats.trace->postCpuNs = 5;
+            stats.trace->waitCpuNs = 6;
+            stats.trace->eventBlocks = 7;
+            stats.trace->eventEntries = 8;
+            stats.trace->wrMetricSamples = 9;
+            stats.trace->eventAllocNs = 10;
+            stats.trace->eventIndexNs = 11;
             stats.trace->intervals.values[0] = { post, post + 20 };
             stats.trace->intervals.count = 1;
             return ok ? Status::OK() : Status(K_RUNTIME_ERROR, "failed");
@@ -185,6 +196,17 @@ TEST_F(NativeReadSessionTest, TraceRequiresTwoSuccessfulSubmissionsToOneSession)
     EXPECT_EQ(session.counters.at("trace_overlap_ns"), 10U);
     EXPECT_EQ(session.counters.at("trace_pending_ns"), 160U);
     EXPECT_EQ(session.counters.at("trace_notify_to_return_ns"), 20U);
+    EXPECT_EQ(session.counters.at("trace_prepare_ns"), 2U);
+    EXPECT_EQ(session.counters.at("trace_event_build_ns"), 4U);
+    EXPECT_EQ(session.counters.at("trace_group_wait_ns"), 6U);
+    EXPECT_EQ(session.counters.at("trace_event_reap_ns"), 8U);
+    EXPECT_EQ(session.counters.at("trace_post_cpu_ns"), 10U);
+    EXPECT_EQ(session.counters.at("trace_wait_cpu_ns"), 12U);
+    EXPECT_EQ(session.counters.at("trace_event_blocks"), 14U);
+    EXPECT_EQ(session.counters.at("trace_event_entries"), 16U);
+    EXPECT_EQ(session.counters.at("trace_wr_metric_samples"), 18U);
+    EXPECT_EQ(session.counters.at("trace_event_alloc_ns"), 20U);
+    EXPECT_EQ(session.counters.at("trace_event_index_ns"), 22U);
     session.ClearBindings();
     EXPECT_FALSE(session.traceHistory);
 }
@@ -755,6 +777,50 @@ TEST_F(NativeReadSessionTest, GrantControlRoundTrip)
         EXPECT_EQ(ack.bytes(), 0u);
         EXPECT_EQ(ack.wrs(), 0u);
     }
+}
+
+TEST_F(NativeReadSessionTest, GrantedSpansValidateBeforePostingAndResetAtPeerBoundary)
+{
+    GrantedSpans spans(2);
+    const auto &grant = session.bindings.at("x");
+    auto submit = [this](const auto &rows, NativeReadStats &stats) {
+        ++calls;
+        EXPECT_EQ(rows.size(), 1U);
+        EXPECT_EQ(&rows[0].remote, &session.bindings.at("x").urma_info());
+        stats.bytes = rows[0].length;
+        stats.completed = stats.wrs = 1;
+        return Status::OK();
+    };
+    EXPECT_TRUE(spans.Append(grant, 37439, 2).IsError());
+    ASSERT_TRUE(spans.Append(grant, 0, 584).IsOk());
+    EXPECT_TRUE(spans.Read(session, 583, slot, output, submit, nullptr).IsError());
+    EXPECT_EQ(calls, 0);
+    ASSERT_TRUE(spans.Read(session, 584, slot, output, submit, nullptr).IsOk());
+    spans.Reset();
+    ASSERT_TRUE(spans.Append(grant, 37432, 8).IsOk());
+    ASSERT_TRUE(spans.Read(session, 8, slot, output, submit, nullptr).IsOk());
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(output.intervals(), 1U);
+    EXPECT_EQ(output.bytes(), 8U);
+}
+
+TEST_F(NativeReadSessionTest, PlaneWireNeedsExplicitAcknowledgement)
+{
+    GetReqPb req;
+    req.mutable_native_read()->set_operation(Op::READ);
+    req.mutable_native_read()->set_c4_planes(true);
+    GetReqPb decoded;
+    ASSERT_TRUE(decoded.ParseFromString(req.SerializeAsString()));
+    EXPECT_TRUE(decoded.native_read().c4_planes());
+    GetRspPb rsp;
+    EXPECT_FALSE(rsp.native_read().c4_planes());
+    auto *summary = rsp.mutable_native_read();
+    summary->set_c4_planes(true);
+    summary->set_trace_proxy_window_ns(1234);
+    GetRspPb reply;
+    ASSERT_TRUE(reply.ParseFromString(rsp.SerializeAsString()));
+    EXPECT_TRUE(reply.native_read().c4_planes());
+    EXPECT_EQ(reply.native_read().trace_proxy_window_ns(), 1234U);
 }
 
 TEST_F(NativeReadSessionTest, NativeControlRoundTrip)

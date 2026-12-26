@@ -19,6 +19,7 @@ ds_cc_test(
         "object_cache/native_row_plan_test.cpp",
     ],
     deps = [
+        "//src/datasystem/common/rdma:packed_rails",
         "//src/datasystem/common/rpc:rpc_message",
         "//src/datasystem/common/shared_memory:common_shared_memory",
         "//src/datasystem/common/util:raii",

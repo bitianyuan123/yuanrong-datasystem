@@ -52,7 +52,7 @@ Status CheckNativeReadImports(const std::vector<NativeReadSpan> &spans);
 // The caller owns both leases. On error, retain both if stats.drained is false.
 Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBase, uint64_t localSize,
                       uint64_t destination, uint64_t capacity, NativeReadStats &stats,
-                      const std::function<int64_t()> &remainingMs);
+                      const std::function<int64_t()> &remainingMs, bool c4Planes = false);
 
 bool NeedDelayReleaseShmUnit(const Status &status);
 

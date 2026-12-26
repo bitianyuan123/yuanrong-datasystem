@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "datasystem/common/rdma/native_read_events.h"
 #include "datasystem/common/rdma/native_read_trace.h"
 #include "datasystem/common/rdma/packed_rails.h"
 
@@ -114,6 +115,7 @@ struct Piece {
     uint64_t source;
     uint64_t destination;
     uint32_t size;
+    uint32_t scaleDelta = 0;
 };
 
 // Completion and error bits share one atomic word. Repeated CQEs cannot satisfy a missing slot.
@@ -158,6 +160,7 @@ private:
 };
 
 struct Submitted {
+    bool directEvents = false;
     std::shared_ptr<ChainTrace> trace;
     size_t blockedCredits = 0;
     bool canDrain = false;
@@ -228,9 +231,42 @@ struct Plan {
     }
 };
 
+// Bindings stay pinned until drain. Each reference identifies one parent in the ordered plan.
+template <class Span>
+bool BuildC4Planes(const std::vector<Span> &spans, uint64_t destination, uint32_t limit, size_t start,
+                   uint64_t stripe, Plan &plan)
+{
+    if (limit < 584 || spans.size() > MAX_WR) {
+        return false;
+    }
+    for (size_t begin = 0; begin < spans.size();) {
+        size_t end = begin + 1;
+        while (end < spans.size() && &spans[begin].remote == &spans[end].remote) {
+            ++end;
+        }
+        const auto base = destination + begin * 584;
+        for (size_t i = begin; i < end; ++i) {
+            const auto &span = spans[i];
+            const auto segment = span.remote.seg_va();
+            const auto source = segment + span.remote.seg_data_offset() + span.offset;
+            if (span.length != 584 || span.offset % 584 || source > UINT64_MAX - 584) {
+                return false;
+            }
+            const auto value = base + (i - begin) * 576;
+            const auto scale = base + (end - begin) * 576 + (i - begin) * 8;
+            auto &rail = plan.rails[(start + i * 584 / stripe) % plan.ports];
+            rail.push_back({ segment, source, value, 584, static_cast<uint32_t>(scale - value) });
+            plan.longest = std::max(plan.longest, rail.size());
+        }
+        begin = end;
+    }
+    return true;
+}
+
 template <class Span>
 bool Build(const std::vector<Span> &spans, uint64_t destination, uint64_t capacity, uint32_t limit,
-           size_t count, size_t start, Plan &plan, uint64_t threshold = STRIPE_THRESHOLD, size_t activeReads = 0)
+           size_t count, size_t start, Plan &plan, uint64_t threshold = STRIPE_THRESHOLD, size_t activeReads = 0,
+           bool c4Planes = false)
 {
     if (spans.empty() || plan.longest || !count || count > MAX_PACKED_RAILS
         || !destination || capacity > UINT64_MAX - destination || !limit || spans.front().instanceId.empty()) {
@@ -261,6 +297,9 @@ bool Build(const std::vector<Span> &spans, uint64_t destination, uint64_t capaci
     plan.fanout = active;
     for (size_t i = 0; i < active; ++i) {
         plan.rails[(start + i) % count].reserve(std::min(MAX_WR, spans.size() / active + 1));
+    }
+    if (c4Planes) {
+        return total == capacity && BuildC4Planes(spans, destination, limit, start, stripe, plan);
     }
     uint64_t current = 0;
     for (const auto &span : spans) {

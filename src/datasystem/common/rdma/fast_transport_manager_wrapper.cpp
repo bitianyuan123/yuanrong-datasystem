@@ -369,7 +369,7 @@ Status CheckNativeReadImports(const std::vector<NativeReadSpan> &spans)
 
 Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBase, uint64_t localSize,
                       uint64_t destination, uint64_t capacity, NativeReadStats &stats,
-                      const std::function<int64_t()> &remainingMs)
+                      const std::function<int64_t()> &remainingMs, bool c4Planes)
 {
     stats = {};
 #ifdef USE_URMA
@@ -408,6 +408,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     }
     endpoint.groupWait = groupWait != 0;
     endpoint.requireRegistered = requireRegistered != 0;
+    CHECK_FAIL_RETURN_STATUS(!c4Planes || dstSge >= 2, K_NOT_SUPPORTED, "C4 planes require two destination SGEs");
     endpoint.dstSgeLimit = dstSge;
     static const auto threshold = GetUint64FromEnv("DS_NATIVE_READ_STRIPE_BYTES", urma_read::STRIPE_THRESHOLD);
     CHECK_FAIL_RETURN_STATUS(chain && chain <= urma_read::CHAIN, K_INVALID, "DS_NATIVE_READ_CHAIN must be in [1,32]");
@@ -415,7 +416,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     urma_read::ReadPressure pressure(adaptive != 0);
     urma_read::Plan plan;
     CHECK_FAIL_RETURN_STATUS(urma_read::Build(spans, destination, capacity, static_cast<uint32_t>(limit), count,
-                                               nextRail.Next(count), plan, threshold, pressure.Active()),
+                                               nextRail.Next(count), plan, threshold, pressure.Active(), c4Planes),
                              K_INVALID, "Invalid native READ ranges or mixed peer instances");
     // A missing import must be detected before posting any other chain. Only zero-WR failures can refresh.
     if ((plan.multipleSegments && plan.longest > chain) || plan.fanout > 1) {
@@ -435,15 +436,23 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     auto post = [&](size_t rail, const urma_read::Piece *pieces, size_t size, urma_read::Submitted &submitted) {
         CHECK_FAIL_RETURN_STATUS(remainingMs() > 0, K_URMA_WAIT_TIMEOUT, "Native READ deadline before post");
         const auto start = std::chrono::steady_clock::now();
+        const auto cpuStart = stats.trace ? urma_read::ThreadTimeNs() : 0;
         auto rc = manager.PackedRail(rail).PostNativeReads(endpoint, pieces, size, submitted, stats.posts);
+        if (stats.trace) {
+            stats.trace->postCpuNs += urma_read::ThreadElapsedNs(cpuStart);
+        }
         stats.postNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - start).count();
         return rc;
     };
     auto wait = [&](size_t rail, const urma_read::Submitted &submitted, uint64_t &completed) {
         const auto start = std::chrono::steady_clock::now();
+        const auto cpuStart = stats.trace ? urma_read::ThreadTimeNs() : 0;
         auto rc = manager.PackedRail(rail).WaitNativeReads(submitted, remainingMs, completed);
         const auto end = std::chrono::steady_clock::now();
+        if (stats.trace) {
+            stats.trace->waitCpuNs += urma_read::ThreadElapsedNs(cpuStart);
+        }
         stats.waitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
         if (submitted.trace && rc.IsOk()) {
             stats.trace->Observe(*submitted.trace,
@@ -468,6 +477,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     (void)destination;
     (void)capacity;
     (void)remainingMs;
+    (void)c4Planes;
     RETURN_STATUS(K_NOT_SUPPORTED, "Native READ requires a URMA build");
 #endif
 }

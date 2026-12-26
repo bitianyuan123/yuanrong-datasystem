@@ -214,6 +214,17 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
         reply.set_trace_early_cqe(stats.trace->earlyCqe);
         reply.set_trace_credit_wait_ns(stats.trace->creditWaitNs);
         reply.set_trace_lane_acquire_ns(stats.trace->laneAcquireNs);
+        reply.set_trace_prepare_ns(stats.trace->prepareNs);
+        reply.set_trace_event_build_ns(stats.trace->eventBuildNs);
+        reply.set_trace_group_wait_ns(stats.trace->groupWaitNs);
+        reply.set_trace_event_reap_ns(stats.trace->eventReapNs);
+        reply.set_trace_post_cpu_ns(stats.trace->postCpuNs);
+        reply.set_trace_wait_cpu_ns(stats.trace->waitCpuNs);
+        reply.set_trace_event_blocks(stats.trace->eventBlocks);
+        reply.set_trace_event_entries(stats.trace->eventEntries);
+        reply.set_trace_wr_metric_samples(stats.trace->wrMetricSamples);
+        reply.set_trace_event_alloc_ns(stats.trace->eventAllocNs);
+        reply.set_trace_event_index_ns(stats.trace->eventIndexNs);
     }
     if (stats.autoBatches == 0) {
         return;
@@ -251,6 +262,17 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
         total.set_trace_early_cqe(total.trace_early_cqe() + part.trace_early_cqe());
         total.set_trace_credit_wait_ns(total.trace_credit_wait_ns() + part.trace_credit_wait_ns());
         total.set_trace_lane_acquire_ns(total.trace_lane_acquire_ns() + part.trace_lane_acquire_ns());
+        total.set_trace_prepare_ns(total.trace_prepare_ns() + part.trace_prepare_ns());
+        total.set_trace_event_build_ns(total.trace_event_build_ns() + part.trace_event_build_ns());
+        total.set_trace_group_wait_ns(total.trace_group_wait_ns() + part.trace_group_wait_ns());
+        total.set_trace_event_reap_ns(total.trace_event_reap_ns() + part.trace_event_reap_ns());
+        total.set_trace_post_cpu_ns(total.trace_post_cpu_ns() + part.trace_post_cpu_ns());
+        total.set_trace_wait_cpu_ns(total.trace_wait_cpu_ns() + part.trace_wait_cpu_ns());
+        total.set_trace_event_blocks(total.trace_event_blocks() + part.trace_event_blocks());
+        total.set_trace_event_entries(total.trace_event_entries() + part.trace_event_entries());
+        total.set_trace_wr_metric_samples(total.trace_wr_metric_samples() + part.trace_wr_metric_samples());
+        total.set_trace_event_alloc_ns(total.trace_event_alloc_ns() + part.trace_event_alloc_ns());
+        total.set_trace_event_index_ns(total.trace_event_index_ns() + part.trace_event_index_ns());
     }
     if (part.auto_batches() == 0) {
         return;
@@ -526,6 +548,21 @@ struct Session {
             counters["trace_early_cqe"] += stats.trace_early_cqe();
             counters["trace_credit_wait_ns"] += stats.trace_credit_wait_ns();
             counters["trace_lane_acquire_ns"] += stats.trace_lane_acquire_ns();
+            counters["trace_prepare_ns"] += stats.trace_prepare_ns();
+            counters["trace_event_build_ns"] += stats.trace_event_build_ns();
+            counters["trace_group_wait_ns"] += stats.trace_group_wait_ns();
+            counters["trace_event_reap_ns"] += stats.trace_event_reap_ns();
+            counters["trace_post_cpu_ns"] += stats.trace_post_cpu_ns();
+            counters["trace_wait_cpu_ns"] += stats.trace_wait_cpu_ns();
+            counters["trace_event_blocks"] += stats.trace_event_blocks();
+            counters["trace_event_entries"] += stats.trace_event_entries();
+            counters["trace_wr_metric_samples"] += stats.trace_wr_metric_samples();
+            counters["trace_event_alloc_ns"] += stats.trace_event_alloc_ns();
+            counters["trace_event_index_ns"] += stats.trace_event_index_ns();
+            counters["trace_proxy_alloc_ns"] += stats.trace_proxy_alloc_ns();
+            counters["trace_proxy_assemble_ns"] += stats.trace_proxy_assemble_ns();
+            counters["trace_proxy_publish_ns"] += stats.trace_proxy_publish_ns();
+            counters["trace_proxy_window_ns"] += stats.trace_proxy_window_ns();
         }
         if (stats.auto_batches()) {
             counters["peak_active_reads"] = std::max(counters["peak_active_reads"], stats.peak_active_reads());
@@ -643,6 +680,75 @@ inline Status CheckGrant(const NativeReadGrantPb &grant)
     return Status::OK();
 }
 
+class GrantedSpans {
+public:
+    explicit GrantedSpans(size_t count) { spans_.reserve(count); }
+
+    void Reset()
+    {
+        spans_.clear();
+        total_ = 0;
+    }
+
+    Status Append(const NativeReadGrantPb &grant, uint64_t off, uint64_t len)
+    {
+        CHECK_FAIL_RETURN_STATUS(off < grant.size() && len && len <= grant.size() - off && len <= UINT64_MAX - total_,
+                                 K_INVALID, "Invalid native read span");
+        spans_.push_back({ grant.urma_info(), off, len, grant.instance_id() });
+        total_ += len;
+        return Status::OK();
+    }
+
+    template <typename Submit>
+    Status Read(Session &state, uint64_t capacity, const std::shared_ptr<void> &destination, NativeReadReplyPb &reply,
+                Submit &submit, SessionAccess *access)
+    {
+        CHECK_FAIL_RETURN_STATUS(!state.closed && !state.quarantine && destination && !spans_.empty(),
+                                 K_INVALID, "Unavailable native read session");
+        CHECK_FAIL_RETURN_STATUS(total_ == capacity, K_INVALID, "Incomplete native read window");
+        auto start = Clock::now();
+        NativeReadStats stats;
+        Status rc;
+        try {
+            SessionAccess::Io io(access);
+            rc = submit(spans_, stats);
+        } catch (...) {
+            state.Quarantine(destination);
+            throw;
+        }
+        if (!stats.drained) {
+            state.Quarantine(destination);
+        }
+        RETURN_IF_NOT_OK(rc);
+        CHECK_FAIL_RETURN_STATUS(!state.quarantine && stats.drained && stats.bytes == total_ && stats.wrs
+                                     && stats.completed == stats.wrs,
+                                 K_RUNTIME_ERROR, "Missing native READ completion");
+        reply.set_read_ns(Elapsed(start));
+        reply.set_intervals(spans_.size());
+        reply.set_completion_groups(stats.completionGroups);
+        reply.set_dst_sges(stats.dstSges);
+        reply.set_post_ns(stats.postNs);
+        reply.set_wait_ns(stats.waitNs);
+        if (stats.trace && stats.posts > 0 && stats.trace->chains == stats.posts) {
+            if (!state.traceHistory) {
+                state.traceHistory = std::make_unique<urma_read::TraceHistory>();
+            }
+            state.traceHistory->Record(*stats.trace);
+        }
+        RecordSchedule(stats, reply);
+        reply.set_bytes(total_);
+        reply.set_wrs(stats.wrs);
+        reply.set_posts(stats.posts);
+        reply.set_completed(stats.completed);
+        reply.set_rails(stats.rails);
+        return Status::OK();
+    }
+
+private:
+    std::vector<NativeReadSpan> spans_;
+    uint64_t total_ = 0;
+};
+
 template <typename Ranges, typename Key, typename Offset, typename Length, typename Submit>
 Status Execute(Session &state, const Ranges &ranges, Key key, Offset offset, Length length, uint64_t capacity,
                const std::shared_ptr<void> &destination, NativeReadReplyPb &reply, Submit submit,
@@ -650,9 +756,7 @@ Status Execute(Session &state, const Ranges &ranges, Key key, Offset offset, Len
 {
     CHECK_FAIL_RETURN_STATUS(!state.closed && !state.quarantine && destination && !ranges.empty(),
                              K_INVALID, "Unavailable native read session");
-    std::vector<NativeReadSpan> spans;
-    spans.reserve(ranges.size());
-    uint64_t total = 0;
+    GrantedSpans spans(ranges.size());
     auto it = state.bindings.end();
     for (const auto &row : ranges) {
         const auto &name = key(row);
@@ -660,51 +764,9 @@ Status Execute(Session &state, const Ranges &ranges, Key key, Offset offset, Len
             it = state.bindings.find(name);
             CHECK_FAIL_RETURN_STATUS(it != state.bindings.end(), K_NOT_FOUND, "Missing native read grant");
         }
-        const auto &grant = it->second;
-        const auto off = offset(row);
-        const auto len = length(row);
-        CHECK_FAIL_RETURN_STATUS(off < grant.size() && len && len <= grant.size() - off && len <= capacity - total,
-                                 K_INVALID, "Invalid native read span");
-        spans.push_back({ grant.urma_info(), off, len, grant.instance_id() });
-        total += len;
+        RETURN_IF_NOT_OK(spans.Append(it->second, offset(row), length(row)));
     }
-    CHECK_FAIL_RETURN_STATUS(total == capacity, K_INVALID, "Incomplete native read window");
-    auto start = Clock::now();
-    NativeReadStats stats;
-    Status rc;
-    try {
-        SessionAccess::Io io(access);
-        rc = submit(spans, stats);
-    } catch (...) {
-        state.Quarantine(destination);
-        throw;
-    }
-    if (!stats.drained) {
-        state.Quarantine(destination);
-    }
-    RETURN_IF_NOT_OK(rc);
-    CHECK_FAIL_RETURN_STATUS(!state.quarantine && stats.drained && stats.bytes == total && stats.wrs
-                                 && stats.completed == stats.wrs,
-                             K_RUNTIME_ERROR, "Missing native READ completion");
-    reply.set_read_ns(Elapsed(start));
-    reply.set_intervals(ranges.size());
-    reply.set_completion_groups(stats.completionGroups);
-    reply.set_dst_sges(stats.dstSges);
-    reply.set_post_ns(stats.postNs);
-    reply.set_wait_ns(stats.waitNs);
-    if (stats.trace && stats.posts > 0 && stats.trace->chains == stats.posts) {
-        if (!state.traceHistory) {
-            state.traceHistory = std::make_unique<urma_read::TraceHistory>();
-        }
-        state.traceHistory->Record(*stats.trace);
-    }
-    RecordSchedule(stats, reply);
-    reply.set_bytes(total);
-    reply.set_wrs(stats.wrs);
-    reply.set_posts(stats.posts);
-    reply.set_completed(stats.completed);
-    reply.set_rails(stats.rails);
-    return Status::OK();
+    return spans.Read(state, capacity, destination, reply, submit, access);
 }
 }  // namespace native_read
 }  // namespace object_cache

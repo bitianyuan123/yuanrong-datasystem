@@ -1091,6 +1091,15 @@ private:
     // Eid to segment maps mapping for remote jfr and segment.
     TbbUrmaConnectionMap urmaConnectionMap_;
     TbbEventMap tbbEventMap_;
+    using NativeEventBlock = urma_read::EventBlock<UrmaEvent>;
+    uint32_t nativeEventMode_ = 0;
+    uint32_t nativeWrMetrics_ = 1;
+    std::unique_ptr<urma_read::DirectEvents<UrmaEvent>> nativeSlots_;
+    Status RegisterReadBlock(const std::shared_ptr<NativeEventBlock> &block, urma_read::Submitted &out, size_t &created);
+    size_t InflightEvents() const
+    {
+        return tbbEventMap_.size() + (nativeSlots_ ? nativeSlots_->Size() : 0);
+    }
     std::unordered_set<uint64_t> finishedRequests_;
     std::unordered_map<uint64_t, int> failedRequests_;
     static constexpr uint64_t RETAINED_TIMEOUT_EVENT_TTL_MS = 5'000;

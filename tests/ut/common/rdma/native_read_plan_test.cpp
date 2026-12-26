@@ -572,6 +572,112 @@ TEST(NativeReadPlan, GroupRetainsPeerIdentityAcrossSlotReuse)
     EXPECT_EQ(late->Instance(), std::string(96, 'b'));
 }
 
+struct IndexedEvent {
+    explicit IndexedEvent(uint64_t key) : id(key) {}
+    IndexedEvent(const IndexedEvent &) = delete;
+    uint64_t GetRequestId() { return id; }
+    uint64_t id;
+};
+
+using Block = EventBlock<IndexedEvent>;
+static auto MakeBlock(const uint64_t *keys, size_t count)
+{
+    auto block = std::make_shared<Block>(count);
+    for (size_t i = 0; i < count; ++i) {
+        (*block)[i].emplace(keys[i]);
+    }
+    return block;
+}
+
+TEST(NativeReadPlan, DirectEventsRejectCollisionWithoutPublishingAPrefix)
+{
+    DirectEvents<IndexedEvent> events;
+    constexpr uint64_t wrap = uint64_t{ 1 } << 40;
+    uint64_t keys[]{ wrap - 1, 0, 1 };
+    uint64_t conflict[]{ 4094, 4095, 4096 };
+    ASSERT_TRUE(events.TryInsert(keys, 3, MakeBlock(keys, 3)));
+    EXPECT_FALSE(events.TryInsert(conflict, 3, MakeBlock(conflict, 3)));
+    EXPECT_FALSE(events.Erase(conflict + 1, 2));
+    EXPECT_EQ(events.Size(), 3U);
+    std::shared_ptr<IndexedEvent> alias;
+    for (const auto &id : conflict) {
+        EXPECT_FALSE(events.Find(id, alias));
+    }
+    ASSERT_TRUE(events.Erase(keys, 3));
+    ASSERT_TRUE(events.TryInsert(conflict, 3, MakeBlock(conflict, 3)));
+    EXPECT_FALSE(events.Erase(keys, 3));
+    EXPECT_TRUE(events.Find(conflict[1], alias));
+    EXPECT_TRUE(events.Erase(conflict, 3));
+    EXPECT_EQ(events.Size(), 0U);
+}
+
+TEST(NativeReadPlan, IndexedPartialPostKeepsAcceptedPrefixUntilLatePollerReleasesIt)
+{
+    DirectEvents<IndexedEvent> events;
+    uint64_t keys[]{ 63, 64, 65, 66 };
+    auto batch = MakeBlock(keys, 4);
+    std::weak_ptr<Block> lifetime(batch);
+    ASSERT_TRUE(events.TryInsert(keys, 4, batch));
+    batch.reset();
+    ASSERT_TRUE(events.Erase(keys + 2, 2));
+    ASSERT_EQ(events.Size(), 2U);
+    std::promise<void> polled, resume;
+    auto task = std::async(std::launch::async, [&] {
+        std::shared_ptr<IndexedEvent> alias;
+        bool ok = events.Find(keys[1], alias);
+        polled.set_value();
+        resume.get_future().wait();
+        return ok && alias->GetRequestId() == keys[1];
+    });
+    polled.get_future().wait();
+    EXPECT_FALSE(events.Erase(keys, 4));
+    EXPECT_TRUE(events.Erase(keys, 1));
+    EXPECT_TRUE(events.Erase(keys + 1, 1));
+    EXPECT_EQ(events.Size(), 0U);
+    EXPECT_FALSE(lifetime.expired());
+    resume.set_value();
+    EXPECT_TRUE(task.get());
+    EXPECT_TRUE(lifetime.expired());
+}
+
+TEST(NativeReadPlan, DirectEventsConcurrentProducersDoNotSplitAChain)
+{
+    DirectEvents<IndexedEvent> events;
+    uint64_t first[]{ 4095, 4096, 4097 };
+    uint64_t second[]{ 8190, 8191, 8192 };
+    std::promise<void> ready;
+    auto start = ready.get_future().share();
+    auto claim = [&](const uint64_t *keys) {
+        auto block = MakeBlock(keys, 3);
+        start.wait();
+        return events.TryInsert(keys, 3, block);
+    };
+    auto a = std::async(std::launch::async, claim, first);
+    auto b = std::async(std::launch::async, claim, second);
+    ready.set_value();
+    const bool won = a.get();
+    ASSERT_NE(won, b.get());
+    EXPECT_EQ(events.Size(), 3U);
+    EXPECT_FALSE(events.Erase(won ? second : first, 3));
+    EXPECT_TRUE(events.Erase(won ? first : second, 3));
+    EXPECT_EQ(events.Size(), 0U);
+}
+
+TEST(NativeReadPlan, DirectEventsValidateBoundariesBeforePublishing)
+{
+    DirectEvents<IndexedEvent> events;
+    uint64_t keys[]{ 62, 64 };
+    EXPECT_FALSE(events.TryInsert(keys, 2, MakeBlock(keys, 2)));
+    EXPECT_FALSE(events.Erase(keys, 2));
+    EXPECT_FALSE(events.Erase(nullptr, 0));
+    EXPECT_FALSE(events.Erase(keys, 65));
+    ++keys[0];
+    auto block = MakeBlock(keys, 2);
+    (*block)[1].reset();
+    EXPECT_FALSE(events.TryInsert(keys, 2, block));
+    EXPECT_EQ(events.Size(), 0U);
+}
+
 TEST(NativeReadPlan, TraceUsesLastDistinctCqeAndOnlyAfterDrain)
 {
     ChainTrace chain(3);
@@ -583,7 +689,12 @@ TEST(NativeReadPlan, TraceUsesLastDistinctCqeAndOnlyAfterDrain)
     BatchTrace result;
     chain.postBegin = 1;
     chain.postEnd = 2;
+    chain.eventBlocks = 1;
+    chain.eventEntries = 3;
+    chain.wrMetricSamples = 3;
+    chain.eventBuildNs = 50;
     result.Observe(chain, 3, 100);
+    EXPECT_EQ(result.eventBlocks, 0U);
     EXPECT_EQ(result.chains, 0U);
     chain.Complete(1, { 6, 7 });
     chain.Complete(0, { 8, 9 });
@@ -592,6 +703,10 @@ TEST(NativeReadPlan, TraceUsesLastDistinctCqeAndOnlyAfterDrain)
     EXPECT_EQ(chain.poll.end, 7U);
     EXPECT_GE(chain.notify, chain.poll.end);
     result.Observe(chain, 3, chain.notify + 5);
+    EXPECT_EQ(result.eventBlocks, 1U);
+    EXPECT_EQ(result.eventEntries, 3U);
+    EXPECT_EQ(result.wrMetricSamples, 3U);
+    EXPECT_EQ(result.eventBuildNs, 50U);
     ASSERT_EQ(result.chains, 1U);
     EXPECT_EQ(result.waitPending, 1U);
     EXPECT_EQ(result.pendingNs + result.notifyToReturnNs, chain.notify + 2);

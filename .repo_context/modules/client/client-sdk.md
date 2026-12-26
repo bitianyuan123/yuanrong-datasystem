@@ -1468,3 +1468,13 @@ vector+set per failover call.
   use shared futures. Run NativeRowsTest and native_row_plan_test before enabling this on an issuer.
 - Optional DS_NATIVE_READ_TRACE=1 records software post, poll and notification times on the issuing
   process. Keep it off in timing runs. No coverage of physical DMA overlap is implied.
+
+### C4 READ windows
+
+- Native rows distinguish two 64-row layouts by the full segment contract. Interleaved storage has
+  value and scale at offsets 0 and 576 with stride 584. The planner sorts one piece per row and
+  preserves both copy spans, including duplicate selections. Dense adjacent rows use one range.
+- DS_NATIVE_READ_C4_PLANES=1 in the client enables per-parent plane destinations for sparse,
+  row-aligned compact requests. The issuer must allow DS_NATIVE_READ_DST_SGE=2. Check c4_planes
+  acknowledgement and the actual destination count before returning the lease. Mixed versions
+  without acknowledgement fail closed. Default receives contiguous rows. Run NativeRows tests.
