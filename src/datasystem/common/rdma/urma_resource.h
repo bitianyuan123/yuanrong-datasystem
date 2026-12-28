@@ -745,6 +745,15 @@ public:
      */
     Status CreateJetty(std::shared_ptr<UrmaJetty> &jetty, JettyType jettyType = JettyType::SEND);
 
+    size_t NativeReadChains(size_t width) const
+    {
+        if (!nativeJfcCredits_) {
+            return std::max<size_t>(1, urma_read::ReadCredits::LIMIT / width);
+        }
+        const auto sq = (static_cast<size_t>(sendDepth_) * 3 / 4 / width) * nativeReadJettys_;
+        return std::max<size_t>(1, std::min(sq, nativeJfcCredits_->limit / width));
+    }
+
     uint32_t NativeReadJettys() const
     {
         return nativeReadJettys_;

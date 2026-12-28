@@ -275,6 +275,14 @@ message NativeReadReplyPb {
   uint64 parallel_posts = 78;
   uint32 peak_posters = 79;
   bool c4_planes = 80;
+  uint64 fair_batches = 81;
+  uint64 fair_limited_batches = 82;
+  uint64 fair_readers_sum = 83;
+  uint64 fair_depth_sum = 84;
+  uint64 fair_capacity_sum = 85;
+  uint64 trace_credit_retry_ns = 86;
+  uint64 trace_credit_retry_cpu_ns = 87;
+  uint64 early_credit_posts = 88;
 }
 
 message GetReqPb {

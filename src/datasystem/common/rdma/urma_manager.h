@@ -74,6 +74,11 @@ public:
      */
     static UrmaManager &Instance();
 
+    size_t NativeReadChains(size_t width) const
+    {
+        return urmaResource_ ? urmaResource_->NativeReadChains(width) : 1;
+    }
+
     uint64_t MaxNativeReadBytes() const
     {
         return urmaResource_ == nullptr ? 0 : urmaResource_->GetMaxReadSize();

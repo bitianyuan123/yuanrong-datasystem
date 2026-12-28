@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <type_traits>
@@ -46,6 +47,12 @@ struct NativeReadStats {
     uint64_t rails = 0;
     uint64_t completionGroups = 0;
     uint64_t creditStalls = 0;
+    uint64_t fairBatches = 0;
+    uint64_t earlyCreditPosts = 0;
+    uint64_t fairLimitedBatches = 0;
+    uint64_t fairReaders = 0;
+    uint64_t fairDepth = 0;
+    uint64_t fairCapacity = 0;
     uint64_t autoBatches = 0;
     uint64_t autoPipelined = 0;
     uint64_t autoStriped = 0;
@@ -343,6 +350,7 @@ struct Submitted {
     bool directEvents = false;
     std::shared_ptr<ChainTrace> trace;
     size_t blockedCredits = 0;
+    bool earlyCredit = false;
     uint64_t creditEpoch = 0;
     bool canDrain = false;
     std::shared_ptr<ReadCredits> credits;
@@ -352,6 +360,28 @@ struct Submitted {
     size_t count = 0;
     size_t dstSges = 0;
     uint64_t bytes = 0;
+};
+
+// The completion path owns the accepted prefix, including unknown completions after timeout.
+template <class Erase>
+struct UnpostedRead {
+    UnpostedRead(Submitted &work, Erase erase) : work(work), erase(std::move(erase)) {}
+    UnpostedRead(const UnpostedRead &) = delete;
+    UnpostedRead &operator=(const UnpostedRead &) = delete;
+    ~UnpostedRead()
+    {
+        if (reserved > work.count) {
+            work.credits->Release(reserved - work.count);
+        }
+        for (size_t i = work.count; i < created; ++i) {
+            erase(work.keys[i]);
+        }
+    }
+
+    Submitted &work;
+    Erase erase;
+    size_t reserved = 0;
+    size_t created = 0;
 };
 
 // The UDMA READ SQE encodes src[0] and an array of local destinations.
@@ -406,7 +436,61 @@ struct QueueWindow {
     }
 };
 
+// A scheduling hint shared only by calls on the same local rail. Credits remain authoritative.
+struct alignas(128) RailDemand {
+    std::atomic<size_t> readers{ 0 };
+};
+
+class ReadShares {
+public:
+    using Limits = std::array<size_t, MAX_PACKED_RAILS>;
+
+    explicit ReadShares(const Limits &capacity, const Limits &limits = {}) : capacity_(capacity), limits_(limits)
+    {
+        for (size_t i = 0; i < capacity_.size(); ++i) {
+            if (capacity_[i]) {
+                demand_[i].readers.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    ReadShares(const ReadShares &) = delete;
+    ReadShares &operator=(const ReadShares &) = delete;
+
+    ~ReadShares()
+    {
+        for (size_t i = 0; i < capacity_.size(); ++i) {
+            if (capacity_[i]) {
+                demand_[i].readers.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    void Adjust(Limits &maximum, size_t depth, NativeReadStats &stats) const
+    {
+        for (size_t i = 0; i < capacity_.size(); ++i) {
+            if (!capacity_[i]) {
+                continue;
+            }
+            const auto readers = demand_[i].readers.load(std::memory_order_relaxed);
+            const auto share = std::max<size_t>(1, capacity_[i] / readers);
+            const auto ceiling = limits_[i] ? std::min(depth, limits_[i]) : depth;
+            maximum[i] = std::min(ceiling, share);
+            stats.fairLimitedBatches |= share < ceiling;
+            stats.fairReaders = std::max<uint64_t>(stats.fairReaders, readers);
+            stats.fairDepth = stats.fairDepth ? std::min<size_t>(stats.fairDepth, maximum[i]) : maximum[i];
+            stats.fairCapacity = stats.fairCapacity ? std::min<size_t>(stats.fairCapacity, capacity_[i]) : capacity_[i];
+            stats.fairBatches = 1;
+        }
+    }
+
+private:
+    inline static std::array<RailDemand, MAX_PACKED_RAILS> demand_{};
+    const Limits capacity_;
+    const Limits limits_;
+};
+
 struct Plan {
+    ReadShares::Limits railCapacity{};
     std::array<std::vector<Piece>, MAX_PACKED_RAILS> rails;
     size_t longest = 0;
     bool multipleSegments = false;
@@ -730,6 +814,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         }
         stats.rails += pos == 0;
         stats.wrs += out.count;
+        stats.earlyCreditPosts += out.earlyCredit;
         stats.completionGroups += static_cast<bool>(out.group);
         stats.dstSges += out.dstSges;
         stats.railBytes[rail] += out.bytes;
@@ -760,7 +845,14 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
             scratch = std::make_unique<PostTask<Result>[]>(std::min(capacity, burst * MAX_READ_JETTIES));
         }
     }
+    std::optional<ReadShares> shares;
+    if (std::any_of(plan.railCapacity.begin(), plan.railCapacity.end(), [](auto n) { return n != 0; })) {
+        shares.emplace(plan.railCapacity, maximum);
+    }
     while (result.IsOk()) {
+        if (shares) {
+            shares->Adjust(maximum, depth, stats);
+        }
         bool pendingWork = false;
         bool progress = false;
         if constexpr (!std::is_same_v<Parallel, std::nullptr_t>) {

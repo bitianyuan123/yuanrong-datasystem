@@ -144,6 +144,34 @@ TEST_F(NativeReadSessionTest, CompactPlanProxyWireAndDirectAuthorization)
     EXPECT_EQ(calls, 1U);
 }
 
+TEST_F(NativeReadSessionTest, CreditSharingAndStallTraceSurviveProxyReply)
+{
+    NativeReadStats stats;
+    stats.fairBatches = stats.fairLimitedBatches = 1;
+    stats.fairReaders = 8;
+    stats.earlyCreditPosts = 13;
+    stats.fairDepth = 3;
+    stats.fairCapacity = 24;
+    stats.trace = std::make_shared<urma_read::BatchTrace>();
+    stats.trace->creditRetryNs = 500;
+    stats.trace->creditRetryCpuNs = 300;
+    NativeReadReplyPb part;
+    RecordSchedule(stats, part);
+    MergeSchedule(part, output);
+    MergeSchedule(part, output);
+    NativeReadReplyPb wire;
+    ASSERT_TRUE(wire.ParseFromString(output.SerializeAsString()));
+    session.Record(wire);
+    EXPECT_EQ(session.counters.at("fair_batches"), 2U);
+    EXPECT_EQ(session.counters.at("early_credit_posts"), 26U);
+    EXPECT_EQ(session.counters.at("fair_limited_batches"), 2U);
+    EXPECT_EQ(session.counters.at("fair_readers_sum"), 16U);
+    EXPECT_EQ(session.counters.at("fair_depth_sum"), 6U);
+    EXPECT_EQ(session.counters.at("fair_capacity_sum"), 48U);
+    EXPECT_EQ(session.counters.at("trace_credit_retry_ns"), 1000U);
+    EXPECT_EQ(session.counters.at("trace_credit_retry_cpu_ns"), 600U);
+}
+
 TEST_F(NativeReadSessionTest, TraceRequiresTwoSuccessfulSubmissionsToOneSession)
 {
     auto invoke = [&](uint64_t post, bool ok, NativeReadReplyPb &reply) {

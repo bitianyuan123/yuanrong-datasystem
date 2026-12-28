@@ -1886,6 +1886,39 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     CHECK_FAIL_RETURN_STATUS(segment->second && segment->second->Raw()
                                  && segment->second->Raw()->seg.ubva.va == peer.localBase,
                              K_INVALID, "Missing native READ destination");
+    static const auto earlyCredit = GetUint32FromEnv("DS_NATIVE_READ_EARLY_CREDIT", 0);
+    CHECK_FAIL_RETURN_STATUS(earlyCredit <= 1, K_INVALID, "Invalid DS_NATIVE_READ_EARLY_CREDIT");
+    // With one destination SGE each piece costs exactly one credit. Reject before constructing a stalled chain.
+    const bool early = earlyCredit && peer.dstSgeLimit == 1;
+    std::shared_ptr<UrmaJetty> jetty;
+    auto reserve = [&]() -> Status {
+        if (urmaResource_->NativeReadJettys() > 1) {
+            return connection->ReserveNativeReadJetty(*urmaResource_, count, out, jetty);
+        }
+        RETURN_IF_NOT_OK(GetJettyFromConnection(connection, jetty));
+        out.credits = std::shared_ptr<urma_read::ReadCredits>(jetty, &jetty->nativeReadCredits_);
+        if (!out.credits->TryTake(count)) {
+            out.blockedCredits = count;
+            return Status(K_TRY_AGAIN, "Native READ send queue full");
+        }
+        return Status::OK();
+    };
+    urma_read::UnpostedRead pending(out, [this](uint64_t key) { DeleteEvent(key); });
+    uint64_t laneNs = 0;
+    auto admit = [&]() -> Status {
+        const auto start = peer.trace ? urma_read::TraceNowNs() : 0;
+        RETURN_IF_NOT_OK(reserve());
+        pending.reserved = count;
+        out.earlyCredit = early;
+        if (peer.trace) {
+            laneNs = urma_read::TraceNowNs() - start;
+        }
+        return Status::OK();
+    };
+    if (early) {
+        RETURN_IF_NOT_OK(admit());
+    }
+    auto &created = pending.created;
     ReadWork work;
     RETURN_IF_NOT_OK(work.Prepare(pieces, count, *connection, segment->second->Raw(), peer.dstSgeLimit,
                                   std::min<uint64_t>(MaxNativeReadBytes(), UINT32_MAX)));
@@ -1895,28 +1928,14 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     }
     if (peer.trace) {
         out.trace = std::make_shared<urma_read::ChainTrace>(count);
-        out.trace->prepareNs = urma_read::TraceNowNs() - prepareStart;
     }
-    std::shared_ptr<UrmaJetty> jetty;
-    if (urmaResource_->NativeReadJettys() > 1) {
-        RETURN_IF_NOT_OK(connection->ReserveNativeReadJetty(*urmaResource_, count, out, jetty));
-    } else {
-        RETURN_IF_NOT_OK(GetJettyFromConnection(connection, jetty));
-        out.credits = std::shared_ptr<urma_read::ReadCredits>(jetty, &jetty->nativeReadCredits_);
-        if (!out.credits->TryTake(count)) {
-            out.blockedCredits = count;
-            return Status(K_TRY_AGAIN, "Native READ send queue full");
-        }
+    if (!early) {
+        RETURN_IF_NOT_OK(admit());
     }
-    size_t created = 0;
-    Raii cancel([&] {
-        if (out.count < count) {
-            out.credits->Release(count - out.count);
-        }
-        for (size_t i = out.count; i < created; ++i) {
-            DeleteEvent(out.keys[i]);
-        }
-    });
+    if (out.trace) {
+        out.trace->laneAcquire = laneNs;
+        out.trace->prepareNs = urma_read::TraceNowNs() - prepareStart - laneNs;
+    }
     auto *target = connection->GetTargetJetty();
     auto *raw = jetty->Raw();
     CHECK_FAIL_RETURN_STATUS(target && raw,

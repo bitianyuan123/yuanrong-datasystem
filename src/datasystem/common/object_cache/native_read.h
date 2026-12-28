@@ -220,6 +220,12 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
     reply.set_pipeline_cap(stats.pipelineCap);
     reply.set_chain_limit(stats.chainLimit);
     reply.set_credit_stalls(stats.creditStalls);
+    reply.set_early_credit_posts(stats.earlyCreditPosts);
+    reply.set_fair_batches(stats.fairBatches);
+    reply.set_fair_limited_batches(stats.fairLimitedBatches);
+    reply.set_fair_readers_sum(stats.fairReaders);
+    reply.set_fair_depth_sum(stats.fairDepth);
+    reply.set_fair_capacity_sum(stats.fairCapacity);
     if (stats.trace) {
         reply.set_trace_batches(1);
         reply.set_trace_chains(stats.trace->chains);
@@ -236,6 +242,8 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
         reply.set_trace_pending_ns(stats.trace->pendingNs);
         reply.set_trace_early_cqe(stats.trace->earlyCqe);
         reply.set_trace_credit_wait_ns(stats.trace->creditWaitNs);
+        reply.set_trace_credit_retry_ns(stats.trace->creditRetryNs);
+        reply.set_trace_credit_retry_cpu_ns(stats.trace->creditRetryCpuNs);
         reply.set_trace_lane_acquire_ns(stats.trace->laneAcquireNs);
         reply.set_trace_prepare_ns(stats.trace->prepareNs);
         reply.set_trace_event_build_ns(stats.trace->eventBuildNs);
@@ -294,6 +302,12 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
     total.set_chain_limit(part.chain_limit());
     total.set_event_mode_mask(total.event_mode_mask() | part.event_mode_mask());
     total.set_credit_stalls(total.credit_stalls() + part.credit_stalls());
+    total.set_early_credit_posts(total.early_credit_posts() + part.early_credit_posts());
+    total.set_fair_batches(total.fair_batches() + part.fair_batches());
+    total.set_fair_limited_batches(total.fair_limited_batches() + part.fair_limited_batches());
+    total.set_fair_readers_sum(total.fair_readers_sum() + part.fair_readers_sum());
+    total.set_fair_depth_sum(total.fair_depth_sum() + part.fair_depth_sum());
+    total.set_fair_capacity_sum(total.fair_capacity_sum() + part.fair_capacity_sum());
     if (part.trace_batches()) {
         total.set_trace_batches(total.trace_batches() + part.trace_batches());
         total.set_trace_chains(total.trace_chains() + part.trace_chains());
@@ -310,6 +324,8 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
         total.set_trace_pending_ns(total.trace_pending_ns() + part.trace_pending_ns());
         total.set_trace_early_cqe(total.trace_early_cqe() + part.trace_early_cqe());
         total.set_trace_credit_wait_ns(total.trace_credit_wait_ns() + part.trace_credit_wait_ns());
+        total.set_trace_credit_retry_ns(total.trace_credit_retry_ns() + part.trace_credit_retry_ns());
+        total.set_trace_credit_retry_cpu_ns(total.trace_credit_retry_cpu_ns() + part.trace_credit_retry_cpu_ns());
         total.set_trace_lane_acquire_ns(total.trace_lane_acquire_ns() + part.trace_lane_acquire_ns());
         total.set_trace_prepare_ns(total.trace_prepare_ns() + part.trace_prepare_ns());
         total.set_trace_event_build_ns(total.trace_event_build_ns() + part.trace_event_build_ns());
@@ -598,6 +614,16 @@ struct Session {
         counters["wait_ns"] += stats.wait_ns();
         counters["peak_chains"] = std::max(counters["peak_chains"], stats.peak_chains());
         counters["credit_stalls"] += stats.credit_stalls();
+        if (stats.early_credit_posts()) {
+            counters["early_credit_posts"] += stats.early_credit_posts();
+        }
+        if (stats.fair_batches()) {
+            counters["fair_batches"] += stats.fair_batches();
+            counters["fair_limited_batches"] += stats.fair_limited_batches();
+            counters["fair_readers_sum"] += stats.fair_readers_sum();
+            counters["fair_depth_sum"] += stats.fair_depth_sum();
+            counters["fair_capacity_sum"] += stats.fair_capacity_sum();
+        }
         counters["peak_outstanding_wrs"] = std::max(counters["peak_outstanding_wrs"], stats.peak_outstanding_wrs());
         counters["peak_depth"] = std::max(counters["peak_depth"], stats.peak_depth());
         counters["ready_reaps"] += stats.ready_reaps();
@@ -647,6 +673,8 @@ struct Session {
             counters["trace_pending_ns"] += stats.trace_pending_ns();
             counters["trace_early_cqe"] += stats.trace_early_cqe();
             counters["trace_credit_wait_ns"] += stats.trace_credit_wait_ns();
+            counters["trace_credit_retry_ns"] += stats.trace_credit_retry_ns();
+            counters["trace_credit_retry_cpu_ns"] += stats.trace_credit_retry_cpu_ns();
             counters["trace_lane_acquire_ns"] += stats.trace_lane_acquire_ns();
             counters["trace_prepare_ns"] += stats.trace_prepare_ns();
             counters["trace_event_build_ns"] += stats.trace_event_build_ns();
