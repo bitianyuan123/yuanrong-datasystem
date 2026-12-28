@@ -133,6 +133,8 @@ struct BatchTrace {
     uint64_t pendingNs = 0;
     uint64_t earlyCqe = 0;
     uint64_t creditWaitNs = 0;
+    uint64_t creditRetryNs = 0;
+    uint64_t creditRetryCpuNs = 0;
     uint64_t laneAcquireNs = 0;
     uint64_t prepareNs = 0;
     uint64_t eventBuildNs = 0;

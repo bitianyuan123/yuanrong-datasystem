@@ -407,6 +407,8 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     static const auto submitters = GetUint32FromEnv("DS_NATIVE_READ_SUBMITTERS", 1);
     static const auto alignRows = GetUint32FromEnv("DS_NATIVE_READ_ALIGN_ROWS", 0);
     static const auto wrBudget = GetUint32FromEnv("DS_NATIVE_READ_WR_BUDGET", 0);
+    static const auto fairShare = GetUint32FromEnv("DS_NATIVE_READ_FAIR_SHARE", 0);
+    CHECK_FAIL_RETURN_STATUS(fairShare <= 1, K_INVALID, "Invalid DS_NATIVE_READ_FAIR_SHARE");
     CHECK_FAIL_RETURN_STATUS(alignRows <= 1 && wrBudget <= MAX_PACKED_RAILS * urma_read::MAX_PIPELINE * urma_read::CHAIN,
                              K_INVALID, "Invalid READ row alignment or per-call WR budget");
     static const auto postBurst = GetUint32FromEnv("DS_NATIVE_READ_POST_BURST", 1);
@@ -460,6 +462,14 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         plan.Schedule(jetties, chain, boundedDepth, jettyAuto ? pressure.Active() : 1, jettyAuto ? runTarget : 0,
                       jettyAuto ? byteTarget : 0, nextQueue.Next(jetties));
     }
+    if (fairShare) {
+        for (size_t rail = 0; rail < count; ++rail) {
+            if (!plan.rails[rail].empty()) {
+                const auto width = plan.widths[rail] ? plan.widths[rail] : chain;
+                plan.railCapacity[rail] = manager.PackedRail(rail).NativeReadChains(width);
+            }
+        }
+    }
     // A missing import must be detected before posting any other chain. Only zero-WR failures can refresh.
     if ((plan.multipleSegments && (plan.longest > chain || jetties > 1)) || plan.fanout > 1 || submitters > 1) {
         bool first = submitters == 1;
@@ -482,6 +492,11 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         auto &issuer = manager.PackedRail(rail);
         stats.eventModeMask |= issuer.NativeEventModeMask();
         auto rc = issuer.PostNativeReads(endpoint, pieces, size, submitted, stats.posts);
+        if (stats.trace && submitted.blockedCredits && !submitted.count) {
+            stats.trace->creditRetryNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            stats.trace->creditRetryCpuNs += urma_read::ThreadElapsedNs(cpuStart);
+        }
         if (stats.trace) {
             stats.trace->postCpuNs += urma_read::ThreadElapsedNs(cpuStart);
         }

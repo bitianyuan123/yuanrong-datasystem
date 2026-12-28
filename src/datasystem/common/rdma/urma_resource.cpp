@@ -793,6 +793,13 @@ const UrmaJfrInfo &UrmaConnection::GetUrmaJfrInfo() const
     return urmaJfrInfo_;
 }
 
+size_t UrmaResource::NativeReadChains(size_t width) const
+{
+    const size_t lanes = GetEffectiveSendLaneCountPerPeer();
+    const auto tokens = WrTokenCapacity();
+    return std::max<size_t>(1, tokens ? std::min(lanes, tokens / width) : lanes);
+}
+
 UrmaConnection::UrmaConnection(std::unique_ptr<UrmaTargetJetty> tjetty, const UrmaJfrInfo &urmaJfrInfo)
     : targetJetty_(std::move(tjetty)), urmaJfrInfo_(urmaJfrInfo),
       maxInflightJetties_(GetEffectiveSendLaneCountPerPeer())

@@ -1420,6 +1420,8 @@ public:
                                   WrToken reservation, std::shared_ptr<void> localBufferOwner = nullptr);
     UrmaPostResult PostSendWrWithAdmissionRetry(const std::shared_ptr<UrmaJetty> &jetty, urma_jfs_wr_t *first,
                                                 uint32_t count, const std::shared_ptr<void> &localBufferOwner);
+    size_t NativeReadChains(size_t width) const;
+
     uint32_t WrTokenCapacity() const
     {
         return wrTokenBucket_->Capacity();

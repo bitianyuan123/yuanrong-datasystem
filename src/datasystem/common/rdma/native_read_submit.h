@@ -59,6 +59,10 @@ void SubmitParallel(PostTask<Status> *tasks, size_t n, size_t submitters, int64_
         for (auto *t = tasks + i; t && !t->skipped; t = t->next) {
             if (profile) {
                 stats.trace->postCpuNs += t->cpuNs;
+                if (t->out && t->out->blockedCredits && !t->out->count) {
+                    stats.trace->creditRetryNs += t->leave - t->enter;
+                    stats.trace->creditRetryCpuNs += t->cpuNs;
+                }
             }
             if (stats.peakPosters >= n || !t->enter || t->enter >= t->leave) {
                 continue;

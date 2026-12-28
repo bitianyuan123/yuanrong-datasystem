@@ -82,6 +82,189 @@ NativeReadStats RunReadPlan(const Plan &plan, size_t ceiling = DEFAULT_PIPELINE,
     return stats;
 }
 
+TEST(NativeReadPlan, SharePressureFollowsActiveCallsOnEachRail)
+{
+    ReadShares::Limits limits{ 24, 16 };
+    ReadShares::Limits maximum{};
+    NativeReadStats stats;
+    ReadShares self(limits);
+    self.Adjust(maximum, 8, stats);
+    EXPECT_EQ(maximum[0], 8U);
+    EXPECT_EQ(maximum[1], 8U);
+    EXPECT_EQ(stats.fairLimitedBatches, 0U);
+    {
+        std::array<std::optional<ReadShares>, 7> other;
+        for (auto &reader : other) {
+            reader.emplace(ReadShares::Limits{ 24 });
+        }
+        self.Adjust(maximum, 8, stats);
+        EXPECT_EQ(maximum[0], 3U);
+        EXPECT_EQ(maximum[1], 8U);
+        EXPECT_EQ(stats.fairReaders, 8U);
+        EXPECT_EQ(stats.fairLimitedBatches, 1U);
+        EXPECT_EQ(stats.fairDepth, 3U);
+        EXPECT_EQ(stats.fairCapacity, 16U);
+        self.Adjust(maximum, 1, stats);
+        EXPECT_EQ(maximum[0], 1U);
+    }
+    self.Adjust(maximum, 8, stats);
+    EXPECT_EQ(maximum[0], 8U);
+    EXPECT_EQ(stats.fairReaders, 8U);
+    EXPECT_EQ(stats.fairDepth, 1U);
+}
+
+TEST(NativeReadPlan, SharedRailBoundsCreditRetriesWithoutChangingPayload)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 6000, 4096, 1));
+    ASSERT_TRUE(plan.Add(1, 100, 100, 12000, 4096, 1));
+    std::array<std::optional<ReadShares>, 7> peers;
+    for (auto &reader : peers) {
+        reader.emplace(ReadShares::Limits{ 24, 24 });
+    }
+    for (bool fair : { false, true }) {
+        if (fair) {
+            plan.railCapacity = { 24, 24 };
+        }
+        std::array<size_t, 2> active{};
+        NativeReadStats stats;
+        auto post = [&](size_t r, const Piece *, size_t n, Submitted &out) {
+            if (active[r] == 3) {
+                out.blockedCredits = n;
+                return Result{ false };
+            }
+            ++active[r];
+            out.bytes = out.count = n;
+            ++stats.posts;
+            return Result{};
+        };
+        auto wait = [&](size_t r, const Submitted &out, uint64_t &completed) {
+            EXPECT_GT(active[r], 0U);
+            --active[r];
+            completed += out.count;
+            return Result{};
+        };
+        auto ready = [](const Submitted &) { return true; };
+        ASSERT_TRUE(Execute<Result>(plan, stats, post, wait, 32, 8, true, ready).IsOk());
+        EXPECT_EQ(stats.drained, true);
+        EXPECT_EQ(stats.fairLimitedBatches, fair ? 1U : 0U);
+        EXPECT_EQ(stats.creditStalls == 0, fair);
+        EXPECT_EQ(stats.posts, 256U);
+        EXPECT_EQ(stats.completed, 8192U);
+        EXPECT_EQ(stats.bytes, 8192U);
+        EXPECT_LE(stats.peakOutstandingWrs, 192U);
+    }
+}
+
+TEST(NativeReadPlan, ShareHintNeverExceedsPerRailSlotAllocation)
+{
+    ReadShares shares({ 24, 24 }, { 8, 2 });
+    ReadShares::Limits maximum{};
+    NativeReadStats stats;
+    shares.Adjust(maximum, 8, stats);
+    EXPECT_EQ(maximum[0], 8U);
+    EXPECT_EQ(maximum[1], 2U);
+    EXPECT_EQ(stats.fairLimitedBatches, 0U);
+    shares.Adjust(maximum, 1, stats);
+    EXPECT_EQ(maximum[0], 1U);
+    EXPECT_EQ(maximum[1], 1U);
+    shares.Adjust(maximum, 8, stats);
+    EXPECT_EQ(maximum[1], 2U);
+}
+
+TEST(NativeReadPlan, ShrinkingShareDrainsPreviouslyAcceptedParallelBursts)
+{
+    for (bool useReady : { true, false }) {
+        Plan plan;
+        plan.railCapacity = { 8, 8 };
+        plan.fanout = plan.ports = plan.submitters = 2;
+        plan.parallelRails = true;
+        plan.postBurst = 8;
+        ASSERT_TRUE(plan.Add(0, 100, 100, 1000, 1024, 1));
+        ASSERT_TRUE(plan.Add(1, 100, 100, 3000, 1024, 1));
+        plan.Schedule(8, 32, 8, 1, 0, 0, 0);
+        std::array<std::optional<ReadShares>, 7> peers;
+        std::array<size_t, 2> active{};
+        NativeReadStats stats;
+        auto submit = [&](size_t r, size_t count, Submitted &work) {
+            if (peers[0]) {
+                EXPECT_EQ(active[r], 0U);
+            }
+            ++active[r];
+            work.count = count;
+        };
+        auto parallel = [&](size_t, PostTask<Result> *tasks, size_t n) {
+            for (size_t i = 0; i < n; ++i) {
+                for (auto *task = tasks + i; task; task = task->next) {
+                    submit(task->rail, task->count, *task->out);
+                    ++task->posts;
+                }
+            }
+            if (!peers[0]) {
+                EXPECT_EQ(active[0], 8U);
+                EXPECT_EQ(active[1], 8U);
+                for (auto &peer : peers) {
+                    peer.emplace(plan.railCapacity);
+                }
+            }
+        };
+        auto post = [&](size_t r, const Piece *, size_t count, Submitted &work) {
+            ++stats.posts;
+            submit(r, count, work);
+            return Result{};
+        };
+        auto wait = [&](size_t r, const Submitted &out, uint64_t &completed) {
+            EXPECT_GT(active[r], 0U);
+            --active[r];
+            completed += out.count;
+            return Result{};
+        };
+        auto ready = [](const Submitted &) { return true; };
+        ASSERT_TRUE(Execute<Result>(plan, stats, post, wait, 32, 8, true, useReady ? +ready : nullptr, parallel).IsOk());
+        EXPECT_EQ(stats.peakChains, 16U);
+        EXPECT_EQ(stats.fairDepth, 1U);
+        EXPECT_EQ(stats.fairReaders, 8U);
+        EXPECT_EQ(stats.completed, 2048U);
+        EXPECT_EQ(stats.posts, 64U);
+        EXPECT_TRUE(stats.drained);
+    }
+}
+
+TEST(NativeReadPlan, SharedBudgetReleasesOnFailureAndCanGrowDuringRefill)
+{
+    Plan plan;
+    plan.railCapacity = { 3, 2 };
+    ASSERT_TRUE(plan.Add(0, 100, 100, 1000, 512, 1));
+    ASSERT_TRUE(plan.Add(1, 100, 100, 2000, 512, 1));
+    std::optional<ReadShares> other;
+    other.emplace(plan.railCapacity);
+    auto ready = [](const Submitted &) { return true; };
+    for (bool fail : { true, false }) {
+        NativeReadStats stats;
+        auto post = [&](size_t, const Piece *, size_t n, Submitted &out) {
+            ++stats.posts;
+            out.count = fail ? 1 : n;
+            return Result{ !fail };
+        };
+        auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+            completed += out.count;
+            if (!fail) {
+                other.reset();
+            }
+            return Result{};
+        };
+        EXPECT_EQ(Execute<Result>(plan, stats, post, wait, 32, 8, true, ready).IsError(), fail);
+        EXPECT_EQ(stats.fairReaders, 2U);
+        EXPECT_EQ(stats.fairDepth, 1U);
+        EXPECT_EQ(stats.completed, fail ? 1U : 1024U);
+        EXPECT_EQ(stats.peakChains, fail ? 1U : 5U);
+        EXPECT_TRUE(stats.drained);
+    }
+    auto single = RunReadPlan(plan, 8);
+    EXPECT_EQ(single.fairReaders, 1U);
+    EXPECT_EQ(single.peakChains, 5U);
+}
+
 TEST(NativeReadPlan, AlignUniformSpansAcrossFourRailsWithinOneWrBudget)
 {
     std::vector<Span> rows;
