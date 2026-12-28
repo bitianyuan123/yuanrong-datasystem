@@ -168,12 +168,12 @@ void SendRows(UrmaManager &manager, int socketFd, uint8_t *window, size_t size)
         }
         bool posted = false;
         target.packedInstance = &stale;
-        ASSERT_EQ(rail.UrmaGatherWrite(target, spans, false, events[i], std::nullopt, nullptr, &posted).GetCode(),
+        ASSERT_EQ(rail.UrmaGatherWriteTracked(target, spans, false, events[i], std::nullopt, nullptr, &posted).GetCode(),
                   K_URMA_NEED_CONNECT);
         ASSERT_FALSE(posted);
         ASSERT_TRUE(events[i].empty());
         target.packedInstance = &request.urma_instance_id();
-        ASSERT_PACKED_OK(rail.UrmaGatherWrite(target, spans, false, events[i], std::nullopt, nullptr, &posted));
+        ASSERT_PACKED_OK(rail.UrmaGatherWriteTracked(target, spans, false, events[i], std::nullopt, nullptr, &posted));
         ASSERT_TRUE(posted);
         ASSERT_EQ(events[i].size(), 2u);
     }

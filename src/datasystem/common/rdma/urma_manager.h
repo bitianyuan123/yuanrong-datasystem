@@ -449,7 +449,8 @@ public:
                             const uint64_t &readOffset, const uint64_t &readSize, const uint64_t &metaDataSize,
                             uint8_t srcChipId, uint8_t dstChipId, bool blocking, std::vector<uint64_t> &eventKeys,
                             std::shared_ptr<EventWaiter> waiter = nullptr, UrmaWriteFailure *failure = nullptr,
-                            std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt);
+                            std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt,
+                            std::shared_ptr<void> localBufferOwner = nullptr);
 
     /**
      * @brief Acquire the single send lane owned by a worker-to-worker Batch Get RPC.
@@ -468,13 +469,13 @@ public:
      */
     Status UrmaWritePayloadWithLane(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localSegAddress,
                                     const uint64_t &localSegSize, const uint64_t &localObjectAddress,
-                                    const uint64_t &readOffset, const uint64_t &readSize,
-                                    const uint64_t &metaDataSize, uint8_t srcChipId, uint8_t dstChipId,
-                                    bool blocking, std::vector<uint64_t> &eventKeys,
+                                    const uint64_t &readOffset, const uint64_t &readSize, const uint64_t &metaDataSize,
+                                    uint8_t srcChipId, uint8_t dstChipId, bool blocking,
+                                    std::vector<uint64_t> &eventKeys,
                                     const std::shared_ptr<UrmaSendLaneLease> &laneLease,
-                                    std::shared_ptr<EventWaiter> waiter = nullptr,
-                                    UrmaWriteFailure *failure = nullptr,
-                                    std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt);
+                                    std::shared_ptr<EventWaiter> waiter = nullptr, UrmaWriteFailure *failure = nullptr,
+                                    std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt,
+                                    std::shared_ptr<void> localBufferOwner = nullptr);
 
     /**
      * @brief Does a RDMA read from remote worker memory location
@@ -492,7 +493,7 @@ public:
      */
     Status UrmaRead(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localSegAddress, const uint64_t &localSegSize,
                     const uint64_t &localObjectAddress, const uint64_t &dataSize, const uint64_t &metaDataSize,
-                    std::vector<uint64_t> &keys);
+                    std::vector<uint64_t> &keys, std::shared_ptr<void> localBufferOwner = nullptr);
 
     /**
      * @brief Trigger UrmaManager logic to import segment and write payload, without memcopy.
@@ -507,10 +508,11 @@ public:
     Status UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos, bool blocking,
                            std::vector<uint64_t> &eventKeys,
                            std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt,
-                           const UrmaRemoteAddrPb *urmaInfo = nullptr);
+                           const UrmaRemoteAddrPb *urmaInfo = nullptr,
+                           std::shared_ptr<void> localBufferOwner = nullptr);
 
     // A false postAttempted result proves this call never invoked the provider post API.
-    Status UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos, bool blocking,
+    Status UrmaGatherWriteTracked(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos, bool blocking,
                            std::vector<uint64_t> &eventKeys,
                            std::optional<UrmaLateCompletionContext> lateCompletionContext,
                            const UrmaRemoteAddrPb *urmaInfo, bool *postAttempted);
@@ -522,7 +524,8 @@ public:
     Status UrmaGatherWriteWithLane(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos,
                                    bool blocking, std::vector<uint64_t> &eventKeys,
                                    const std::shared_ptr<UrmaSendLaneLease> &laneLease,
-                                   std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt);
+                                   std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt,
+                                   std::shared_ptr<void> localBufferOwner = nullptr);
 
     /**
      * @brief Seal a Batch Get RPC send lane after no more WRs can be created.
@@ -914,6 +917,7 @@ private:
                        bool observeGatherInflightDrain = false, const urma_read::Submitted *batch = nullptr,
                        size_t index = 0);
     struct UrmaWriteArgs {
+        std::shared_ptr<void> localBufferOwner;
         std::shared_ptr<UrmaConnection> connection;
         std::shared_ptr<EventWaiter> waiter;
         std::string remoteAddress;
@@ -928,6 +932,7 @@ private:
     };
 
     struct UrmaGatherWriteContext {
+        std::shared_ptr<void> localBufferOwner;
         std::string remoteAddress;
         TbbUrmaConnectionMap::const_accessor connectionAccessor;
         std::shared_ptr<UrmaConnection> connection;
@@ -962,17 +967,18 @@ private:
     Status UrmaWritePayloadImpl(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localSegAddress,
                                 const uint64_t &localSegSize, const uint64_t &localObjectAddress,
                                 const uint64_t &readOffset, const uint64_t &readSize, const uint64_t &metaDataSize,
-                                uint8_t srcChipId, uint8_t dstChipId, bool blocking,
-                                std::vector<uint64_t> &eventKeys,
+                                uint8_t srcChipId, uint8_t dstChipId, bool blocking, std::vector<uint64_t> &eventKeys,
                                 const std::shared_ptr<UrmaSendLaneLease> &laneLease,
                                 std::shared_ptr<EventWaiter> waiter, UrmaWriteFailure *failure,
-                                std::optional<UrmaLateCompletionContext> lateCompletionContext);
+                                std::optional<UrmaLateCompletionContext> lateCompletionContext,
+                                std::shared_ptr<void> localBufferOwner);
 
     Status UrmaGatherWriteImpl(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos,
                                bool blocking, std::vector<uint64_t> &eventKeys,
                                const std::shared_ptr<UrmaSendLaneLease> &laneLease,
                                std::optional<UrmaLateCompletionContext> lateCompletionContext,
-                               const UrmaRemoteAddrPb *urmaInfo = nullptr, bool *postAttempted = nullptr);
+                               const UrmaRemoteAddrPb *urmaInfo = nullptr,
+                               std::shared_ptr<void> localBufferOwner = nullptr, bool *postAttempted = nullptr);
     Status ResolveGatherWriteConnection(const UrmaRemoteAddrPb *urmaInfo, UrmaGatherWriteContext &context);
     Status InitGatherWriteContext(const RemoteSegInfo &remoteInfo, size_t sgeNum,
                                   const std::shared_ptr<UrmaSendLaneLease> &externalLaneLease,
@@ -990,8 +996,6 @@ private:
                                     UrmaGatherWriteContext &context);
     Status PostGatherWriteRequests(const RemoteSegInfo &remoteInfo, UrmaGatherWriteContext &context,
                                    bool *postAttempted);
-    size_t ResolveSubmittedGatherWriteCount(const RemoteSegInfo &remoteInfo, const urma_jfs_wr_t *badWr,
-                                            const UrmaGatherWriteContext &context) const;
     Status SealGatherWriteLane(UrmaGatherWriteContext &context);
     void CleanupGatherWriteEvents(UrmaGatherWriteContext &context, size_t submittedCount);
 

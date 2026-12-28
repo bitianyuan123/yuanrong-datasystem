@@ -1194,6 +1194,8 @@ Status WorkerOCServiceImpl::DrainTopologyScaleInData(const cluster::TopologyPhas
     CHECK_FAIL_RETURN_STATUS(!action.taskId.empty(), K_INVALID, "ScaleIn callback lacks task id");
     CHECK_FAIL_RETURN_STATUS(!businessOperationId.empty(), K_INVALID, "empty topology business operation id");
     CHECK_FAIL_RETURN_STATUS(!cancellation.IsCancelled(), K_NOT_READY, "topology ScaleIn cancelled");
+    CHECK_FAIL_RETURN_STATUS(!scaleInMigrationStopRequested_.load(std::memory_order_acquire), K_RPC_DEADLINE_EXCEEDED,
+                             "Worker graceful exit timed out before ScaleIn migration");
     CHECK_FAIL_RETURN_STATUS(std::chrono::steady_clock::now() < deadline, K_RPC_DEADLINE_EXCEEDED,
                              "topology ScaleIn deadline exceeded");
     RETURN_IF_NOT_OK(WaitClientWritesDrained(deadline, cancellation));
@@ -1242,6 +1244,7 @@ Status WorkerOCServiceImpl::MigrateAppendData(const std::vector<std::string> &ke
                           exitRequested_, localAddress_, objectTable_, taskId,
                           DataMigrator::UNLIMITED_RETRY_COUNT, deadline, &cancellation);
     ConfigureDataMigrator(migrator);
+    migrator.SetScaleInStopSignal(&scaleInMigrationStopRequested_);
     migrator.SetAppendHandoff([this, deadline, &cancellation](const std::vector<std::string> &batch,
                                                               WorkerRemoteWorkerOCApi &api, bool useUb,
                                                               NotifyRemoteGetRspPb &rsp) {
@@ -1547,6 +1550,7 @@ Status WorkerOCServiceImpl::MigrateData(const std::vector<std::string> &objectKe
                           exitRequested_, localAddress_, objectTable_, taskId,
                           DataMigrator::UNLIMITED_RETRY_COUNT, deadline, &cancellation);
     ConfigureDataMigrator(migrator);
+    migrator.SetScaleInStopSignal(&scaleInMigrationStopRequested_);
     migrator.Init();
     return migrator.Migrate(objectKeys, {});
 }

@@ -25,6 +25,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <future>
+#include <bthread/countdown_event.h>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -85,6 +87,51 @@ constexpr char BATCH_GET_RUNTIME_ERROR_KEY_PREFIX[] = "transport_get_inject_runt
 constexpr char BATCH_GET_NOT_FOUND_KEY_PREFIX[] = "transport_get_inject_not_found_";
 
 constexpr double US_PER_MS = 1000.0;
+
+template <typename Task>
+void RunParallelBatchWithContext(uint64_t count, const Task &task)
+{
+    tbb::task_arena limited(object_cache::WORKER_BATCH_GET_PARALLELISM, 0);
+    const auto deadline = ApiDeadline::Instance().GetDeadline();
+    const auto requestTimeout = GetRequestContext()->reqTimeoutDuration;
+    auto traceContext = Trace::Instance().GetContext();
+    const bool traceEnabled = traceContext.latencyTickCount > 0;
+    traceContext.downstreamPhases.Clear();
+    std::vector<DownstreamPhaseResult> taskPhases(traceEnabled ? count : 0);
+    std::packaged_task<void()> work([count, &task, &traceContext, requestTimeout, deadline, traceEnabled, &taskPhases] {
+        tbb::parallel_for(tbb::blocked_range<uint64_t>(0, count),
+                          [&task, &traceContext, requestTimeout, deadline, traceEnabled,
+                           &taskPhases](const tbb::blocked_range<uint64_t> &range) {
+            SetRequestContext(nullptr);
+            ScopedRequestContext taskContext(traceContext.traceID);
+            auto traceGuard = Trace::Instance().SetTraceContext(traceContext);
+            GetRequestContext()->reqTimeoutDuration = requestTimeout;
+            ApiDeadline::Instance().InitAt(deadline);
+            task(range);
+            if (traceEnabled) {
+                taskPhases[range.begin()] = Trace::Instance().GetDownstreamPhases();
+            }
+        });
+    });
+    // Token waits may migrate a bthread; TBB scheduler state belongs to a pthread.
+    // Join before releasing captured request state, even on error.
+    bthread::CountdownEvent completed;
+    auto result = work.get_future();
+    limited.enqueue([&work, &completed] {
+        work();
+        completed.signal();
+    });
+    completed.wait();
+    result.get();
+    auto &trace = Trace::Instance();
+    for (const auto &phases : taskPhases) {
+        for (uint16_t i = 0; i < phases.count; ++i) {
+            trace.AddDownstreamPhase(phases.entries[i].phase, phases.entries[i].durationUs);
+        }
+        trace.AddDownstreamTickDroppedCount(phases.tickDroppedCount);
+        trace.AddDownstreamPhaseDroppedCount(phases.phaseDroppedCount);
+    }
+}
 
 }  // namespace
 
@@ -562,10 +609,10 @@ Status WorkerWorkerOCServiceImpl::GatherWrite(uint64_t subIndex, AggregateInfo &
                                                               remotePeer);
             if (sendLaneLease != nullptr) {
                 rc = UrmaGatherWriteWithLane(remoteSegInfo, aggregatedMem->localSgeInfos, false, loc.eventKeys,
-                                             sendLaneLease, lateCompletionContext);
+                                             sendLaneLease, lateCompletionContext, aggregatedMem->sourceOwners);
             } else {
                 rc = UrmaGatherWrite(remoteSegInfo, aggregatedMem->localSgeInfos, false, loc.eventKeys,
-                                     lateCompletionContext);
+                                     lateCompletionContext, nullptr, aggregatedMem->sourceOwners);
             }
         }
     } else if (IsUcpEnabled() && subReq->has_ucp_info()) {
@@ -785,6 +832,7 @@ Status WorkerWorkerOCServiceImpl::WriteViaFastTransport(
             fastTransportName = transportCtx->urmaFallbackName;
             RETURN_IF_NOT_OK(markFastTransferResult(fastTransportStatus));
         } else if (batchPtr) {
+            batchPtr->sourceOwners->emplace_back(shmUnit);
             batchPtr->localSgeInfos.emplace_back(
                 LocalSgeInfo{ .segAddr = localSegAddress,
                               .segSize = localSegSize,
@@ -819,12 +867,12 @@ Status WorkerWorkerOCServiceImpl::WriteViaFastTransport(
                     req.urma_info(), localSegAddress, localSegSize,
                     reinterpret_cast<uint64_t>(shmUnit->GetPointer()), offset, size, entry->GetMetadataSize(),
                     srcChipId, dstChipId, blocking, eventKeys, transportCtx->sendLaneLease, nullptr, &failure,
-                    lateCompletionContext);
+                    lateCompletionContext, shmUnit);
             } else {
                 rc = UrmaWritePayload(req.urma_info(), localSegAddress, localSegSize,
                                       reinterpret_cast<uint64_t>(shmUnit->GetPointer()), offset, size,
                                       entry->GetMetadataSize(), srcChipId, dstChipId, blocking, eventKeys, nullptr,
-                                      &failure, lateCompletionContext);
+                                      &failure, lateCompletionContext, shmUnit);
             }
             fastTransportStatus = rc;
             fastTransportName = "UrmaWrite";
@@ -1385,7 +1433,7 @@ static Status WritePackedRails(const RemoteSegInfo &target, const std::vector<Lo
         ++posts;
         bool posted = false;
         auto start = report ? native_read::Clock::now() : native_read::Clock::time_point{};
-        auto rc = rail.UrmaGatherWrite(remote, batch.spans, false, keys, context, nullptr, &posted);
+        auto rc = rail.UrmaGatherWriteTracked(remote, batch.spans, false, keys, context, nullptr, &posted);
         pending |= rc.IsError() && posted;
         if (report) {
             report->set_post_ns(report->post_ns() + native_read::Elapsed(start));
@@ -1552,7 +1600,7 @@ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteRe
             std::vector<uint64_t> events;
             auto submit = [&](const std::vector<LocalSgeInfo> &batch) -> Status {
                 bool posted = false;
-                auto rc = UrmaGatherWrite(remote, batch, true, events, context, nullptr, &posted);
+                auto rc = UrmaGatherWriteTracked(remote, batch, true, events, context, nullptr, &posted);
                 pending = rc.IsError() && posted;
                 if (pending) {
                     packed::Fence<Sources>::Hold(std::move(pinned));
@@ -1854,9 +1902,6 @@ Status WorkerWorkerOCServiceImpl::ParallelBatchGetObject(
 {
     LOG(INFO) << PIPLN_LOG_PREFIX "Enter ParallelBatchGetObject: requestCount=" << req.requests_size()
               << ", parallelNums=" << object_cache::WORKER_BATCH_GET_PARALLELISM;
-    tbb::task_arena limited;
-    limited.initialize(object_cache::WORKER_BATCH_GET_PARALLELISM);
-
     AggregateInfo info;
     CHECK_FAIL_RETURN_STATUS(PrepareAggregateMemory(req, info), K_RUNTIME_ERROR, "Prepare Memory failed");
     // An acquire failure selects TCP for the whole RPC. Disable aggregate SGE construction as well as GatherWrite;
@@ -1867,8 +1912,9 @@ Status WorkerWorkerOCServiceImpl::ParallelBatchGetObject(
     uint64_t parallelSize = info.canBatchHandler ? info.batchReqSize.size() : req.requests_size();
 
     parallelRes.resize(parallelSize);
-    limited.execute([&] {
-        tbb::parallel_for(tbb::blocked_range<uint64_t>(0, parallelSize), [&](const tbb::blocked_range<uint64_t> &r) {
+    RunParallelBatchWithContext(
+        parallelSize,
+        [this, &req, &parallelRes, &info, &batchTransportContext](const tbb::blocked_range<uint64_t> &r) {
             PerfPoint totalTime(PerfKey::WORKER_PARALLEL_BATCH_ASYNC_SEND);
             for (uint64_t i = r.begin(); i != r.end(); ++i) {
                 uint64_t startPos = info.canBatchHandler ? info.batchStartIndex[i] : i;
@@ -1877,6 +1923,7 @@ Status WorkerWorkerOCServiceImpl::ParallelBatchGetObject(
                 if (info.canBatchHandler) {
                     batchPtr = std::make_shared<AggregateMemory>();
                     batchPtr->localSgeInfos.reserve(endPos - startPos);
+                    batchPtr->sourceOwners->reserve(endPos - startPos);
                 }
                 BatchTransportContext transportCtx = batchTransportContext;
                 LocalHixlSources sources(localAddress_, parallelRes[i].hixlSources);
@@ -1891,8 +1938,6 @@ Status WorkerWorkerOCServiceImpl::ParallelBatchGetObject(
                              "gather write error!");
             }
         });
-    });
-
     return Status::OK();
 }
 

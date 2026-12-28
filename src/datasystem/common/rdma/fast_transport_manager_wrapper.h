@@ -154,7 +154,8 @@ Status UrmaWritePayload(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localS
                         const uint64_t &metaDataSize, uint8_t srcChipId, uint8_t dstChipId, bool blocking,
                         std::vector<uint64_t> &eventKeys, std::shared_ptr<EventWaiter> waiter = nullptr,
                         UrmaWriteFailure *failure = nullptr,
-                        std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt);
+                        std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt,
+                        std::shared_ptr<void> localBufferOwner = nullptr);
 
 /**
  * @brief Acquire the send lane owned by one worker-to-worker Batch Get RPC.
@@ -172,11 +173,11 @@ Status SealUrmaSendLaneLease(const std::shared_ptr<UrmaSendLaneLease> &laneLease
 Status UrmaWritePayloadWithLane(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localSegAddress,
                                 const uint64_t &localSegSize, const uint64_t &localObjectAddress,
                                 const uint64_t &readOffset, const uint64_t &readSize, const uint64_t &metaDataSize,
-                                uint8_t srcChipId, uint8_t dstChipId, bool blocking,
-                                std::vector<uint64_t> &eventKeys,
+                                uint8_t srcChipId, uint8_t dstChipId, bool blocking, std::vector<uint64_t> &eventKeys,
                                 const std::shared_ptr<UrmaSendLaneLease> &laneLease,
                                 std::shared_ptr<EventWaiter> waiter = nullptr, UrmaWriteFailure *failure = nullptr,
-                                std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt);
+                                std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt,
+                                std::shared_ptr<void> localBufferOwner = nullptr);
 
 /**
  * @brief Trigger UrmaManager logic to import segment and read payload.
@@ -191,7 +192,7 @@ Status UrmaWritePayloadWithLane(const UrmaRemoteAddrPb &urmaInfo, const uint64_t
  */
 Status UrmaRead(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localSegAddress, const uint64_t &localSegSize,
                 const uint64_t &localObjectAddress, const uint64_t &dataSize, const uint64_t &metaSize,
-                std::vector<uint64_t> &keys);
+                std::vector<uint64_t> &keys, std::shared_ptr<void> localBufferOwner = nullptr);
 
 /**
  * @brief Trigger UrmaManager logic to import segment and write payload, without memcopy.
@@ -206,10 +207,11 @@ Status UrmaRead(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localSegAddres
 Status UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos, bool blocking,
                        std::vector<uint64_t> &eventKeys,
                        std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt,
-                       const UrmaRemoteAddrPb *urmaInfo = nullptr);
+                       const UrmaRemoteAddrPb *urmaInfo = nullptr,
+                       std::shared_ptr<void> localBufferOwner = nullptr);
 
 // A false postAttempted result proves this call never invoked the provider post API.
-Status UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos, bool blocking,
+Status UrmaGatherWriteTracked(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos, bool blocking,
                        std::vector<uint64_t> &eventKeys,
                        std::optional<UrmaLateCompletionContext> lateCompletionContext,
                        const UrmaRemoteAddrPb *urmaInfo, bool *postAttempted);
@@ -220,7 +222,8 @@ Status UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::vector<LocalS
 Status UrmaGatherWriteWithLane(const RemoteSegInfo &remoteInfo, const std::vector<LocalSgeInfo> &objInfos,
                                bool blocking, std::vector<uint64_t> &eventKeys,
                                const std::shared_ptr<UrmaSendLaneLease> &laneLease,
-                               std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt);
+                               std::optional<UrmaLateCompletionContext> lateCompletionContext = std::nullopt,
+                               std::shared_ptr<void> localBufferOwner = nullptr);
 
 /**
  * @brief Fill in ucp_info pb for UCP RDMA.
