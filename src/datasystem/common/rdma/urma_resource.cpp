@@ -522,7 +522,8 @@ Status UrmaConnection::ReserveNativeReadJetty(UrmaResource &resource, size_t cou
     for (size_t i = 0; i < size; ++i) {
         queues[i] = &SendJetty(i)->nativeReadCredits_;
     }
-    const urma_read::ReadCredits::Window window{ submitted.laneBase, submitted.laneCount, submitted.lane };
+    const urma_read::ReadCredits::Window window{ submitted.laneBase, submitted.laneCount, submitted.lane,
+                                                submitted.strictWindow };
     const auto slot = urma_read::ReadCredits::TryTakeLeast(queues, size, window, count, submitted.creditEpoch);
     CHECK_FAIL_RETURN_STATUS(slot < size, K_URMA_ERROR, "No valid native READ Jetty");
     jetty = SendJetty(slot);

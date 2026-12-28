@@ -745,6 +745,14 @@ public:
      */
     Status CreateJetty(std::shared_ptr<UrmaJetty> &jetty, JettyType jettyType = JettyType::SEND);
 
+    size_t PackedWriteChains(size_t width) const
+    {
+        // Gather WRITE uses one sending SQ even when READ has several Jettys.
+        const size_t sq = static_cast<size_t>(sendDepth_) * 3 / 4;
+        const auto credits = nativeJfcCredits_ ? std::min(sq, nativeJfcCredits_->limit) : sq;
+        return credits / width;
+    }
+
     size_t NativeReadChains(size_t width) const
     {
         if (!nativeJfcCredits_) {

@@ -354,6 +354,43 @@ TEST_F(NativeReadSessionTest, RpcWriteOnlyForEnoughDistinctSourceRuns)
     EXPECT_FALSE(spans.PreferWrite(1));
 }
 
+TEST_F(NativeReadSessionTest, PackedWriteAcknowledgesOnlyPossiblePipelinePeaks)
+{
+    NativeReadReplyPb ack;
+    ack.set_rpc_write_batches(1);
+    ack.set_bytes(8192 * 584);
+    ack.set_wrs(631);
+    ack.set_completed(631);
+    ack.set_rpc_write_spans(8192);
+    ack.set_chain_limit(64);
+    ack.set_posts(10);
+    ack.add_read_rail_bytes(ack.bytes());
+    ack.set_pipeline_cap(8);
+    ack.set_peak_depth(3);
+    ack.set_peak_chains(3);
+    ack.set_peak_outstanding_wrs(192);
+    NativeReadStats stats;
+    ASSERT_TRUE(ConfirmPackedWrite(ack, ack.bytes(), 1, stats).IsOk());
+    EXPECT_EQ(stats.pipelineCap, 8u);
+    EXPECT_EQ(stats.selectedDepth, 3u);
+    EXPECT_EQ(stats.peakChains, 3u);
+    EXPECT_EQ(stats.peakOutstandingWrs, 192u);
+    auto rejected = [&] {
+        NativeReadStats invalid;
+        EXPECT_TRUE(ConfirmPackedWrite(ack, ack.bytes(), 1, invalid).IsError());
+    };
+    ack.set_peak_outstanding_wrs(193);
+    rejected();
+    ack.set_peak_outstanding_wrs(192);
+    ack.set_peak_depth(2);
+    rejected();
+    ack.set_peak_depth(3);
+    ack.set_pipeline_cap(9);
+    rejected();
+    ack.set_pipeline_cap(2);
+    rejected();
+}
+
 TEST_F(NativeReadSessionTest, RpcWriteRejectsMissingOrPartialAcknowledgmentBeforePublish)
 {
     NativeReadReplyPb ack;
@@ -475,6 +512,87 @@ TEST(NativeReadPostGroup, BoundedPostBurstsDrainOnCreditStallAndPartialFailure)
             }
         }
     }
+}
+
+TEST(NativeReadPostGroup, IndependentRefillHandlesSharedCreditsAndExpiredDeadlines)
+{
+    using namespace urma_read;
+    Plan plan;
+    plan.submitters = 2;
+    plan.rails[0].resize(2048);
+    plan.Schedule(4, 32, 16, 1, 0, 0, 0);
+    const auto cfg = PipelineConfig::Select(plan, 16);
+    std::mutex mutex;
+    std::condition_variable released;
+    size_t used = 0;
+    auto run = [&](int64_t budget, size_t limit) {
+        ApiDeadlineGuard caller(10000);
+        auto launch = [&](size_t n, auto task) { LaunchPipelines(n, 2, budget, task); };
+        auto post = [&](NativeReadStats &part, const auto &left, size_t, const Piece *, size_t n, Submitted &out) {
+            if (left() <= 0) {
+                return Status(K_URMA_WAIT_TIMEOUT, "expired");
+            }
+            EXPECT_TRUE(ApiDeadline::Instance().IsInitialized());
+            std::unique_lock<std::mutex> guard(mutex);
+            if (used == limit && out.canDrain) {
+                out.blockedCredits = n;
+                return Status(K_TRY_AGAIN, "drain local work");
+            }
+            if (!released.wait_for(guard, std::chrono::milliseconds(left()), [&] { return used < limit; })) {
+                return Status(K_URMA_WAIT_TIMEOUT, "credit deadline");
+            }
+            ++used;
+            guard.unlock();
+            out.firstId = part.posts++;
+            if (out.firstId == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            out.count = n;
+            out.jettyId = (out.laneBase + out.lane) % 4;
+            return Status::OK();
+        };
+        auto wait = [&](NativeReadStats &, const auto &, size_t, const Submitted &out, uint64_t &done) {
+            {
+                std::lock_guard<std::mutex> guard(mutex);
+                --used;
+            }
+            released.notify_one();
+            done += out.count;
+            return Status::OK();
+        };
+        NativeReadStats stats;
+        auto ready = [](const Submitted &work) { return work.firstId % 2 == 1; };
+        auto status = RunPipelines<Status>(plan, cfg, stats, launch, post, wait, +ready);
+        EXPECT_TRUE(stats.drained);
+        EXPECT_GT(ApiDeadline::Instance().ApiRemainingUs(), 0);
+        if (budget <= 0 || !limit) {
+            EXPECT_EQ(status.GetCode(), K_URMA_WAIT_TIMEOUT);
+            EXPECT_EQ(stats.wrs, 0u);
+            return stats;
+        }
+        EXPECT_TRUE(status.IsOk());
+        EXPECT_EQ(stats.wrs, 2048u);
+        EXPECT_EQ(stats.completed, 2048u);
+        EXPECT_EQ(stats.parallelPosts, 64u);
+        EXPECT_GE(stats.peakPosters, 1u);
+        EXPECT_LE(stats.peakPosters, 2u);
+        EXPECT_LE(stats.peakOutstandingWrs, 512u);
+        EXPECT_LE(stats.peakJetties, 4u);
+        EXPECT_LE(stats.peakChains, stats.selectedDepth);
+        return stats;
+    };
+    run(0, 16);
+    run(5, 0);
+    const auto peak = run(3000, 16).peakPosters;
+    RecordProperty("peak_posters", static_cast<int>(peak));
+    std::array<std::future<NativeReadStats>, 4> calls;
+    for (auto &task : calls) {
+        task = std::async(std::launch::async, [&] { return run(3000, 1); });
+    }
+    for (auto &task : calls) {
+        EXPECT_GT(task.get().creditStalls, 0u);
+    }
+    EXPECT_EQ(used, 0u);
 }
 
 TEST(NativeReadPostGroup, ThreadBudgetAndExpiredDispatch)

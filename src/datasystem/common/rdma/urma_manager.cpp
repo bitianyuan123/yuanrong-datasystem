@@ -2249,10 +2249,16 @@ Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::
     const auto destAvailable = dest->seg.len - remoteInfo.segOffset;
     CHECK_FAIL_RETURN_STATUS(remoteInfo.ValidGatherCount(sgeNum), K_INVALID, "Invalid packed gather size");
     const auto wrSgeMaxNum = remoteInfo.GatherSgeLimit();
-    urma_sge_t srcSgeList[sgeNum];
-    auto dstSgeNum = sgeNum % wrSgeMaxNum == 0 ? sgeNum / wrSgeMaxNum : sgeNum / wrSgeMaxNum + 1;
-    urma_sge_t dstSgeList[dstSgeNum];
-    urma_jfs_wr_t wrList[dstSgeNum];
+    const auto dstSgeNum = (sgeNum - 1) / wrSgeMaxNum + 1;
+    const bool large = sgeNum > 256 || dstSgeNum > 32;
+    urma_sge_t srcInline[large ? 1 : sgeNum];
+    urma_sge_t dstInline[large ? 1 : dstSgeNum];
+    urma_jfs_wr_t wrInline[large ? 1 : dstSgeNum];
+    std::unique_ptr<urma_sge_t[]> sges(large ? new urma_sge_t[sgeNum + dstSgeNum] : nullptr);
+    std::unique_ptr<urma_jfs_wr_t[]> wrs(large ? new urma_jfs_wr_t[dstSgeNum] : nullptr);
+    auto *srcSgeList = large ? sges.get() : srcInline;
+    auto *dstSgeList = large ? sges.get() + sgeNum : dstInline;
+    auto *wrList = large ? wrs.get() : wrInline;
     urma_jfs_wr_flag_t flag = { .value = 0 };
     flag.bs.complete_enable = 1;
     flag.bs.inline_flag = 0;
@@ -2325,10 +2331,23 @@ Status UrmaManager::UrmaGatherWrite(const RemoteSegInfo &remoteInfo, const std::
         }
     }
     segment.release();
+    if (remoteInfo.packedWaiter) {
+        // Other RPCs and native READs can share this SQ. The final CQE returns its
+        // credits even when the issuer is still trying to fill another slot.
+        auto &credits = jetty->nativeReadCredits_;
+        while (!credits.TryTake(dstSgeNum)) {
+            const auto ms = reqTimeoutDuration.CalcRemainingTime();
+            CHECK_FAIL_RETURN_STATUS(jetty->IsValid() && credits.WaitForRetry(dstSgeNum, ms), K_TRY_AGAIN,
+                                     "Packed WRITE send credits unavailable");
+        }
+        remoteInfo.packedWaiter->HoldUntilReady(std::shared_ptr<void>(
+            jetty.get(), [jetty, dstSgeNum](void *) { jetty->nativeReadCredits_.Release(dstSgeNum); }));
+    }
     eventKeys.reserve(dstSgeNum);
     for (size_t i = 0; i < dstSgeNum; ++i) {
         auto key = wrList[i].user_ctx;
-        auto rc = CreateEvent(key, connection, jetty, remoteAddress, dstSgeList[i].len, UrmaEvent::OperationType::WRITE);
+        auto rc = CreateEvent(key, connection, jetty, remoteAddress, dstSgeList[i].len,
+                              UrmaEvent::OperationType::WRITE, remoteInfo.packedWaiter);
         if (rc.IsError()) {
             for (auto prepared : eventKeys) {
                 DeleteEvent(prepared);

@@ -14,12 +14,32 @@
 #ifndef DATASYSTEM_COMMON_RDMA_NATIVE_READ_SUBMIT_H
 #define DATASYSTEM_COMMON_RDMA_NATIVE_READ_SUBMIT_H
 
+#include <functional>
 #include "tbb/parallel_for.h"
 #include "tbb/task_arena.h"
-#include "datasystem/common/rdma/native_read_plan.h"
+#include "datasystem/common/rdma/native_read_pipeline.h"
 #include "datasystem/common/rpc/api_deadline.h"
 
 namespace datasystem::urma_read {
+template <class Work>
+void LaunchPipelines(size_t n, size_t submitters, int64_t budgetMs, Work work)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const std::function<int64_t()> remaining = [=] {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+        return std::max<int64_t>(0, budgetMs - elapsed);
+    };
+    static tbb::task_arena arena(static_cast<int>(submitters));
+    arena.execute([&] {
+        tbb::task_group_context isolated(tbb::task_group_context::isolated);
+        tbb::parallel_for(size_t{ 0 }, n, [&](size_t rank) {
+            ApiDeadlineGuard guard(std::max<int64_t>(1, remaining()));
+            work(rank, remaining);
+        }, tbb::simple_partitioner{}, isolated);
+    });
+}
+
 template <typename Post>
 void SubmitParallel(PostTask<Status> *tasks, size_t n, size_t submitters, int64_t remainingMs, NativeReadStats &stats,
                     Post post)

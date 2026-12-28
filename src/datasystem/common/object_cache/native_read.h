@@ -875,7 +875,7 @@ inline Status ConfirmPackedWrite(const NativeReadReplyPb &ack, uint64_t bytes, s
     CHECK_FAIL_RETURN_STATUS(ack.rpc_write_batches() == 1 && ack.bytes() == bytes && bytes && rails
                                  && rails <= MAX_PACKED_RAILS && ack.read_rail_bytes_size() == static_cast<int>(rails)
                                  && ack.posts() && ack.posts() <= ack.wrs() && ack.wrs() == ack.completed()
-                                 && ack.chain_limit() && ack.chain_limit() <= 32
+                                 && ack.chain_limit() && ack.chain_limit() <= RemoteSegInfo::MAX_PACKED_WR
                                  && ack.wrs() <= ack.rpc_write_spans() && ack.rpc_write_spans() <= bytes
                                  && (ack.wrs() - 1) / ack.chain_limit() < ack.posts(),
                              K_INVALID, "Missing packed WRITE completion");
@@ -894,7 +894,19 @@ inline Status ConfirmPackedWrite(const NativeReadReplyPb &ack, uint64_t bytes, s
     stats.postNs = ack.post_ns();
     stats.waitNs = ack.wait_ns();
     stats.chainLimit = ack.chain_limit();
-    stats.pipelineCap = stats.selectedDepth = 1;
+    const bool legacy = !ack.pipeline_cap() && !ack.peak_depth() && !ack.peak_chains() && !ack.peak_outstanding_wrs();
+    CHECK_FAIL_RETURN_STATUS(legacy || (ack.pipeline_cap() <= RemoteSegInfo::MAX_PACKED_PIPELINE
+                                         && ack.peak_depth() && ack.peak_depth() <= ack.pipeline_cap()
+                                         && ack.peak_depth() <= ack.peak_chains() && ack.peak_chains() <= ack.posts()
+                                         && ack.peak_chains() <= ack.peak_depth() * stats.rails
+                                         && ack.peak_chains() <= ack.peak_outstanding_wrs()
+                                         && ack.peak_outstanding_wrs() <= ack.wrs()
+                                         && ack.peak_outstanding_wrs() <= ack.peak_chains() * ack.chain_limit()),
+                             K_INVALID, "Invalid packed WRITE pipeline acknowledgement");
+    stats.pipelineCap = legacy ? 1 : ack.pipeline_cap();
+    stats.selectedDepth = legacy ? 1 : ack.peak_depth();
+    stats.peakChains = ack.peak_chains();
+    stats.peakOutstandingWrs = ack.peak_outstanding_wrs();
     stats.rpcWriteBatches = 1;
     stats.rpcWriteSpans = ack.rpc_write_spans();
     stats.rpcWritePlanNs = ack.rpc_write_plan_ns();

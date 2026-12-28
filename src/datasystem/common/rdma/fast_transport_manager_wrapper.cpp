@@ -276,6 +276,16 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                                  && readyFirst <= 1 && (!readyFirst || (groupWait && refill)),
                              K_INVALID, "Invalid native READ configuration");
     endpoint.trace = UrmaManager::TraceNativeReads();
+    static const auto pipeline = GetUint32FromEnv("DS_NATIVE_READ_SQ_PIPELINE", 0);
+    static const auto minPieces = GetUint32FromEnv("DS_NATIVE_READ_SQ_MIN_PIECES", 0);
+    static const auto queueStats = GetUint32FromEnv("DS_NATIVE_READ_QUEUE_STATS", 0);
+    CHECK_FAIL_RETURN_STATUS(queueStats <= 1 && (!queueStats || endpoint.trace), K_INVALID,
+                             "READ queue statistics require DS_NATIVE_READ_TRACE=1");
+    CHECK_FAIL_RETURN_STATUS(pipeline <= 1 && (!pipeline || (minPieces <= urma_read::MAX_WR
+                                 && submitters > 1 && jetties >= submitters
+                                 && !adaptive && !jettyAuto && !fairShare && readyFirst && refill && groupWait
+                                 && postBurst == 1 && reapBurst == 1 && !crossRail)),
+                             K_INVALID, "READ SQ pipeline requires fixed multi-SQ posters and ready-first refill");
     if (endpoint.trace) {
         stats.trace = std::make_shared<urma_read::BatchTrace>();
     }
@@ -338,60 +348,71 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
             }
         }
     }
-    uint64_t creditWaitNs = 0;
-    auto post = [&](size_t rail, const urma_read::Piece *pieces, size_t size, urma_read::Submitted &submitted) {
-        CHECK_FAIL_RETURN_STATUS(remainingMs() > 0, K_URMA_WAIT_TIMEOUT, "Native READ deadline before post");
+    auto postOne = [&](NativeReadStats &part, const std::function<int64_t()> &left, size_t rail,
+                       const urma_read::Piece *pieces, size_t size, urma_read::Submitted &submitted) {
+        CHECK_FAIL_RETURN_STATUS(left() > 0, K_URMA_WAIT_TIMEOUT, "Native READ deadline before post");
         const auto start = std::chrono::steady_clock::now();
-        const auto cpuStart = stats.trace ? urma_read::ThreadTimeNs() : 0;
+        const auto cpuStart = part.trace ? urma_read::ThreadTimeNs() : 0;
         auto &issuer = manager.PackedRail(rail);
-        stats.eventModeMask |= issuer.NativeEventModeMask();
-        auto rc = issuer.PostNativeReads(endpoint, pieces, size, submitted, stats.posts);
-        if (stats.trace && submitted.blockedCredits && !submitted.count) {
-            stats.trace->creditRetryNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+        part.eventModeMask |= issuer.NativeEventModeMask();
+        auto rc = issuer.PostNativeReads(endpoint, pieces, size, submitted, part.posts);
+        if (part.trace && submitted.blockedCredits && !submitted.count) {
+            part.trace->creditRetryNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start).count();
-            stats.trace->creditRetryCpuNs += urma_read::ThreadElapsedNs(cpuStart);
+            part.trace->creditRetryCpuNs += urma_read::ThreadElapsedNs(cpuStart);
         }
         if (submitted.blockedCredits && !submitted.canDrain) {
-            const auto blockedCpu = stats.trace ? urma_read::ThreadTimeNs() : 0;
+            const auto blockedCpu = part.trace ? urma_read::ThreadTimeNs() : 0;
             const auto blocked = std::chrono::steady_clock::now();
-            if (!submitted.credits->WaitForRetry(submitted.blockedCredits, remainingMs(), submitted.creditEpoch)) {
-                ++stats.creditStalls;
+            if (!submitted.credits->WaitForRetry(submitted.blockedCredits, left(), submitted.creditEpoch)) {
+                ++part.creditStalls;
                 submitted.blockedCredits = 0;
                 rc = Status(K_URMA_WAIT_TIMEOUT, "Native READ send queue admission timed out");
             }
-            creditWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            part.creditWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - blocked).count();
-            if (stats.trace) {
-                ++stats.trace->creditWaitCalls;
-                stats.trace->creditWaitCpuNs += urma_read::ThreadElapsedNs(blockedCpu);
+            if (part.trace) {
+                ++part.trace->creditWaitCalls;
+                part.trace->creditWaitCpuNs += urma_read::ThreadElapsedNs(blockedCpu);
             }
         }
-        if (stats.trace) {
-            stats.trace->postCpuNs += urma_read::ThreadElapsedNs(cpuStart);
+        if (part.trace) {
+            part.trace->postCpuNs += urma_read::ThreadElapsedNs(cpuStart);
         }
-        stats.postNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+        part.postNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - start).count();
         return rc;
     };
-    auto wait = [&](size_t rail, const urma_read::Submitted &submitted, uint64_t &completed) {
+    auto waitOne = [&](NativeReadStats &part, const std::function<int64_t()> &left, size_t rail,
+                       const urma_read::Submitted &submitted, uint64_t &completed) {
         const auto start = std::chrono::steady_clock::now();
-        const auto cpuStart = stats.trace ? urma_read::ThreadTimeNs() : 0;
-        auto rc = manager.PackedRail(rail).WaitNativeReads(submitted, remainingMs, completed);
+        const auto cpuStart = part.trace ? urma_read::ThreadTimeNs() : 0;
+        auto rc = manager.PackedRail(rail).WaitNativeReads(submitted, left, completed);
         if (endpoint.lazyWake && submitted.group) {
-            ++stats.lazyWakeGroups;
-            stats.lazyWaits += submitted.group->Armed();
+            ++part.lazyWakeGroups;
+            part.lazyWaits += submitted.group->Armed();
         }
         const auto end = std::chrono::steady_clock::now();
-        if (stats.trace) {
-            stats.trace->waitCpuNs += urma_read::ThreadElapsedNs(cpuStart);
+        if (part.trace) {
+            part.trace->waitCpuNs += urma_read::ThreadElapsedNs(cpuStart);
         }
-        stats.waitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+        part.waitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
         if (submitted.trace && rc.IsOk()) {
-            stats.trace->Observe(*submitted.trace,
+            if (queueStats) {
+                const auto returned = std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count();
+                part.trace->queues.Record(*submitted.trace, returned, rail, submitted.jettyId, submitted.count);
+            }
+            part.trace->Observe(*submitted.trace,
                 std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count(),
                 std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count());
         }
         return rc;
+    };
+    auto post = [&](size_t rail, const urma_read::Piece *pieces, size_t size, urma_read::Submitted &submitted) {
+        return postOne(stats, remainingMs, rail, pieces, size, submitted);
+    };
+    auto wait = [&](size_t rail, const urma_read::Submitted &submitted, uint64_t &completed) {
+        return waitOne(stats, remainingMs, rail, submitted, completed);
     };
     auto ready = [](const urma_read::Submitted &work) { return work.group && work.group->Ready(); };
     auto parallel = [&](size_t, urma_read::PostTask<Status> *tasks, size_t n) {
@@ -402,16 +423,51 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
             return manager.PackedRail(task.rail).PostNativeReads(endpoint, task.pieces, task.count, *task.out, task.posts);
         });
     };
-    auto rc = urma_read::Execute<Status>(plan, stats, post, wait, chain, boundedDepth, refill != 0,
-                                         readyFirst ? +ready : nullptr, parallel);
+    const auto cfg = pipeline ? urma_read::PipelineConfig::Select(plan, boundedDepth, minPieces)
+                              : urma_read::PipelineConfig{};
+    const bool independent = cfg.posters > 1;
+    if (pipeline) {
+        if (independent) {
+            LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_SQ_PIPELINE] active=1 posters=" << cfg.posters
+                                   << " jetties=" << cfg.lanes << " depth=" << cfg.depth
+                                   << " pieces=" << plan.PieceCount() << " min_pieces=" << minPieces;
+        } else {
+            LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_SQ_PIPELINE] active=0 pieces=" << plan.PieceCount()
+                                   << " min_pieces=" << minPieces << " fanout=" << plan.fanout;
+        }
+    }
+    auto launch = [&](size_t n, auto work) {
+        urma_read::LaunchPipelines(n, submitters, remainingMs(), work);
+    };
+    auto rc = independent ? urma_read::RunPipelines<Status>(plan, cfg, stats, launch, postOne, waitOne, +ready)
+                          : urma_read::Execute<Status>(plan, stats, post, wait, chain, boundedDepth, refill != 0,
+                                                       readyFirst ? +ready : nullptr, parallel);
+    stats.chainLimit = chain;
+    if (queueStats && rc.IsOk()) {
+        static std::atomic<uint64_t> nextBatch{ 0 };
+        const auto batch = nextBatch.fetch_add(1, std::memory_order_relaxed);
+        auto &capture = stats.trace->queues;
+        if (capture.samples.size() == stats.posts) {
+            capture.Summarize([&](uint32_t rail, uint32_t id, const auto &q, uint64_t head, uint64_t tail) {
+                LOG(INFO) << "[URMA_NATIVE_READ_QUEUE] batch=" << batch << " pipeline=" << independent
+                          << " rail=" << rail << " jetty=" << id << " posts=" << q.posts << " wrs=" << q.wrs
+                          << " window_ns=" << q.window << " held_wr_ns=" << q.held << " cqe_lo_wr_ns=" << q.low
+                          << " cqe_hi_wr_ns=" << q.high << " gap_ns=" << q.gapNs << " max_gap_ns=" << q.maxGap
+                          << " gaps=" << q.gaps << " head_ns=" << head << " tail_ns=" << tail;
+            });
+        } else {
+            LOG(WARNING) << "[URMA_NATIVE_READ_QUEUE_INCOMPLETE] batch=" << batch << " posts=" << stats.posts
+                         << " samples=" << capture.samples.size();
+        }
+    }
     stats.pipelineCap = depth;
     if (stats.trace) {
-        stats.trace->creditWaitNs = creditWaitNs;
+        stats.trace->creditWaitNs = stats.creditWaitNs;
     }
     if (stats.creditStalls) {
         LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_PRESSURE] stalls=" << stats.creditStalls
                                << ", posts=" << stats.posts << ", wrs=" << stats.wrs
-                               << ", credit_wait_ns=" << creditWaitNs << ", post_ns=" << stats.postNs
+                               << ", credit_wait_ns=" << stats.creditWaitNs << ", post_ns=" << stats.postNs
                                << ", wait_ns=" << stats.waitNs;
     }
     RETURN_IF_NOT_OK(rc);

@@ -74,6 +74,11 @@ public:
      */
     static UrmaManager &Instance();
 
+    size_t PackedWriteChains(size_t width) const
+    {
+        return urmaResource_ && width ? urmaResource_->PackedWriteChains(width) : 0;
+    }
+
     size_t NativeReadChains(size_t width) const
     {
         return urmaResource_ ? urmaResource_->NativeReadChains(width) : 1;

@@ -31,6 +31,7 @@ struct GatherLimits {
     uint32_t chain;
     uint32_t merge;
     uint64_t wrBytes;
+    uint32_t postSge = 256;
 
     static constexpr uint32_t LEGACY = 0;
     static constexpr uint32_t FOLD_ADJACENT = 2;
@@ -38,7 +39,8 @@ struct GatherLimits {
     bool Valid() const
     {
         return sge > 0 && sge <= RemoteSegInfo::MAX_GATHER_SGE && chain > 0
-               && chain <= RemoteSegInfo::MAX_PACKED_WR && merge <= FOLD_ADJACENT && wrBytes > 0;
+               && chain <= RemoteSegInfo::MAX_PACKED_WR && merge <= FOLD_ADJACENT && wrBytes > 0
+               && postSge > 0 && postSge <= RemoteSegInfo::MAX_PACKED_SGE;
     }
 };
 
@@ -62,7 +64,7 @@ Status SubmitGatherBatches(const std::vector<LocalSgeInfo> &spans, const GatherL
                            Submit submit)
 {
     CHECK_FAIL_RETURN_STATUS(limits.Valid(), K_INVALID, "Invalid packed gather limits");
-    const auto capacity = std::min(RemoteSegInfo::MAX_PACKED_SGE, limits.sge * limits.chain);
+    const auto capacity = std::min(limits.postSge, limits.sge * limits.chain);
     if (spans.size() <= capacity && totalBytes <= limits.wrBytes) {
         return submit(spans);
     }
