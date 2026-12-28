@@ -1897,6 +1897,8 @@ class HiSparseStore:
         self._device_read_provider = device_read_provider
         self._window = _Window(window_bytes)
         self._profile = _Profile() if profile else None
+        self._span_view = os.environ.get("DS_NATIVE_READ_SPAN_VIEW", "0") == "1"
+        self._plan_trace = os.environ.get("DS_NATIVE_READ_PLAN_TRACE", "0") == "1"
         self._scope_write_profile = None
         if live_manifest_bytes is None:
             live_manifest_bytes = int(os.getenv("HISPARSE_LIVE_MANIFEST_BYTES", "0"))
@@ -2912,9 +2914,22 @@ class HiSparseStore:
             try:
                 admitted = self._reads.reserve_plan(plan.size)
             except ReadWindowFull:
-                return None
+                if tails or not getattr(plan, "extra_bytes", 0):
+                    return None
+                batch.release()
+                batch = None
+                batch = backend.PlanIndexedRowsExact(domain, rows, layers, source, target, bounds, capacity)
+                if batch is None or batch.tails:
+                    return None
+                plan = batch.plan
+                if profile:
+                    profile.add(read_index_exact_retries=1)
+                try:
+                    admitted = self._reads.reserve_plan(plan.size)
+                except ReadWindowFull:
+                    return None
         finally:
-            if not admitted:
+            if not admitted and batch is not None:
                 batch.release()
         reserved = perf_counter_ns() if profile else 0
 
@@ -2938,16 +2953,20 @@ class HiSparseStore:
             raise
         try:
             received = perf_counter_ns() if profile else 0
-            lease.spans = plan.spans
+            lease.spans = memoryview(plan) if self._span_view else plan.spans
             lease.copied = plan.copied
             lease.indexed_count = batch.count
             lease.indexed_pages = batch.pages
             if profile:
+                extra = getattr(plan, "extra_bytes", 0)
+                phases = plan.phase_ns if self._plan_trace else {}
                 profile.add(read_native_calls=1, read_native_keys=batch.keys, read_native_ns=received - reserved,
                             read_native_row_batches=1, read_native_row_keys=batch.keys, read_native_row_pages=batch.pages,
                             read_native_row_intervals=plan.intervals, read_native_row_bytes=plan.size,
                             read_index_batches=1, read_index_keys=batch.keys, read_index_pages=batch.pages,
                             read_index_intervals=plan.intervals, read_index_bytes=plan.size,
+                            read_index_unique_bytes=plan.size - extra, read_index_extra_bytes=extra,
+                            read_index_saved_intervals=getattr(plan, "saved_intervals", 0), **phases,
                             read_index_scopes=batch.scopes, read_index_misses=batch.count,
                             read_index_plan_ns=planned - started, read_index_reserve_ns=reserved - planned,
                             read_index_native_ns=received - reserved, read_index_result_ns=perf_counter_ns() - received,

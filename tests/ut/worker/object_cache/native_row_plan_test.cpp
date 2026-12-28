@@ -15,6 +15,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <random>
 #include "datasystem/common/rdma/native_read_plan.h"
 #include "datasystem/common/object_cache/native_row_index.h"
 
@@ -63,6 +64,71 @@ TEST(NativeRows, PackedSortPreservesOrdinalsAndFallsBackForWideParents)
         EXPECT_EQ(plan->spans[0][0], 1);
         EXPECT_EQ(plan->spans[1][0], 0);
         EXPECT_EQ(plan->spans[2][0], 1);
+    }
+}
+
+TEST(NativeRows, RadixMatchesFullPackedOrderAndResizesAcrossCalls)
+{
+    std::mt19937_64 random(3351);
+    for (size_t n : { 0U, 1U, 511U, 1023U, 1024U, 1025U, 8192U, 4096U, 10000U, 10001U }) {
+        for (size_t shape : { 0U, 1U, 2U, 3U, 4U, 5U }) {
+            std::vector<PackedPiece> input;
+            for (size_t i = 0; i < n; ++i) {
+                auto source = random() % PackedPiece::LIMIT;
+                auto key = random() % MAX_SPANS;
+                auto index = i;
+                if (shape == 1 || shape == 2) {
+                    // Common high one-bits and duplicated sources with sorted or shuffled ordinals.
+                    key = MAX_SPANS - 1;
+                    source = PackedPiece::LIMIT - 1 - (random() % 4);
+                    index = shape == 1 ? i : random() % (1U << PackedPiece::BITS);
+                } else if (shape >= 3) {
+                    key = 0;
+                    source = shape == 3 ? i : shape == 4 ? n - i : 0;
+                }
+                input.emplace_back(key, source, index);
+            }
+            auto expected = input;
+            std::sort(expected.begin(), expected.end());
+            SortPacked(input);
+            ASSERT_TRUE(std::equal(input.begin(), input.end(), expected.begin(),
+                                   [](auto &a, auto &b) { return a.word == b.word; }))
+                << "count=" << n << " shape=" << shape;
+        }
+    }
+}
+
+TEST(NativeRows, LargePackedScatterMatchesWidePlanWithDuplicateSources)
+{
+    constexpr size_t count = 8192;
+    std::vector<Row> rows;
+    for (int64_t i = 0; i < static_cast<int64_t>(count); ++i) {
+        const auto j = i % 64 == 63 ? i - 1 : i;
+        const auto page = j * 67 % 2048;
+        const auto row = (j * 13 + j / 2048 * 31) % 64;
+        rows.push_back({ 0, page * 64 + row, i });
+    }
+    auto selection = Select(rows, 64, count);
+    std::vector<Slice> slices;
+    for (const auto &entry : selection->pages) {
+        const auto page = std::get<1>(entry);
+        slices.push_back({ page / 64, page % 64 * interleaved.bytes });
+    }
+    const std::vector<uint64_t> lengths(32, 64 * interleaved.bytes);
+    const std::vector<uint64_t> bounds{ count * linear.bytes };
+    auto packed = Build(*selection, lengths, slices, interleaved, linear, bounds);
+    auto wide = BuildSorted<Piece>(*selection, lengths, slices, interleaved, linear, bounds);
+    ASSERT_TRUE(packed && wide);
+    EXPECT_EQ(packed->size, wide->size);
+    EXPECT_EQ(packed->copied, count * linear.bytes);
+    EXPECT_EQ(packed->sizes, wide->sizes);
+    EXPECT_EQ(packed->spans, wide->spans);
+    EXPECT_EQ(packed->c4Planes, wide->c4Planes);
+    ASSERT_EQ(packed->ranges.size(), wide->ranges.size());
+    for (size_t i = 0; i < packed->ranges.size(); ++i) {
+        const auto &a = packed->ranges[i];
+        const auto &b = wide->ranges[i];
+        ASSERT_EQ(std::tie(a.key, a.offset, a.length), std::tie(b.key, b.offset, b.length));
     }
 }
 
@@ -226,6 +292,39 @@ TEST(NativeRows, FourTimesSixtyFourHasNoReadAmplification)
     EXPECT_EQ(plan->size, 149504U);
 }
 
+TEST(NativeRows, DenseGridAgreesWithHashForWorkerAndOutlierAddresses)
+{
+    std::vector<Row> rows;
+    auto compare = [&](uint64_t capacity) {
+        auto fast = Select(rows, 64, capacity, true);
+        auto ref = Select(rows, 64, capacity, false);
+        EXPECT_EQ(fast->pages, ref->pages);
+        ASSERT_EQ(fast->items.size(), ref->items.size());
+        for (size_t i = 0; i < fast->items.size(); ++i) {
+            EXPECT_EQ(fast->items[i].target, ref->items[i].target);
+            EXPECT_EQ(fast->items[i].page, ref->items[i].page);
+            EXPECT_EQ(fast->items[i].row, ref->items[i].row);
+        }
+    };
+    for (int i = 0; i < 4096; ++i) {
+        rows.push_back({ INT64_MAX - i % 4, (i * 117 + 173) % 8192, i });
+    }
+    compare(4096);
+    rows.push_back(rows[200]);
+    compare(4096);
+    rows.back()[1] ^= 1;
+    EXPECT_THROW(Select(rows, 64, 4096, true), std::invalid_argument);
+    rows.pop_back();
+    std::reverse(rows.begin(), rows.end());
+    compare(UINT64_MAX);
+    rows.back() = { 0, INT64_MAX, INT64_MAX };
+    compare(UINT64_MAX);
+    rows.back()[1] = -1;
+    EXPECT_THROW(Select(rows, 64, UINT64_MAX, true), std::invalid_argument);
+    rows.back() = { 0, 0, 4096 };
+    EXPECT_THROW(Select(rows, 64, 4096, true), std::invalid_argument);
+}
+
 TEST(NativeRows, DenseAndSparseDestinationsEnforceTheSameConflicts)
 {
     for (uint64_t capacity : { uint64_t{ 3 }, UINT64_MAX }) {
@@ -343,6 +442,122 @@ TEST(NativeRows, RefuseFragmentedObjectBeforeIO)
     Layout layout{ 1024, 1024, { { 0, 1, 1 } } };
     auto sel = Select(rows, 1024, 257);
     EXPECT_EQ(Build(*sel, { 1024 }, { { 0, 0 } }, layout, layout, { 1024 }), nullptr);
+}
+
+TEST(NativeRowIndex, GapRequiresCompleteRemotePagesAndNeverCrossesSlice)
+{
+    auto pool = std::make_shared<Domain>();
+    auto owner = std::make_shared<Scope>(pool);
+    auto grant = std::make_shared<Grant>(owner, "extent", 2 * interleaved.bytes, interleaved.bytes);
+    auto table = std::make_shared<Table>(pool, 64);
+    auto sel = Select({ { 2, 62, 0 }, { 2, 64, 1 }, { 2, 66, 2 }, { 2, 66, 3 } }, 64, 4);
+    table->Set(0, grant, 0, UINT64_MAX);
+    table->Set(1, grant, interleaved.bytes, UINT64_MAX);
+    Tables layers{ { { 2, table } } };
+    auto get = [&](uint32_t pct) {
+        return Lookup(pool, *sel, layers, interleaved, linear, { 4 * 584 }, { 1168, pct, {} });
+    };
+    auto batch = get(50);
+    ASSERT_NE(batch, nullptr);
+    auto &plan = *batch->plan;
+    EXPECT_TRUE(ValidReadPlan(plan));
+    ASSERT_EQ(plan.ranges.size(), 2U);
+    EXPECT_EQ(plan.ranges[0].length, 584U);
+    EXPECT_EQ(plan.ranges[1].offset, interleaved.bytes);
+    EXPECT_EQ(plan.ranges[1].length, 3U * 584);
+    EXPECT_EQ(plan.savedIntervals, 1U);
+    EXPECT_EQ(plan.extraBytes, 584U);
+    ASSERT_EQ(plan.spans.size(), 8U);
+    EXPECT_EQ(plan.spans[4][0], 3 * 584);
+    EXPECT_EQ(plan.spans[5][0], 3 * 584 + 576);
+    EXPECT_EQ(plan.spans[6][0], plan.spans[4][0]);
+    EXPECT_EQ(get(33)->plan->extraBytes, 0U);
+    table->Set(1, grant, interleaved.bytes, 5);
+    EXPECT_EQ(get(50)->plan->size, 3U * 584);
+    table->Set(1, grant, interleaved.bytes, 1);
+    EXPECT_EQ(get(50), nullptr);
+    table->Set(0, nullptr, 0, UINT64_MAX);
+    table->Set(1, grant, interleaved.bytes, UINT64_MAX);
+    auto mixed = get(50);
+    ASSERT_TRUE(mixed && mixed->tails.size() == 1);
+    EXPECT_EQ(mixed->plan->extraBytes, 0U);
+    grant->Revoke(interleaved.bytes);
+    EXPECT_FALSE(get(50));
+    EXPECT_FALSE(grant->Retire());
+    mixed.reset();
+    batch.reset();
+    EXPECT_TRUE(grant->Retire());
+    EXPECT_TRUE(owner->Close());
+}
+
+TEST(NativeRowIndex, CheapestHolesFirstAndDuplicatesDoNotInflateBudget)
+{
+    auto pool = std::make_shared<Domain>();
+    auto owner = std::make_shared<Scope>(pool);
+    auto grant = std::make_shared<Grant>(owner, "extent", interleaved.bytes, interleaved.bytes);
+    auto table = std::make_shared<Table>(pool, 64);
+    table->Set(0, grant, 0, UINT64_MAX);
+    Tables layers{ { { 0, table } } };
+    const std::vector<Row> rows{ { 0, 0, 0 }, { 0, 3, 1 }, { 0, 5, 2 }, { 0, 9, 3 },
+                                 { 0, 14, 4 }, { 0, 20, 5 }, { 0, 20, 6 }, { 0, 20, 7 } };
+    auto sel = Select(rows, 64, rows.size());
+    for (uint32_t gap : { 584u, 1168u }) {
+        for (uint32_t pct : { 0u, 16u, 17u, 34u, 49u, 50u }) {
+            auto read = Lookup(pool, *sel, layers, interleaved, linear, { 8 * 584 }, { gap, pct, { true } });
+            ASSERT_TRUE(read);
+            auto &plan = *read->plan;
+            const size_t holes = gap == 1168 && pct == 50 ? 3 : (pct >= 17 ? 1 : 0);
+            ASSERT_EQ(plan.size, 584U * (6 + holes));
+            EXPECT_EQ(plan.copied, 584U * 8);
+            EXPECT_EQ(plan.savedIntervals, (holes + 1) / 2);
+            EXPECT_EQ(plan.extraBytes, holes * 584);
+            EXPECT_LE(plan.times.lockWait, plan.times.snapshot);
+            EXPECT_LE(plan.times.sort + plan.times.merge, plan.times.build);
+            EXPECT_TRUE(ValidReadPlan(plan));
+            size_t i = 0;
+            for (const auto &range : plan.ranges) {
+                for (auto offset = range.offset; offset < range.offset + range.length; offset += 584, ++i) {
+                    for (const auto &row : rows) {
+                        if (row[1] * 584 == static_cast<int64_t>(offset)) {
+                            EXPECT_EQ(plan.spans[row[2] * 2][0], i * 584);
+                            EXPECT_EQ(plan.spans[row[2] * 2 + 1][0], i * 584 + 576);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(NativeRowIndex, ReproduceStrideAliasingAndAvoidFalseBandwidthGains)
+{
+    auto pool = std::make_shared<Domain>();
+    auto owner = std::make_shared<Scope>(pool);
+    auto table = std::make_shared<Table>(pool, 64);
+    for (int parent = 0; parent < 32; ++parent) {
+        auto grant = std::make_shared<Grant>(owner, std::to_string(parent), 64 * interleaved.bytes,
+                                             interleaved.bytes);
+        for (int p = 0; p < 64; ++p) {
+            table->Set(parent * 64 + p, grant, p * interleaved.bytes, UINT64_MAX);
+        }
+    }
+    std::vector<Row> rows;
+    for (int i = 0; i < 8192; ++i) {
+        const int page = i * 67 % 2048;
+        rows.push_back({ 0, page * 64 + (i * 13 + i / 2048 * 31) % 64, i });
+    }
+    auto sel = Select(rows, 64, rows.size());
+    for (uint32_t gap : { 0u, 584u, 1168u }) {
+        const auto extra = gap ? 3968u : 0u;
+        auto read = Lookup(pool, *sel, { { { 0, table } } }, interleaved, linear, { rows.size() * 584 },
+                           { gap, 50u, {} });
+        ASSERT_TRUE(read);
+        auto &plan = *read->plan;
+        EXPECT_EQ(plan.ranges.size(), 8192u - extra);
+        EXPECT_EQ(plan.size, (8192u + extra) * 584);
+        EXPECT_EQ(plan.extraBytes, extra * 584);
+        EXPECT_TRUE(ValidReadPlan(plan));
+    }
 }
 
 TEST(NativeRowIndex, GrantIsHeldUntilLastBatchDrains)
