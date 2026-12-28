@@ -259,6 +259,14 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     static const auto readyFirst = GetUint32FromEnv("DS_NATIVE_READ_READY_FIRST", 0);
     static const auto refill = GetUint32FromEnv("DS_NATIVE_READ_REFILL", 1);
     static const auto groupWait = GetUint32FromEnv("DS_NATIVE_READ_GROUP_WAIT", 1);
+    static const auto lazyWake = GetUint32FromEnv("DS_NATIVE_READ_LAZY_WAKE", 0);
+    static const auto reapBurst = GetUint32FromEnv("DS_NATIVE_READ_REAP_BURST", 1);
+    static const auto issuerLimit = GetUint32FromEnv("DS_NATIVE_READ_ISSUER_LIMIT", 0);
+    static const auto issuerMin = GetUint32FromEnv("DS_NATIVE_READ_ISSUER_MIN_PIECES", 1024);
+    CHECK_FAIL_RETURN_STATUS(lazyWake <= groupWait && reapBurst && reapBurst <= urma_read::MAX_PIPELINE
+                                 && (reapBurst == 1 || readyFirst) && issuerLimit <= urma_read::MAX_PIPELINE
+                                 && issuerMin && issuerMin <= urma_read::MAX_WR,
+                             K_INVALID, "Invalid native READ issuer or completion configuration");
     static const auto dstSge = GetUint32FromEnv("DS_NATIVE_READ_DST_SGE", 1);
     static const auto requireRegistered = GetUint32FromEnv("DS_NATIVE_READ_REQUIRE_REGISTERED", 0);
     CHECK_FAIL_RETURN_STATUS(depth && depth <= urma_read::MAX_PIPELINE && groupWait <= 1 && refill <= 1 && dstSge
@@ -270,6 +278,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         stats.trace = std::make_shared<urma_read::BatchTrace>();
     }
     endpoint.groupWait = groupWait != 0;
+    endpoint.lazyWake = lazyWake != 0;
     endpoint.requireRegistered = requireRegistered != 0;
     CHECK_FAIL_RETURN_STATUS(!c4Planes || dstSge >= 2, K_NOT_SUPPORTED, "C4 planes require two destination SGEs");
     endpoint.dstSgeLimit = dstSge;
@@ -287,6 +296,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     plan.submitters = submitters;
     plan.parallelRails = crossRail;
     plan.postBurst = postBurst;
+    plan.reapBurst = reapBurst;
     if (jetties) {
         static urma_read::RailCursor nextQueue;
         plan.Schedule(jetties, chain, boundedDepth, jettyAuto ? pressure.Active() : 1, jettyAuto ? runTarget : 0,
@@ -299,6 +309,12 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                 plan.railCapacity[rail] = manager.PackedRail(rail).NativeReadChains(width);
             }
         }
+    }
+    std::optional<urma_read::IssuerQueue::Permit> permit;
+    if (issuerLimit && plan.PieceCount() >= issuerMin) {
+        static urma_read::IssuerQueue issuers(issuerLimit);
+        permit.emplace(issuers, remainingMs(), stats);
+        CHECK_FAIL_RETURN_STATUS(permit->Admitted(), K_URMA_WAIT_TIMEOUT, "Native READ issuer admission timed out");
     }
     // A missing import must be detected before posting any other chain. Only zero-WR failures can refresh.
     if ((plan.multipleSegments && (plan.longest > chain || jetties > 1)) || plan.fanout > 1 || submitters > 1) {
@@ -329,6 +345,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
             stats.trace->creditRetryCpuNs += urma_read::ThreadElapsedNs(cpuStart);
         }
         if (submitted.blockedCredits && !submitted.canDrain) {
+            const auto blockedCpu = stats.trace ? urma_read::ThreadTimeNs() : 0;
             const auto blocked = std::chrono::steady_clock::now();
             if (!submitted.credits->WaitForRetry(submitted.blockedCredits, remainingMs(), submitted.creditEpoch)) {
                 ++stats.creditStalls;
@@ -337,6 +354,10 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
             }
             creditWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - blocked).count();
+            if (stats.trace) {
+                ++stats.trace->creditWaitCalls;
+                stats.trace->creditWaitCpuNs += urma_read::ThreadElapsedNs(blockedCpu);
+            }
         }
         if (stats.trace) {
             stats.trace->postCpuNs += urma_read::ThreadElapsedNs(cpuStart);
@@ -349,6 +370,10 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         const auto start = std::chrono::steady_clock::now();
         const auto cpuStart = stats.trace ? urma_read::ThreadTimeNs() : 0;
         auto rc = manager.PackedRail(rail).WaitNativeReads(submitted, remainingMs, completed);
+        if (endpoint.lazyWake && submitted.group) {
+            ++stats.lazyWakeGroups;
+            stats.lazyWaits += submitted.group->Armed();
+        }
         const auto end = std::chrono::steady_clock::now();
         if (stats.trace) {
             stats.trace->waitCpuNs += urma_read::ThreadElapsedNs(cpuStart);

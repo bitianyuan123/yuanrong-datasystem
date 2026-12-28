@@ -70,6 +70,7 @@ class Histogram {
 public:
     ~Histogram() = default;
     void Observe(uint64_t value) const;
+    bool ObserveConsecutive(uint64_t first, uint32_t count) const;
 
 private:
     friend Histogram GetHistogram(uint16_t id);

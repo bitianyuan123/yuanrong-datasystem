@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -49,6 +50,16 @@ struct NativeReadStats {
     uint64_t creditStalls = 0;
     uint64_t fairBatches = 0;
     uint64_t earlyCreditPosts = 0;
+    uint64_t issuerBatches = 0;
+    uint64_t issuerWaits = 0;
+    uint64_t issuerWaitNs = 0;
+    uint64_t issuerLimitSum = 0;
+    uint64_t lazyWakeGroups = 0;
+    uint64_t lazyWaits = 0;
+    uint64_t burstBatches = 0;
+    uint64_t burstReaps = 0;
+    uint64_t metricBatchCalls = 0;
+    uint64_t metricBatchSamples = 0;
     uint64_t fairLimitedBatches = 0;
     uint64_t fairReaders = 0;
     uint64_t fairDepth = 0;
@@ -127,6 +138,91 @@ private:
     const size_t active_;
 };
 
+// Admission precedes any SQ reservation. A FIFO waiter never owns credits needed by an active reader.
+class IssuerQueue {
+public:
+    explicit IssuerQueue(size_t limit) : limit_(limit) {}
+
+    class Permit {
+    public:
+        Permit(IssuerQueue &queue, int64_t ms, NativeReadStats &stats)
+            : queue_(queue), admitted_(queue.Acquire(ms, stats))
+        {
+        }
+
+        ~Permit()
+        {
+            if (admitted_) {
+                std::lock_guard<std::mutex> lock(queue_.mutex_);
+                --queue_.active_;
+                queue_.WakeNext();
+            }
+        }
+
+        Permit(const Permit &) = delete;
+        Permit &operator=(const Permit &) = delete;
+        bool Admitted() const { return admitted_; }
+
+    private:
+        IssuerQueue &queue_;
+        const bool admitted_;
+    };
+
+    size_t Queued()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return waiting_.size();
+    }
+
+private:
+    void WakeNext()
+    {
+        if (active_ < limit_ && !waiting_.empty()) {
+            waiting_.front().notify_one();
+        }
+    }
+
+    bool Acquire(int64_t ms, NativeReadStats &stats)
+    {
+        if (!limit_ || ms <= 0) {
+            return false;
+        }
+        ++stats.issuerBatches;
+        stats.issuerLimitSum += limit_;
+        const auto begin = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (active_ < limit_ && waiting_.empty()) {
+            ++active_;
+            return true;
+        }
+        ++stats.issuerWaits;
+        auto ticket = waiting_.emplace(waiting_.end());
+        const auto deadline = begin + std::chrono::milliseconds(ms);
+        bool admitted;
+        try {
+            admitted = ticket->wait_until(lock, deadline, [&] {
+                return active_ < limit_ && waiting_.begin() == ticket;
+            });
+        } catch (...) {
+            waiting_.erase(ticket);
+            WakeNext();
+            throw;
+        }
+        waiting_.erase(ticket);
+        const auto end = std::chrono::steady_clock::now();
+        stats.issuerWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count();
+        admitted = admitted && end < deadline;
+        active_ += admitted;
+        WakeNext();
+        return admitted;
+    }
+
+    const size_t limit_;
+    std::mutex mutex_;
+    size_t active_ = 0;
+    std::list<std::condition_variable> waiting_;
+};
+
 struct Endpoint {
     std::string address;
     std::string instanceId;
@@ -136,6 +232,7 @@ struct Endpoint {
     bool groupWait = true;
     bool requireRegistered = false;
     bool trace = false;
+    bool lazyWake = false;
 };
 
 struct Piece {
@@ -146,52 +243,59 @@ struct Piece {
     uint32_t scaleDelta = 0;
 };
 
-// Completion and error bits share one atomic word. Repeated CQEs cannot satisfy a missing slot.
+// CQEs retain distinct completion bits. The same atomic word arbitrates waiter arming and final publication.
 template <class Signal>
 class CompletionGroup {
 public:
-    explicit CompletionGroup(size_t count, std::string address = {}, std::string instance = {})
-        : mask_((uint64_t{ 1 } << count) - 1), signal_(0), address_(std::move(address)), instance_(std::move(instance))
+    explicit CompletionGroup(size_t count, std::string address = {}, std::string instance = {}, bool lazy = false)
+        : mask_((uint64_t{ 1 } << count) - 1), lazy_(lazy), signal_(0), address_(std::move(address)),
+          instance_(std::move(instance))
     {
     }
 
     const std::string &Address() const { return address_; }
     const std::string &Instance() const { return instance_; }
+    bool Armed() const { return (bits_.load(std::memory_order_acquire) & ARMED) != 0; }
+    bool Ready() const { return (bits_.load(std::memory_order_acquire) & mask_) == mask_; }
 
     void Complete(size_t index, bool failed)
     {
-        const uint64_t bit = uint64_t{ 1 } << index;
-        const auto before = bits_.fetch_or(bit | (failed ? bit << CHAIN : 0), std::memory_order_acq_rel);
-        if (!(before & bit) && ((before | bit) & mask_) == mask_) {
-            signal_.NotifyAll();
-        }
+        Publish((uint64_t{ 1 } << index) | (failed ? FAILED : 0));
     }
 
-    void CompleteMask(uint32_t successes)
-    {
-        const auto before = bits_.fetch_or(successes, std::memory_order_acq_rel);
-        if ((before & mask_) != mask_ && ((before | successes) & mask_) == mask_) {
-            signal_.NotifyAll();
-        }
-    }
-
-    bool Ready() const { return (bits_.load(std::memory_order_acquire) & mask_) == mask_; }
+    void CompleteMask(uint32_t successes) { Publish(successes); }
 
     bool Success(size_t count, int64_t timeoutMs)
     {
         if (timeoutMs < 0 || (uint64_t{ 1 } << count) - 1 != mask_) {
             return false;
         }
-        if ((bits_.load(std::memory_order_acquire) & mask_) != mask_
-            && signal_.WaitFor(std::chrono::milliseconds(timeoutMs)).IsError()) {
+        auto state = bits_.load(std::memory_order_acquire);
+        while (lazy_ && (state & mask_) != mask_ && !(state & ARMED)) {
+            if (bits_.compare_exchange_weak(state, state | ARMED, std::memory_order_acq_rel)) {
+                break;
+            }
+        }
+        if ((state & mask_) != mask_ && signal_.WaitFor(std::chrono::milliseconds(timeoutMs)).IsError()) {
             return false;
         }
-        return bits_.load(std::memory_order_acquire) == mask_;
+        return (bits_.load(std::memory_order_acquire) & ~ARMED) == mask_;
     }
 
 private:
+    void Publish(uint64_t update)
+    {
+        const auto before = bits_.fetch_or(update, std::memory_order_acq_rel);
+        if ((before & mask_) != mask_ && ((before | update) & mask_) == mask_ && (!lazy_ || (before & ARMED))) {
+            signal_.NotifyAll();
+        }
+    }
+
+    static constexpr uint64_t FAILED = uint64_t{ 1 } << CHAIN;
+    static constexpr uint64_t ARMED = FAILED << 1;
     const uint64_t mask_;
     std::atomic<uint64_t> bits_{ 0 };
+    const bool lazy_;
     Signal signal_;
     const std::string address_;
     const std::string instance_;
@@ -347,6 +451,7 @@ struct Submitted {
     uint32_t lane = 0;
     uint32_t jettyId = UINT32_MAX;
     bool compactEvents = false;
+    uint32_t metricSamples = 0;
     bool directEvents = false;
     std::shared_ptr<ChainTrace> trace;
     size_t blockedCredits = 0;
@@ -501,9 +606,19 @@ struct Plan {
     size_t submitters = 1;
     bool parallelRails = false;
     size_t postBurst = 1;
+    size_t reapBurst = 1;
     size_t laneBase = 0;
     std::array<size_t, MAX_PACKED_RAILS> lanes{};
     std::array<size_t, MAX_PACKED_RAILS> widths{};
+
+    size_t PieceCount() const
+    {
+        size_t total = 0;
+        for (const auto &rail : rails) {
+            total += rail.size();
+        }
+        return total;
+    }
 
     // Partition after compaction so adjacent hits and misses do not inflate queue demand.
     void Schedule(size_t limit, size_t chain, size_t depth, size_t pressure, size_t runTarget,
@@ -814,6 +929,10 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         }
         stats.rails += pos == 0;
         stats.wrs += out.count;
+        if (out.metricSamples) {
+            ++stats.metricBatchCalls;
+            stats.metricBatchSamples += out.metricSamples;
+        }
         stats.earlyCreditPosts += out.earlyCredit;
         stats.completionGroups += static_cast<bool>(out.group);
         stats.dstSges += out.dstSges;
@@ -838,6 +957,9 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
     std::array<size_t, MAX_PACKED_RAILS> next{};
     size_t cursor = 0;
     const size_t burst = std::clamp(plan.postBurst, size_t{ 1 }, MAX_POST_BURST);
+    const size_t ordinaryReap = plan.submitters > 1 ? plan.submitters * burst : 1;
+    const size_t reapLimit = std::max(ordinaryReap, plan.reapBurst);
+    stats.burstBatches = ready && plan.reapBurst > 1;
     static_assert(MAX_READ_JETTIES * MAX_POST_BURST <= 64);
     std::unique_ptr<PostTask<Result>[]> scratch;
     if constexpr (!std::is_same_v<Parallel, std::nullptr_t>) {
@@ -853,6 +975,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         if (shares) {
             shares->Adjust(maximum, depth, stats);
         }
+        const auto previousStalls = stats.creditStalls;
         bool pendingWork = false;
         bool progress = false;
         if constexpr (!std::is_same_v<Parallel, std::nullptr_t>) {
@@ -1044,12 +1167,15 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         firstWave = false;
         if (!progress && size) {
             drain();
-            if (ready && plan.submitters > 1) {
-                for (size_t i = 1; i < plan.submitters * burst && size && result.IsOk(); ++i) {
-                    if (!drain(true)) {
-                        break;
-                    }
+            for (size_t i = 1; ready && i < reapLimit && size && result.IsOk(); ++i) {
+                if (!drain(true)) {
+                    break;
                 }
+                stats.burstReaps += i >= ordinaryReap;
+            }
+        } else if (ready && plan.reapBurst > 1 && previousStalls != stats.creditStalls) {
+            for (size_t i = 0; i < plan.reapBurst && size && result.IsOk() && drain(true); ++i) {
+                ++stats.burstReaps;
             }
         }
         if ((!refill || (depth == 1 && !ready)) && *std::max_element(active.begin(), active.end()) >= depth) {

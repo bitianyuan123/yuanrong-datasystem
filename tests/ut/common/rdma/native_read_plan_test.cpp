@@ -81,6 +81,141 @@ NativeReadStats RunReadPlan(const Plan &plan, size_t ceiling = DEFAULT_PIPELINE,
     return stats;
 }
 
+TEST(NativeReadPlan, IssuerQueueIsFifoAndSkipsExpiredOrFailedReaders)
+{
+    IssuerQueue queue(1);
+    NativeReadStats stats;
+    std::optional<IssuerQueue::Permit> active;
+    active.emplace(queue, 100, stats);
+    ASSERT_TRUE(active->Admitted());
+    std::atomic<size_t> sequence{ 0 };
+    auto run = [&](size_t position) {
+        NativeReadStats local;
+        IssuerQueue::Permit entry(queue, 3000, local);
+        EXPECT_TRUE(entry.Admitted());
+        EXPECT_EQ(sequence.fetch_add(1), position);
+        EXPECT_EQ(local.issuerWaits, 1U);
+        EXPECT_GT(local.issuerWaitNs, 0U);
+    };
+    auto queued = [&](size_t n) {
+        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (queue.Queued() != n && std::chrono::steady_clock::now() < until) {
+            std::this_thread::yield();
+        }
+        EXPECT_EQ(queue.Queued(), n);
+    };
+    auto first = std::async(std::launch::async, run, 0);
+    queued(1);
+    IssuerQueue::Permit expired(queue, 1, stats);
+    EXPECT_FALSE(expired.Admitted());
+    queued(1);
+    auto second = std::async(std::launch::async, run, 1);
+    queued(2);
+    active.reset();
+    first.get();
+    second.get();
+    EXPECT_EQ(sequence, 2U);
+    EXPECT_EQ(stats.issuerWaits, 1U);
+    EXPECT_EQ(stats.issuerBatches, 2U);
+    EXPECT_EQ(stats.issuerLimitSum, 2U);
+    IssuerQueue::Permit noDeadline(queue, 0, stats);
+    EXPECT_FALSE(noDeadline.Admitted());
+    auto earlyReturn = [&] {
+        IssuerQueue::Permit entry(queue, 100, stats);
+        return entry.Admitted();
+    };
+    EXPECT_TRUE(earlyReturn());
+    EXPECT_TRUE(earlyReturn());
+}
+
+TEST(NativeReadPlan, IssuerQueueLimitsProcessPressureWithoutOwningTransportCredits)
+{
+    IssuerQueue queue(2);
+    NativeReadStats stats;
+    IssuerQueue::Permit a(queue, 100, stats);
+    IssuerQueue::Permit b(queue, 100, stats);
+    EXPECT_TRUE(a.Admitted());
+    EXPECT_TRUE(b.Admitted());
+    EXPECT_EQ(stats.issuerLimitSum, 4U);
+    IssuerQueue::Permit third(queue, 1, stats);
+    EXPECT_FALSE(third.Admitted());
+    EXPECT_EQ(queue.Queued(), 0U);
+}
+
+TEST(NativeReadPlan, ReapBurstReturnsReadyCreditsBeforeRetryingAndDoesNotRepost)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 500, 64, 1));
+    EXPECT_EQ(plan.PieceCount(), 64U);
+    size_t originalStalls = 0;
+    for (size_t burst : { 1, 4 }) {
+        plan.reapBurst = burst;
+        NativeReadStats stats;
+        size_t active = 0;
+        auto post = [&](size_t, const Piece *p, size_t n, Submitted &out) {
+            if (active == 4) {
+                EXPECT_TRUE(out.canDrain);
+                out.blockedCredits = n;
+                return Result{ false };
+            }
+            EXPECT_EQ(p->destination, 500 + stats.posts * 2);
+            ++active;
+            ++stats.posts;
+            out.count = n;
+            out.metricSamples = n;
+            return Result{};
+        };
+        auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+            --active;
+            completed += out.count;
+            return Result{};
+        };
+        auto ready = [](const Submitted &) { return true; };
+        EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, 2, 8, true, ready).IsOk());
+        EXPECT_TRUE(stats.drained);
+        EXPECT_EQ(stats.completed, 64U);
+        EXPECT_EQ(stats.metricBatchCalls, 32U);
+        EXPECT_EQ(stats.metricBatchSamples, stats.completed);
+        EXPECT_EQ(active, 0U);
+        EXPECT_EQ(stats.burstBatches, burst > 1);
+        if (burst > 1) {
+            EXPECT_LT(stats.creditStalls, originalStalls);
+            EXPECT_GT(stats.burstReaps, 0U);
+        } else {
+            EXPECT_EQ(stats.burstReaps, 0U);
+            originalStalls = stats.creditStalls;
+        }
+    }
+}
+
+TEST(NativeReadPlan, ReapBurstHonorsReadinessAndDrainsAcceptedWorkAfterFailure)
+{
+    Plan plan;
+    plan.reapBurst = 8;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 500, 128, 1));
+    NativeReadStats stats;
+    auto post = [&](size_t, const Piece *, size_t n, Submitted &out) {
+        out.keys[0] = ++stats.posts;
+        out.count = n;
+        return Result{};
+    };
+    std::vector<uint64_t> reaped;
+    auto ready = [](const Submitted &out) { return out.keys[0] == 5 || out.keys[0] == 8; };
+    auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
+        reaped.push_back(out.keys[0]);
+        bool failed = out.keys[0] == 8;
+        completed += out.count - static_cast<size_t>(failed);
+        return Result{ !failed };
+    };
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, 2, 8, true, ready).IsError());
+    ASSERT_EQ(reaped.size(), 8U);
+    EXPECT_EQ(reaped[0], 5U);
+    EXPECT_EQ(reaped[1], 8U);
+    EXPECT_EQ(stats.burstReaps, 1U);
+    EXPECT_EQ(stats.completed, 15U);
+    EXPECT_FALSE(stats.drained);
+}
+
 TEST(NativeReadPlan, SharePressureFollowsActiveCallsOnEachRail)
 {
     ReadShares::Limits limits{ 24, 16 };
@@ -996,6 +1131,53 @@ struct AsyncSignal {
     }
     std::promise<void> ready;
 };
+
+TEST(NativeReadPlan, LazyWakeSkipsIdleNotificationsAndKeepsAllErrorBits)
+{
+    MockSignal::notifications = 0;
+    CompletionGroup<MockSignal> group(CHAIN, {}, {}, true);
+    group.CompleteMask(0x7fffffff);
+    group.CompleteMask(0x7fffffff);
+    EXPECT_FALSE(group.Ready());
+    group.Complete(31, false);
+    EXPECT_TRUE(group.Success(CHAIN, 0));
+    EXPECT_FALSE(group.Armed());
+    EXPECT_EQ(MockSignal::notifications, 0);
+    for (size_t bad : { 0, 31 }) {
+        CompletionGroup<MockSignal> failure(CHAIN, {}, {}, true);
+        failure.Complete(bad, true);
+        failure.CompleteMask(UINT32_MAX);
+        EXPECT_TRUE(failure.Ready());
+        EXPECT_FALSE(failure.Success(CHAIN, 1));
+        EXPECT_FALSE(failure.Success(CHAIN - 1, 1));
+    }
+    CompletionGroup<MockSignal> late(CHAIN, {}, {}, true);
+    EXPECT_FALSE(late.Success(CHAIN, 0));
+    EXPECT_TRUE(late.Armed());
+    late.CompleteMask(UINT32_MAX);
+    late.CompleteMask(UINT32_MAX);
+    EXPECT_EQ(MockSignal::notifications, 1);
+    EXPECT_TRUE(late.Success(CHAIN, 0));
+}
+
+TEST(NativeReadPlan, LazyWakeCannotLoseConcurrentFinalCqe)
+{
+    for (size_t i = 0; i < 32; ++i) {
+        CompletionGroup<AsyncSignal> group(CHAIN, {}, {}, true);
+        group.CompleteMask(0x7fffffff);
+        auto waiter = std::async(std::launch::async, [&] { return group.Success(CHAIN, 1000); });
+        if (i == 0) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (!group.Armed() && std::chrono::steady_clock::now() < until) {
+                std::this_thread::yield();
+            }
+            EXPECT_TRUE(group.Armed());
+        }
+        group.Complete(31, false);
+        group.CompleteMask(UINT32_MAX);
+        EXPECT_TRUE(waiter.get());
+    }
+}
 
 TEST(NativeReadPlan, WaitOnceForConcurrentCompletions)
 {

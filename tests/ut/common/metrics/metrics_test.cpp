@@ -428,6 +428,36 @@ TEST_F(MetricsTest, writer_histogram_delta_test)
               std::string::npos);
 }
 
+TEST_F(MetricsTest, histogram_consecutive_matches_scalar_at_every_boundary)
+{
+    auto run = [](bool batch) {
+        InitMetrics();
+        auto hist = metrics::GetHistogram(HISTOGRAM_ID);
+        EXPECT_FALSE(hist.ObserveConsecutive(0, 0));
+        std::vector<std::string> windows;
+        for (auto edge : metrics::HIST_BUCKET_UPPER) {
+            const uint64_t first = edge > 15 ? edge - 15 : 0;
+            if (batch) {
+                EXPECT_TRUE(hist.ObserveConsecutive(first, 32));
+            } else {
+                for (uint32_t i = 0; i < 32; ++i) {
+                    hist.Observe(first + i);
+                }
+            }
+            const auto summary = metrics::DumpSummaryForTest();
+            const auto pos = summary.find("test_histogram");
+            EXPECT_NE(pos, std::string::npos);
+            if (pos != std::string::npos) {
+                windows.emplace_back(summary.substr(pos));
+            }
+        }
+        metrics::ResetForTest();
+        return windows;
+    };
+    const auto scalar = run(false);
+    EXPECT_EQ(scalar, run(true));
+}
+
 TEST_F(MetricsTest, histogram_p99_total_even_split_test)
 {
     InitMetrics();
