@@ -60,6 +60,8 @@ struct NativeReadStats {
     uint64_t burstReaps = 0;
     uint64_t metricBatchCalls = 0;
     uint64_t metricBatchSamples = 0;
+    uint64_t templatePosts = 0;
+    uint64_t templateReuses = 0;
     uint64_t fairLimitedBatches = 0;
     uint64_t fairReaders = 0;
     uint64_t fairDepth = 0;
@@ -233,6 +235,7 @@ struct Endpoint {
     bool requireRegistered = false;
     bool trace = false;
     bool lazyWake = false;
+    bool wrTemplate = false;
 };
 
 struct Piece {
@@ -451,6 +454,8 @@ struct Submitted {
     uint32_t lane = 0;
     uint32_t jettyId = UINT32_MAX;
     bool compactEvents = false;
+    bool templatePost = false;
+    bool templateReuse = false;
     uint32_t metricSamples = 0;
     bool directEvents = false;
     std::shared_ptr<ChainTrace> trace;
@@ -929,6 +934,8 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         }
         stats.rails += pos == 0;
         stats.wrs += out.count;
+        stats.templatePosts += out.templatePost;
+        stats.templateReuses += out.templateReuse;
         if (out.metricSamples) {
             ++stats.metricBatchCalls;
             stats.metricBatchSamples += out.metricSamples;

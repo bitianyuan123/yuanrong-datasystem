@@ -17,6 +17,10 @@
 #include <thread>
 #include <unordered_set>
 #include "datasystem/common/rdma/native_read_plan.h"
+#include "datasystem/common/rdma/native_read_wr.h"
+#if __has_include(<ub/umdk/urma/urma_types.h>) && !defined(USE_URMA_MOCK)
+#include <ub/umdk/urma/urma_types.h>
+#endif
 #include "datasystem/common/shared_memory/mmap/explicit_huge_page.h"
 
 namespace datasystem::urma_read {
@@ -79,6 +83,184 @@ NativeReadStats RunReadPlan(const Plan &plan, size_t ceiling = DEFAULT_PIPELINE,
     EXPECT_EQ(stats.peakChains, peak);
     EXPECT_TRUE(stats.drained);
     return stats;
+}
+
+#if __has_include(<ub/umdk/urma/urma_types.h>) && !defined(USE_URMA_MOCK)
+using TestDescriptors = ReadDescriptors<urma_jfs_wr_t, urma_sge_t, CHAIN>;
+using TestSegment = urma_target_seg_t;
+constexpr auto READ_CODE = URMA_OPC_READ;
+#else
+struct TestSegment {};
+struct TestSge {
+    uint64_t addr;
+    uint32_t len;
+    TestSegment *tseg;
+};
+struct TestWr {
+    struct {
+        struct {
+            unsigned complete_enable;
+        } bs;
+    } flag;
+    struct {
+        struct {
+            TestSge *sge;
+            unsigned num_sge;
+        } src, dst;
+    } rw;
+    uint64_t user_ctx;
+    int opcode;
+    TestWr *next;
+};
+using TestDescriptors = ReadDescriptors<TestWr, TestSge, CHAIN>;
+constexpr int READ_CODE = 1;
+#endif
+
+TEST(NativeReadPlan, ReadTemplateRefreshesSgesAndKeepsEveryCompletion)
+{
+    EXPECT_TRUE(TestDescriptors::FixedLayout(1, false));
+    EXPECT_TRUE(TestDescriptors::FixedLayout(2, true));
+    EXPECT_FALSE(TestDescriptors::FixedLayout(2, false));
+    TestDescriptors chain;
+    TestSegment remote[2]{}, local[2]{};
+    for (bool planes : { false, true }) {
+        for (auto count : { 32U, 1U, 7U, 32U }) {
+            for (uint32_t generation : { 0, 1 }) {
+                EXPECT_EQ(chain.PrepareFixed(count, planes, false, READ_CODE), generation != 0);
+                uint64_t bytes = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    const uint32_t size = planes ? 584 : static_cast<uint32_t>(i + 1 + generation * 512);
+                    Piece piece{ 1, 1000 + generation * 100 + i, 4096 + generation * 100 + i, size,
+                                 planes ? 20000U + generation : 0U };
+                    chain.Bind(i, piece, remote + generation, local + generation, planes);
+                    auto &wr = chain.wrs[i];
+                    wr.user_ctx = 64 * generation + i;
+                    EXPECT_EQ(wr.opcode, READ_CODE);
+                    EXPECT_TRUE(wr.flag.bs.complete_enable);
+                    EXPECT_EQ(wr.next, i + 1 < count ? &chain.wrs[i + 1] : nullptr);
+                    EXPECT_EQ(wr.rw.src.num_sge, 1U);
+                    EXPECT_EQ(wr.rw.dst.num_sge, planes ? 2U : 1U);
+                    EXPECT_EQ(wr.rw.src.sge->addr, piece.source);
+                    EXPECT_EQ(wr.rw.src.sge->len, size);
+                    EXPECT_EQ(wr.rw.src.sge->tseg, remote + generation);
+                    EXPECT_EQ(wr.rw.dst.sge->addr, piece.destination);
+                    EXPECT_EQ(wr.rw.dst.sge->len, planes ? 576 : size);
+                    EXPECT_EQ(wr.rw.dst.sge->tseg, local + generation);
+                    if (planes) {
+                        EXPECT_EQ(wr.rw.dst.sge[1].tseg, local + generation);
+                        EXPECT_EQ(wr.rw.dst.sge[1].addr, piece.destination + piece.scaleDelta);
+                        EXPECT_EQ(wr.rw.dst.sge[1].len, 8U);
+                    }
+                    bytes += size;
+                }
+                Submitted all;
+                all.templatePost = generation != 0;
+                all.count = count;
+                chain.Account(all);
+                EXPECT_EQ(all.bytes, bytes);
+                EXPECT_EQ(all.dstSges, count * (planes ? 2U : 1U));
+                Submitted partial;
+                partial.templatePost = generation != 0;
+                partial.count = Accepted(chain.wrs.data(), count, &chain.wrs[count - 1], false);
+                chain.Account(partial);
+                EXPECT_EQ(partial.bytes, bytes - chain.sources[count - 1].len);
+                EXPECT_EQ(partial.dstSges, (count - 1) * (planes ? 2U : 1U));
+            }
+        }
+    }
+    EXPECT_FALSE(chain.PrepareFixed(32, true, true, READ_CODE));
+    EXPECT_FALSE(chain.PrepareFixed(32, true, false, READ_CODE));
+}
+
+TEST(NativeReadPlan, VariableScatterAccountsOnlyAcceptedSourceRanges)
+{
+    TestDescriptors chain;
+    chain.numWr = 2;
+    for (size_t i = 0; i < chain.numWr; ++i) {
+        chain.sources[i].len = static_cast<uint32_t>((i + 2) * 584);
+        chain.wrs[i].rw.src.sge = &chain.sources[i];
+        chain.wrs[i].rw.dst.num_sge = static_cast<uint32_t>(i + 2);
+    }
+    for (size_t n = 0; n <= chain.numWr; ++n) {
+        Submitted out;
+        out.count = n;
+        chain.Account(out);
+        const uint64_t rows = n == 2 ? 5 : 2 * n;
+        EXPECT_EQ(out.bytes, rows * 584);
+        EXPECT_EQ(out.dstSges, rows);
+        EXPECT_FALSE(out.templatePost);
+        EXPECT_FALSE(out.templateReuse);
+    }
+}
+
+TEST(NativeReadPlan, ReadScratchIsThreadPrivateReentrantAndDiscardsFailedPosts)
+{
+    using Scratch = ReadScratch<TestDescriptors>;
+    {
+        Scratch outer(true);
+        auto &first = outer.Get();
+        first.PrepareFixed(7, false, false, READ_CODE);
+        first.wrs[0].user_ctx = 55;
+        {
+            Scratch nested(true);
+            EXPECT_NE(&first, &nested.Get());
+            nested.Get().PrepareFixed(2, true, false, READ_CODE);
+            EXPECT_EQ(first.wrs[0].user_ctx, 55U);
+        }
+        EXPECT_FALSE(std::async(std::launch::async, [] {
+            Scratch other(true);
+            return other.Get().PrepareFixed(7, false, false, READ_CODE);
+        }).get());
+        outer.BeforePost();
+        outer.AfterPost(true);
+    }
+    {
+        Scratch disabled(false);
+        EXPECT_FALSE(disabled.Get().PrepareFixed(7, false, false, READ_CODE));
+    }
+    {
+        Scratch retry(true);
+        EXPECT_TRUE(retry.Get().PrepareFixed(7, false, false, READ_CODE));
+        retry.BeforePost();
+        retry.AfterPost(false);
+    }
+    {
+        Scratch rejected(true);
+        EXPECT_FALSE(rejected.Get().PrepareFixed(7, false, false, READ_CODE));
+        rejected.BeforePost();
+    }
+    Scratch clean(true);
+    EXPECT_FALSE(clean.Get().PrepareFixed(7, false, false, READ_CODE));
+}
+
+TEST(NativeReadPlan, TemplateCountersIgnoreFailedAdmissionAttempts)
+{
+    Plan plan;
+    ASSERT_TRUE(plan.Add(0, 100, 100, 500, 64, 1));
+    NativeReadStats stats;
+    bool stalled = false;
+    auto post = [&](size_t, const Piece *, size_t n, Submitted &out) {
+        out.templatePost = true;
+        out.templateReuse = stats.posts != 0;
+        if (stats.posts == 1 && !stalled) {
+            stalled = true;
+            out.blockedCredits = n;
+            return Result{ false };
+        }
+        ++stats.posts;
+        out.count = n;
+        return Result{};
+    };
+    auto wait = [](size_t, const Submitted &out, uint64_t &completed) {
+        completed += out.count;
+        return Result{};
+    };
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, 16, 2).IsOk());
+    EXPECT_EQ(stats.creditStalls, 1U);
+    EXPECT_EQ(stats.posts, 4U);
+    EXPECT_EQ(stats.templatePosts, 4U);
+    EXPECT_EQ(stats.templateReuses, 3U);
+    EXPECT_EQ(stats.completed, 64U);
 }
 
 TEST(NativeReadPlan, IssuerQueueIsFifoAndSkipsExpiredOrFailedReaders)

@@ -295,6 +295,8 @@ message NativeReadReplyPb {
   uint64 metric_batch_samples = 98;
   uint64 trace_credit_wait_calls = 99;
   uint64 trace_credit_wait_cpu_ns = 100;
+  uint64 template_posts = 101;
+  uint64 template_reuses = 102;
 }
 
 message GetReqPb {

@@ -18,6 +18,7 @@
  * Description: Urma manager for urma context, jfce, jfs, jfr, jfc queues, etc.
  */
 #include "datasystem/common/rdma/urma_manager.h"
+#include "datasystem/common/rdma/native_read_wr.h"
 #include "datasystem/common/shared_memory/mmap/explicit_huge_page.h"
 
 #include <sys/mman.h>
@@ -1719,23 +1720,24 @@ Status UrmaManager::UrmaWritePayload(const UrmaRemoteAddrPb &urmaInfo, const uin
 }
 
 namespace {
-struct ReadWork {
-    std::array<urma_sge_t, urma_read::CHAIN> sources;
-    std::array<urma_sge_t, urma_read::CHAIN * 2> destinations;
-    std::array<urma_jfs_wr_t, urma_read::CHAIN> wrs;
-    size_t numWr = 0;
-
+struct ReadWork : urma_read::ReadDescriptors<urma_jfs_wr_t, urma_sge_t, urma_read::CHAIN> {
     Status Prepare(const urma_read::Piece *pieces, size_t count, const UrmaConnection &connection,
-                   urma_target_seg_t *local, size_t dstSgeLimit, uint64_t maxBytes)
+                   urma_target_seg_t *local, size_t dstSgeLimit, uint64_t maxBytes, bool ordered,
+                   urma_read::Submitted &out)
     {
-        std::fill_n(sources.begin(), count, urma_sge_t{});
         const bool planes = pieces[0].scaleDelta != 0;
         CHECK_FAIL_RETURN_STATUS(!planes || (dstSgeLimit >= 2 && maxBytes >= 584), K_INVALID, "Invalid C4 scatter");
-        const size_t stride = planes ? 2 : 1;
-        std::fill_n(destinations.begin(), count * stride, urma_sge_t{});
-        std::fill_n(wrs.begin(), count, urma_jfs_wr_t{});
+        const bool fixed = FixedLayout(dstSgeLimit, planes);
+        if (fixed) {
+            const bool reused = PrepareFixed(count, planes, ordered, URMA_OPC_READ);
+            out.templateReuse = out.templatePost && reused;
+        } else {
+            std::fill_n(sources.begin(), count, urma_sge_t{});
+            std::fill_n(destinations.begin(), count, urma_sge_t{});
+            std::fill_n(wrs.begin(), count, urma_jfs_wr_t{});
+        }
         std::array<urma_read::Piece, urma_read::CHAIN> sorted;
-        if (!planes && dstSgeLimit > 1 && count > 1) {
+        if (!fixed && count > 1) {
             auto bySource = [](const auto &a, const auto &b) {
                 return a.segment == b.segment ? a.source < b.source : a.segment < b.segment;
             };
@@ -1763,27 +1765,21 @@ struct ReadWork {
                                          && piece.destination - local->seg.ubva.va < local->seg.len
                                          && piece.size <= local->seg.len - (piece.destination - local->seg.ubva.va),
                                      K_INVALID, "Native READ outside registered destination");
-            sources[i].addr = piece.source;
-            sources[i].len = piece.size;
-            sources[i].tseg = remote;
-            auto *dst = &destinations[i * stride];
-            dst->addr = piece.destination;
-            dst->len = planes ? 576 : piece.size;
-            dst->tseg = local;
             if (planes) {
                 const auto left = local->seg.len - (piece.destination - local->seg.ubva.va);
                 CHECK_FAIL_RETURN_STATUS(piece.size == 584 && piece.scaleDelta >= 576 && piece.scaleDelta <= left - 8
                                              && piece.destination <= UINT64_MAX - piece.scaleDelta - 8,
                                          K_INVALID, "Invalid C4 scale destination");
-                dst[1].addr = piece.destination + piece.scaleDelta;
-                dst[1].len = 8;
-                dst[1].tseg = local;
             } else if (piece.scaleDelta) {
                 return Status(K_INVALID, "Inconsistent native READ scatter");
             }
+            Bind(i, piece, remote, local, planes);
+        }
+        if (fixed) {
+            return Status::OK();
         }
         for (size_t i = 0; i < count;) {
-            const auto n = planes ? 1 : urma_read::ScatterCount(pieces + i, count - i, dstSgeLimit, maxBytes);
+            const auto n = urma_read::ScatterCount(pieces + i, count - i, dstSgeLimit, maxBytes);
             for (size_t j = 1; j < n; ++j) {
                 sources[i].len += pieces[i + j].size;
             }
@@ -1791,7 +1787,7 @@ struct ReadWork {
             wr.opcode = URMA_OPC_READ;
             wr.flag.bs.complete_enable = 1;
             wr.rw.src = { .sge = &sources[i], .num_sge = 1 };
-            wr.rw.dst = { .sge = &destinations[i * stride], .num_sge = static_cast<uint32_t>(planes ? 2 : n) };
+            wr.rw.dst = { .sge = &destinations[i], .num_sge = static_cast<uint32_t>(n) };
             i += n;
             wr.next = i == count ? nullptr : &wrs[numWr];
         }
@@ -1930,9 +1926,11 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
         RETURN_IF_NOT_OK(admit());
     }
     auto &created = pending.created;
-    ReadWork work;
+    out.templatePost = peer.wrTemplate && ReadWork::FixedLayout(peer.dstSgeLimit, pieces[0].scaleDelta != 0);
+    urma_read::ReadScratch<ReadWork> scratch(out.templatePost);
+    auto &work = scratch.Get();
     RETURN_IF_NOT_OK(work.Prepare(pieces, count, *connection, segment->second->Raw(), peer.dstSgeLimit,
-                                  std::min<uint64_t>(MaxNativeReadBytes(), UINT32_MAX)));
+                                  std::min<uint64_t>(MaxNativeReadBytes(), UINT32_MAX), pollControl_.config.ordered, out));
     count = work.numWr;
     if (peer.groupWait && count > 1) {
         out.group = std::make_shared<urma_read::CompletionGroup<Event>>(count, peer.address, peer.instanceId,
@@ -2048,6 +2046,7 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
         }
     }
 #endif
+    scratch.BeforePost();
     const auto code = ds_urma_post_jetty_send_wr(raw, work.wrs.data(), &bad);
     if (pollControl_.config.spin == 2) {
         pollControl_.doorbell.Kick();
@@ -2056,10 +2055,8 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
         out.trace->postEnd = urma_read::TraceNowNs();
     }
     out.count = urma_read::Accepted(work.wrs.data(), count, bad, code == URMA_SUCCESS);
-    for (size_t i = 0; i < out.count; ++i) {
-        out.bytes += work.wrs[i].rw.src.sge->len;
-        out.dstSges += work.wrs[i].rw.dst.num_sge;
-    }
+    work.Account(out);
+    scratch.AfterPost(code == URMA_SUCCESS && !bad && out.count == count);
     CHECK_FAIL_RETURN_STATUS(code == URMA_SUCCESS && !bad, K_URMA_ERROR, "Native READ chain post failed");
     return Status::OK();
 }
