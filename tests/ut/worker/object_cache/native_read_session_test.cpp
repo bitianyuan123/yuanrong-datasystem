@@ -150,6 +150,8 @@ TEST_F(NativeReadSessionTest, CreditSharingAndStallTraceSurviveProxyReply)
     stats.fairBatches = stats.fairLimitedBatches = 1;
     stats.fairReaders = 8;
     stats.earlyCreditPosts = 13;
+    stats.templatePosts = 23;
+    stats.templateReuses = 20;
     stats.issuerBatches = 1;
     stats.issuerWaits = 2;
     stats.issuerWaitNs = 3;
@@ -177,6 +179,8 @@ TEST_F(NativeReadSessionTest, CreditSharingAndStallTraceSurviveProxyReply)
     session.Record(wire);
     EXPECT_EQ(session.counters.at("fair_batches"), 2U);
     EXPECT_EQ(session.counters.at("early_credit_posts"), 26U);
+    EXPECT_EQ(session.counters.at("template_posts"), 46U);
+    EXPECT_EQ(session.counters.at("template_reuses"), 40U);
     EXPECT_EQ(session.counters.at("issuer_batches"), 2U);
     EXPECT_EQ(session.counters.at("issuer_waits"), 4U);
     EXPECT_EQ(session.counters.at("issuer_wait_ns"), 6U);

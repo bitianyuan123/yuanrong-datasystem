@@ -228,6 +228,8 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
     reply.set_burst_reaps(stats.burstReaps);
     reply.set_metric_batch_calls(stats.metricBatchCalls);
     reply.set_metric_batch_samples(stats.metricBatchSamples);
+    reply.set_template_posts(stats.templatePosts);
+    reply.set_template_reuses(stats.templateReuses);
     reply.set_fair_batches(stats.fairBatches);
     reply.set_fair_limited_batches(stats.fairLimitedBatches);
     reply.set_fair_readers_sum(stats.fairReaders);
@@ -322,6 +324,8 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
     total.set_burst_reaps(total.burst_reaps() + part.burst_reaps());
     total.set_metric_batch_calls(total.metric_batch_calls() + part.metric_batch_calls());
     total.set_metric_batch_samples(total.metric_batch_samples() + part.metric_batch_samples());
+    total.set_template_posts(total.template_posts() + part.template_posts());
+    total.set_template_reuses(total.template_reuses() + part.template_reuses());
     total.set_fair_batches(total.fair_batches() + part.fair_batches());
     total.set_fair_limited_batches(total.fair_limited_batches() + part.fair_limited_batches());
     total.set_fair_readers_sum(total.fair_readers_sum() + part.fair_readers_sum());
@@ -648,6 +652,10 @@ struct Session {
         if (stats.burst_batches()) {
             counters["burst_batches"] += stats.burst_batches();
             counters["burst_reaps"] += stats.burst_reaps();
+        }
+        if (stats.template_posts()) {
+            counters["template_posts"] += stats.template_posts();
+            counters["template_reuses"] += stats.template_reuses();
         }
         if (stats.metric_batch_calls()) {
             counters["metric_batch_calls"] += stats.metric_batch_calls();

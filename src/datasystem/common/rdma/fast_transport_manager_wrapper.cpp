@@ -430,6 +430,8 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     static const auto refill = GetUint32FromEnv("DS_NATIVE_READ_REFILL", 1);
     static const auto groupWait = GetUint32FromEnv("DS_NATIVE_READ_GROUP_WAIT", 1);
     static const auto lazyWake = GetUint32FromEnv("DS_NATIVE_READ_LAZY_WAKE", 0);
+    static const auto wrTemplate = GetUint32FromEnv("DS_NATIVE_READ_WR_TEMPLATE", 0);
+    CHECK_FAIL_RETURN_STATUS(wrTemplate <= 1, K_INVALID, "Invalid DS_NATIVE_READ_WR_TEMPLATE");
     static const auto reapBurst = GetUint32FromEnv("DS_NATIVE_READ_REAP_BURST", 1);
     static const auto issuerLimit = GetUint32FromEnv("DS_NATIVE_READ_ISSUER_LIMIT", 0);
     static const auto issuerMin = GetUint32FromEnv("DS_NATIVE_READ_ISSUER_MIN_PIECES", 1024);
@@ -449,6 +451,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     }
     endpoint.groupWait = groupWait != 0;
     endpoint.lazyWake = lazyWake != 0;
+    endpoint.wrTemplate = wrTemplate != 0;
     endpoint.requireRegistered = requireRegistered != 0;
     CHECK_FAIL_RETURN_STATUS(!c4Planes || dstSge >= 2, K_NOT_SUPPORTED, "C4 planes require two destination SGEs");
     endpoint.dstSgeLimit = dstSge;

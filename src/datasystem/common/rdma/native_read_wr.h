@@ -1,0 +1,141 @@
+/**
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef DATASYSTEM_COMMON_RDMA_NATIVE_READ_WR_H
+#define DATASYSTEM_COMMON_RDMA_NATIVE_READ_WR_H
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <utility>
+
+namespace datasystem::urma_read {
+// Checkout removes the only idle entry. Nested calls cannot overwrite the outer provider's input.
+template <class Work>
+class ReadScratch {
+public:
+    explicit ReadScratch(bool enabled)
+    {
+        if (enabled) {
+            cached_ = std::move(Idle());
+            if (!cached_) {
+                cached_ = std::make_unique<Work>();
+            }
+        }
+    }
+
+    ~ReadScratch()
+    {
+        if (cached_ && reusable_) {
+            Idle() = std::move(cached_);
+        }
+    }
+
+    ReadScratch(const ReadScratch &) = delete;
+    ReadScratch &operator=(const ReadScratch &) = delete;
+    Work &Get() { return cached_ ? *cached_ : fallback_; }
+    void BeforePost() { reusable_ = false; }
+    void AfterPost(bool success) { reusable_ = success; }
+
+private:
+    static std::unique_ptr<Work> &Idle()
+    {
+        static thread_local std::unique_ptr<Work> slot;
+        return slot;
+    }
+    Work fallback_;
+    std::unique_ptr<Work> cached_;
+    bool reusable_ = true;
+};
+
+template <class Wr, class Sge, size_t Capacity>
+struct ReadDescriptors {
+    std::array<Sge, Capacity> sources;
+    std::array<Sge, Capacity * 2> destinations;
+    std::array<Wr, Capacity> wrs;
+    size_t numWr = 0;
+
+    ReadDescriptors() = default;
+    ReadDescriptors(const ReadDescriptors &) = delete;
+    ReadDescriptors &operator=(const ReadDescriptors &) = delete;
+
+    static bool FixedLayout(size_t dstLimit, bool planes) { return dstLimit == 1 || planes; }
+
+    // The public post API consumes input descriptors synchronously. Never cache a lease or a registration.
+    bool PrepareFixed(size_t count, bool planes, bool ordered, decltype(Wr::opcode) opcode)
+    {
+        bytes_ = 0;
+        const size_t stride = planes ? 2 : 1;
+        if (numWr == count && fixedStride_ == stride && ordered_ == ordered) {
+            return true;
+        }
+        numWr = count;
+        fixedStride_ = static_cast<uint8_t>(stride);
+        ordered_ = ordered;
+        std::fill_n(sources.begin(), count, Sge{});
+        std::fill_n(destinations.begin(), count * stride, Sge{});
+        std::fill_n(wrs.begin(), count, Wr{});
+        for (size_t i = 0; i < count; ++i) {
+            auto &wr = wrs[i];
+            wr.opcode = opcode;
+            wr.flag.bs.complete_enable = 1;
+            wr.rw.src.sge = &sources[i];
+            wr.rw.src.num_sge = 1;
+            wr.rw.dst.sge = &destinations[i * stride];
+            wr.rw.dst.num_sge = static_cast<uint32_t>(stride);
+            wr.next = i + 1 == count ? nullptr : &wrs[i + 1];
+        }
+        return false;
+    }
+
+    template <class Piece, class Segment>
+    void Bind(size_t i, const Piece &piece, Segment *remote, Segment *local, bool planes)
+    {
+        sources[i].addr = piece.source;
+        sources[i].len = piece.size;
+        sources[i].tseg = remote;
+        auto *dst = &destinations[planes ? i * 2 : i];
+        dst->addr = piece.destination;
+        dst->len = planes ? 576 : piece.size;
+        dst->tseg = local;
+        if (planes) {
+            dst[1].addr = piece.destination + piece.scaleDelta;
+            dst[1].len = 8;
+            dst[1].tseg = local;
+        }
+        bytes_ += piece.size;
+    }
+
+    template <class Submission>
+    void Account(Submission &out) const
+    {
+        if (fixedStride_ && out.count == numWr) {
+            out.bytes = bytes_;
+            out.dstSges = numWr * fixedStride_;
+            return;
+        }
+        for (size_t i = 0; i < out.count; ++i) {
+            out.bytes += wrs[i].rw.src.sge->len;
+            out.dstSges += wrs[i].rw.dst.num_sge;
+        }
+    }
+
+private:
+    uint64_t bytes_ = 0;
+    uint8_t fixedStride_ = 0;
+    bool ordered_ = false;
+};
+}  // namespace datasystem::urma_read
+#endif
