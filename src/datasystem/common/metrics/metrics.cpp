@@ -444,6 +444,34 @@ void Histogram::Observe(uint64_t value) const
     }
 }
 
+// One snapshot of [first, first + count). Preserve every sample, including bucket boundaries.
+bool Histogram::ObserveConsecutive(uint64_t first, uint32_t count) const
+{
+    if (!slot_ || !count) {
+        return false;
+    }
+    const auto last = first + (count - 1);
+    if (last < first) {
+        for (uint32_t i = 0; i < count; ++i) {
+            Observe(first + i);
+        }
+        return true;
+    }
+    auto bucket = BucketIndex(first);
+    const auto sum = first * count + uint64_t{ count } * (count - 1) / 2;
+    std::lock_guard<std::mutex> lock(slot_->histMutex);
+    slot_->u64Value.fetch_add(count, std::memory_order_relaxed);
+    slot_->sum.fetch_add(sum, std::memory_order_relaxed);
+    UpdateMax(slot_->max, last);
+    UpdateMax(slot_->periodMax, last);
+    while (bucket + 1 < HIST_BUCKET_NUM && HIST_BUCKET_UPPER[bucket] <= last) {
+        slot_->histBuckets[bucket] += HIST_BUCKET_UPPER[bucket] - first;
+        first = HIST_BUCKET_UPPER[bucket++];
+    }
+    slot_->histBuckets[bucket] += last - first + 1;
+    return true;
+}
+
 Counter GetCounter(uint16_t id)
 {
     return Counter(FindSlot(id, MetricType::COUNTER));

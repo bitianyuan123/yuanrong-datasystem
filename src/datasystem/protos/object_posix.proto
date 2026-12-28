@@ -368,6 +368,18 @@ message NativeReadReplyPb {
   uint64 trace_credit_retry_ns = 86;
   uint64 trace_credit_retry_cpu_ns = 87;
   uint64 early_credit_posts = 88;
+  uint64 issuer_batches = 89;
+  uint64 issuer_waits = 90;
+  uint64 issuer_wait_ns = 91;
+  uint64 issuer_limit_sum = 92;
+  uint64 lazy_wake_groups = 93;
+  uint64 lazy_waits = 94;
+  uint64 burst_batches = 95;
+  uint64 burst_reaps = 96;
+  uint64 metric_batch_calls = 97;
+  uint64 metric_batch_samples = 98;
+  uint64 trace_credit_wait_calls = 99;
+  uint64 trace_credit_wait_cpu_ns = 100;
 }
 
 message GetReqPb {

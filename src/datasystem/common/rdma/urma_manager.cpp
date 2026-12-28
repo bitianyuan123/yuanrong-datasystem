@@ -215,6 +215,7 @@ UrmaManager::UrmaManager()
     VLOG(RPC_LOG_LEVEL) << "UrmaManager::UrmaManager()";
     nativeEventMode_ = GetUint32FromEnv("DS_NATIVE_READ_EVENTS", 0);
     nativeWrMetrics_ = GetUint32FromEnv("DS_NATIVE_READ_WR_METRICS", 1);
+    nativeBatchMetrics_ = GetUint32FromEnv("DS_NATIVE_READ_BATCH_METRICS", 0);
     if (nativeEventMode_ == 2) {
         nativeSlots_ = std::make_unique<urma_read::DirectEvents<UrmaEvent>>();
     } else if (nativeEventMode_ == 3) {
@@ -3543,16 +3544,25 @@ Status UrmaManager::CheckNativeReadSegments(const urma_read::Endpoint &peer,
     return Status::OK();
 }
 
+static uint32_t RecordReadSamples(size_t initial, size_t count, bool batch)
+{
+    auto samples = metrics::GetHistogram(static_cast<uint16_t>(metrics::KvMetricId::URMA_INFLIGHT_WR_COUNT));
+    if (batch) {
+        const auto size = static_cast<uint32_t>(count);
+        return samples.ObserveConsecutive(initial, size) ? size : 0;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        samples.Observe(initial + i);
+    }
+    return 0;
+}
+
 Status UrmaManager::RegisterReadBlock(const std::shared_ptr<NativeEventBlock> &block, urma_read::Submitted &out,
                                       size_t &created)
 {
     const size_t count = block->size();
     if (nativeWrMetrics_) {
-        auto samples = metrics::GetHistogram(static_cast<uint16_t>(metrics::KvMetricId::URMA_INFLIGHT_WR_COUNT));
-        const size_t initial = InflightEvents();
-        for (size_t i = 0; i < count; ++i) {
-            samples.Observe(static_cast<int64_t>(initial + i));
-        }
+        out.metricSamples = RecordReadSamples(InflightEvents(), count, nativeBatchMetrics_);
     }
     if (nativeSlots_) {
         if (!tbbEventMap_.empty()) {
@@ -3584,7 +3594,8 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
                                     urma_read::Submitted &out, uint64_t &posts)
 {
     const auto prepareStart = peer.trace ? urma_read::TraceNowNs() : 0;
-    CHECK_FAIL_RETURN_STATUS(nativeEventMode_ <= 3 && nativeWrMetrics_ <= 1, K_INVALID, "Invalid READ event mode");
+    CHECK_FAIL_RETURN_STATUS(nativeEventMode_ <= 3 && nativeWrMetrics_ <= 1 && nativeBatchMetrics_ <= nativeWrMetrics_,
+                             K_INVALID, "Invalid READ event mode or metric configuration");
     CHECK_FAIL_RETURN_STATUS(pieces && count && count <= urma_read::CHAIN && !out.count, K_INVALID,
                              "Invalid native READ chain");
     std::shared_lock<std::shared_timed_mutex> lock(remoteMapMutex_);
@@ -3617,7 +3628,8 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
         RETURN_IF_NOT_OK(urmaResource_->ReserveWrTokens(requestId_.load(std::memory_order_relaxed), count, reservation));
     }
     if (peer.groupWait && count > 1) {
-        out.group = std::make_shared<urma_read::CompletionGroup<Event>>(count, peer.address, peer.instanceId);
+        out.group = std::make_shared<urma_read::CompletionGroup<Event>>(count, peer.address, peer.instanceId,
+                                                                       peer.lazyWake);
     }
     if (peer.trace) {
         out.trace = std::make_shared<urma_read::ChainTrace>(count);
@@ -3695,11 +3707,7 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
                 lease->AddWr();
             }
             if (nativeWrMetrics_) {
-                auto samples = metrics::GetHistogram(
-                    static_cast<uint16_t>(metrics::KvMetricId::URMA_INFLIGHT_WR_COUNT));
-                for (size_t i = 0; i < count; ++i) {
-                    samples.Observe(static_cast<int64_t>(initial + i));
-                }
+                out.metricSamples = RecordReadSamples(initial, count, nativeBatchMetrics_);
             }
             if (out.trace) {
                 out.trace->eventRoutes = 1;

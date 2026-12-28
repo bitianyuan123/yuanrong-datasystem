@@ -150,10 +150,23 @@ TEST_F(NativeReadSessionTest, CreditSharingAndStallTraceSurviveProxyReply)
     stats.fairBatches = stats.fairLimitedBatches = 1;
     stats.fairReaders = 8;
     stats.earlyCreditPosts = 13;
+    stats.issuerBatches = 1;
+    stats.issuerWaits = 2;
+    stats.issuerWaitNs = 3;
+    stats.issuerLimitSum = 4;
+    stats.lazyWakeGroups = 5;
+    stats.lazyWaits = 6;
+    stats.burstBatches = 7;
+    stats.burstReaps = 8;
+    stats.metricBatchCalls = 9;
+    stats.metricBatchSamples = 10;
     stats.fairDepth = 3;
     stats.fairCapacity = 24;
     stats.trace = std::make_shared<urma_read::BatchTrace>();
     stats.trace->creditRetryNs = 500;
+    stats.trace->creditWaitNs = 113;
+    stats.trace->creditWaitCalls = 7;
+    stats.trace->creditWaitCpuNs = 24;
     stats.trace->creditRetryCpuNs = 300;
     NativeReadReplyPb part;
     RecordSchedule(stats, part);
@@ -164,11 +177,24 @@ TEST_F(NativeReadSessionTest, CreditSharingAndStallTraceSurviveProxyReply)
     session.Record(wire);
     EXPECT_EQ(session.counters.at("fair_batches"), 2U);
     EXPECT_EQ(session.counters.at("early_credit_posts"), 26U);
+    EXPECT_EQ(session.counters.at("issuer_batches"), 2U);
+    EXPECT_EQ(session.counters.at("issuer_waits"), 4U);
+    EXPECT_EQ(session.counters.at("issuer_wait_ns"), 6U);
+    EXPECT_EQ(session.counters.at("issuer_limit_sum"), 8U);
+    EXPECT_EQ(session.counters.at("lazy_wake_groups"), 10U);
+    EXPECT_EQ(session.counters.at("lazy_waits"), 12U);
+    EXPECT_EQ(session.counters.at("burst_batches"), 14U);
+    EXPECT_EQ(session.counters.at("burst_reaps"), 16U);
+    EXPECT_EQ(session.counters.at("metric_batch_calls"), 18U);
+    EXPECT_EQ(session.counters.at("metric_batch_samples"), 20U);
     EXPECT_EQ(session.counters.at("fair_limited_batches"), 2U);
     EXPECT_EQ(session.counters.at("fair_readers_sum"), 16U);
     EXPECT_EQ(session.counters.at("fair_depth_sum"), 6U);
     EXPECT_EQ(session.counters.at("fair_capacity_sum"), 48U);
     EXPECT_EQ(session.counters.at("trace_credit_retry_ns"), 1000U);
+    EXPECT_EQ(session.counters.at("trace_credit_wait_ns"), 226U);
+    EXPECT_EQ(session.counters.at("trace_credit_wait_calls"), 14U);
+    EXPECT_EQ(session.counters.at("trace_credit_wait_cpu_ns"), 48U);
     EXPECT_EQ(session.counters.at("trace_credit_retry_cpu_ns"), 600U);
 }
 

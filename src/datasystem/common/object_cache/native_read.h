@@ -218,6 +218,16 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
     reply.set_chain_limit(stats.chainLimit);
     reply.set_credit_stalls(stats.creditStalls);
     reply.set_early_credit_posts(stats.earlyCreditPosts);
+    reply.set_issuer_batches(stats.issuerBatches);
+    reply.set_issuer_waits(stats.issuerWaits);
+    reply.set_issuer_wait_ns(stats.issuerWaitNs);
+    reply.set_issuer_limit_sum(stats.issuerLimitSum);
+    reply.set_lazy_wake_groups(stats.lazyWakeGroups);
+    reply.set_lazy_waits(stats.lazyWaits);
+    reply.set_burst_batches(stats.burstBatches);
+    reply.set_burst_reaps(stats.burstReaps);
+    reply.set_metric_batch_calls(stats.metricBatchCalls);
+    reply.set_metric_batch_samples(stats.metricBatchSamples);
     reply.set_fair_batches(stats.fairBatches);
     reply.set_fair_limited_batches(stats.fairLimitedBatches);
     reply.set_fair_readers_sum(stats.fairReaders);
@@ -239,6 +249,8 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
         reply.set_trace_pending_ns(stats.trace->pendingNs);
         reply.set_trace_early_cqe(stats.trace->earlyCqe);
         reply.set_trace_credit_wait_ns(stats.trace->creditWaitNs);
+        reply.set_trace_credit_wait_calls(stats.trace->creditWaitCalls);
+        reply.set_trace_credit_wait_cpu_ns(stats.trace->creditWaitCpuNs);
         reply.set_trace_credit_retry_ns(stats.trace->creditRetryNs);
         reply.set_trace_credit_retry_cpu_ns(stats.trace->creditRetryCpuNs);
         reply.set_trace_lane_acquire_ns(stats.trace->laneAcquireNs);
@@ -300,6 +312,16 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
     total.set_event_mode_mask(total.event_mode_mask() | part.event_mode_mask());
     total.set_credit_stalls(total.credit_stalls() + part.credit_stalls());
     total.set_early_credit_posts(total.early_credit_posts() + part.early_credit_posts());
+    total.set_issuer_batches(total.issuer_batches() + part.issuer_batches());
+    total.set_issuer_waits(total.issuer_waits() + part.issuer_waits());
+    total.set_issuer_wait_ns(total.issuer_wait_ns() + part.issuer_wait_ns());
+    total.set_issuer_limit_sum(total.issuer_limit_sum() + part.issuer_limit_sum());
+    total.set_lazy_wake_groups(total.lazy_wake_groups() + part.lazy_wake_groups());
+    total.set_lazy_waits(total.lazy_waits() + part.lazy_waits());
+    total.set_burst_batches(total.burst_batches() + part.burst_batches());
+    total.set_burst_reaps(total.burst_reaps() + part.burst_reaps());
+    total.set_metric_batch_calls(total.metric_batch_calls() + part.metric_batch_calls());
+    total.set_metric_batch_samples(total.metric_batch_samples() + part.metric_batch_samples());
     total.set_fair_batches(total.fair_batches() + part.fair_batches());
     total.set_fair_limited_batches(total.fair_limited_batches() + part.fair_limited_batches());
     total.set_fair_readers_sum(total.fair_readers_sum() + part.fair_readers_sum());
@@ -321,6 +343,8 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
         total.set_trace_pending_ns(total.trace_pending_ns() + part.trace_pending_ns());
         total.set_trace_early_cqe(total.trace_early_cqe() + part.trace_early_cqe());
         total.set_trace_credit_wait_ns(total.trace_credit_wait_ns() + part.trace_credit_wait_ns());
+        total.set_trace_credit_wait_calls(total.trace_credit_wait_calls() + part.trace_credit_wait_calls());
+        total.set_trace_credit_wait_cpu_ns(total.trace_credit_wait_cpu_ns() + part.trace_credit_wait_cpu_ns());
         total.set_trace_credit_retry_ns(total.trace_credit_retry_ns() + part.trace_credit_retry_ns());
         total.set_trace_credit_retry_cpu_ns(total.trace_credit_retry_cpu_ns() + part.trace_credit_retry_cpu_ns());
         total.set_trace_lane_acquire_ns(total.trace_lane_acquire_ns() + part.trace_lane_acquire_ns());
@@ -611,6 +635,24 @@ struct Session {
         counters["wait_ns"] += stats.wait_ns();
         counters["peak_chains"] = std::max(counters["peak_chains"], stats.peak_chains());
         counters["credit_stalls"] += stats.credit_stalls();
+        if (stats.issuer_batches()) {
+            counters["issuer_batches"] += stats.issuer_batches();
+            counters["issuer_waits"] += stats.issuer_waits();
+            counters["issuer_wait_ns"] += stats.issuer_wait_ns();
+            counters["issuer_limit_sum"] += stats.issuer_limit_sum();
+        }
+        if (stats.lazy_wake_groups()) {
+            counters["lazy_wake_groups"] += stats.lazy_wake_groups();
+            counters["lazy_waits"] += stats.lazy_waits();
+        }
+        if (stats.burst_batches()) {
+            counters["burst_batches"] += stats.burst_batches();
+            counters["burst_reaps"] += stats.burst_reaps();
+        }
+        if (stats.metric_batch_calls()) {
+            counters["metric_batch_calls"] += stats.metric_batch_calls();
+            counters["metric_batch_samples"] += stats.metric_batch_samples();
+        }
         if (stats.early_credit_posts()) {
             counters["early_credit_posts"] += stats.early_credit_posts();
         }
@@ -670,6 +712,8 @@ struct Session {
             counters["trace_pending_ns"] += stats.trace_pending_ns();
             counters["trace_early_cqe"] += stats.trace_early_cqe();
             counters["trace_credit_wait_ns"] += stats.trace_credit_wait_ns();
+            counters["trace_credit_wait_calls"] += stats.trace_credit_wait_calls();
+            counters["trace_credit_wait_cpu_ns"] += stats.trace_credit_wait_cpu_ns();
             counters["trace_credit_retry_ns"] += stats.trace_credit_retry_ns();
             counters["trace_credit_retry_cpu_ns"] += stats.trace_credit_retry_cpu_ns();
             counters["trace_lane_acquire_ns"] += stats.trace_lane_acquire_ns();
