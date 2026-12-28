@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <time.h>
 
+#include "datasystem/common/rdma/native_read_routes.h"
+
 namespace datasystem {
 namespace urma_read {
 inline uint64_t TraceNowNs()
@@ -52,25 +54,29 @@ struct PollTiming {
 // The single rail poller writes completion fields before publishing the final event.
 // The posting thread reads them only after a successful drain of every WR in this chain.
 struct ChainTrace {
-    explicit ChainTrace(size_t count) : pending((uint64_t{ 1 } << count) - 1) {}
+    explicit ChainTrace(size_t count) : pending(count) {}
 
     void Complete(size_t index, const PollTiming &timing)
     {
-        CompleteMask(uint32_t{ 1 } << index, timing);
+        CompleteMask(uint32_t{ 1 } << (index % ROUTE_WIDTH), timing, index - index % ROUTE_WIDTH);
     }
 
-    void CompleteMask(uint32_t bit, const PollTiming &timing)
+    void CompleteMask(uint32_t mask, const PollTiming &timing, size_t offset = 0)
     {
-        if (!(pending & bit)) {
+        auto &seen = completed[offset / ROUTE_WIDTH];
+        const auto fresh = mask & ~seen;
+        if (!fresh) {
             return;
         }
-        pending &= ~bit;
+        seen |= fresh;
+        pending -= __builtin_popcount(fresh);
         if (!pending) {
             poll = timing;
             notify = TraceNowNs();
         }
     }
 
+    std::array<uint32_t, MAX_CHAIN_PARTS> completed{};
     uint64_t pending;
     PollTiming poll;
     uint64_t notify = 0;

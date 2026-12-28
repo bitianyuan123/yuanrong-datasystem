@@ -3443,7 +3443,7 @@ Status UrmaManager::UrmaWritePayloadImpl(const UrmaRemoteAddrPb &urmaInfo, const
 }
 
 namespace {
-struct ReadWork : urma_read::ReadDescriptors<urma_jfs_wr_t, urma_sge_t, urma_read::CHAIN> {
+struct ReadWork : urma_read::ReadDescriptors<urma_jfs_wr_t, urma_sge_t, urma_read::MAX_CHAIN> {
     Status Prepare(const urma_read::Piece *pieces, size_t count, const UrmaConnection &connection,
                    urma_target_seg_t *local, size_t dstSgeLimit, uint64_t maxBytes, bool ordered,
                    urma_read::Submitted &out)
@@ -3459,15 +3459,16 @@ struct ReadWork : urma_read::ReadDescriptors<urma_jfs_wr_t, urma_sge_t, urma_rea
             std::fill_n(destinations.begin(), count, urma_sge_t{});
             std::fill_n(wrs.begin(), count, urma_jfs_wr_t{});
         }
-        std::array<urma_read::Piece, urma_read::CHAIN> sorted;
+        std::optional<std::array<urma_read::Piece, urma_read::MAX_CHAIN>> sorted;
         if (!fixed && count > 1) {
             auto bySource = [](const auto &a, const auto &b) {
                 return a.segment == b.segment ? a.source < b.source : a.segment < b.segment;
             };
             if (!std::is_sorted(pieces, pieces + count, bySource)) {
-                std::copy_n(pieces, count, sorted.begin());
-                std::sort(sorted.begin(), sorted.begin() + count, bySource);
-                pieces = sorted.data();
+                auto &copy = sorted.emplace();
+                std::copy_n(pieces, count, copy.begin());
+                std::sort(copy.begin(), copy.begin() + count, bySource);
+                pieces = copy.data();
             }
         }
         UrmaRemoteSegmentMap::const_accessor current;
@@ -3564,17 +3565,17 @@ Status UrmaManager::RegisterReadBlock(const std::shared_ptr<NativeEventBlock> &b
         if (!tbbEventMap_.empty()) {
             for (size_t i = 0; i < count; ++i) {
                 TbbEventMap::const_accessor prior;
-                CHECK_FAIL_RETURN_STATUS(!tbbEventMap_.find(prior, out.keys[i]), K_DUPLICATED, "Duplicate event id");
+                CHECK_FAIL_RETURN_STATUS(!tbbEventMap_.find(prior, out.Key(i)), K_DUPLICATED, "Duplicate event id");
             }
         }
-        if (nativeSlots_->TryInsert(out.keys.data(), count, block)) {
+        if (nativeSlots_->TryInsertRange(out.firstId, count, block)) {
             out.directEvents = true;
             created = count;
             return Status::OK();
         }
     }
     for (; created < count; ++created) {
-        const auto key = out.keys[created];
+        const auto key = out.Key(created);
         if (nativeSlots_) {
             std::shared_ptr<UrmaEvent> prior;
             CHECK_FAIL_RETURN_STATUS(!nativeSlots_->Find(key, prior), K_DUPLICATED, "Duplicate READ event id");
@@ -3592,7 +3593,7 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     const auto prepareStart = peer.trace ? urma_read::TraceNowNs() : 0;
     CHECK_FAIL_RETURN_STATUS(nativeEventMode_ <= 3 && nativeWrMetrics_ <= 1 && nativeBatchMetrics_ <= nativeWrMetrics_,
                              K_INVALID, "Invalid READ event mode or metric configuration");
-    CHECK_FAIL_RETURN_STATUS(pieces && count && count <= urma_read::CHAIN && !out.count, K_INVALID,
+    CHECK_FAIL_RETURN_STATUS(pieces && count && count <= urma_read::MAX_CHAIN && !out.count, K_INVALID,
                              "Invalid native READ chain");
     std::shared_lock<std::shared_timed_mutex> lock(remoteMapMutex_);
     TbbUrmaConnectionMap::const_accessor found;
@@ -3647,9 +3648,8 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
         out.trace->laneAcquire = urma_read::TraceNowNs() - acquireStart;
     }
     const bool compact = nativeRoutes_ && out.group;
-    const auto routeBase = compact ? urma_read::ReserveRouteIds(requestId_, count) & URMA_EFFECTIVE_REQUEST_ID_MASK
-                                   : requestId_.load(std::memory_order_relaxed);
-    auto lease = std::make_shared<UrmaSendLaneLease>(jetty, routeBase, connection, compact ? count : 0);
+    const auto firstId = urma_read::ReserveRouteIds(requestId_, count, URMA_EFFECTIVE_REQUEST_ID_MASK, compact);
+    auto lease = std::make_shared<UrmaSendLaneLease>(jetty, firstId, connection, count);
     auto rc = urmaResource_->RegisterActiveSendLane(lease);
     if (rc.IsError()) {
         LOG_IF_ERROR(urmaResource_->RetireJetty(jetty), "Failed to retire native READ jetty");
@@ -3673,11 +3673,11 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     Raii cancel([&] {
         for (size_t i = out.count; i < created; ++i) {
             LOG_IF_ERROR(urmaResource_->CancelActiveSendLane(lease), "Failed to cancel unposted native READ");
-            DeleteEvent(out.keys[i]);
+            DeleteEvent(out.Key(i));
         }
     });
     const auto buildStart = out.trace ? urma_read::TraceNowNs() : 0;
-    const auto firstId = compact ? routeBase : requestId_.fetch_add(count, std::memory_order_relaxed);
+    out.firstId = firstId;
     const bool grouped = nativeEventMode_ && out.group;
     if (compact) {
         CHECK_FAIL_RETURN_STATUS(jetty->IsValid(), K_URMA_ERROR, "Urma jetty is invalid");
@@ -3686,10 +3686,9 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
             auto &wr = work.wrs[i];
             wr.tjetty = target;
             wr.user_ctx = firstId + i;
-            out.keys[i] = wr.user_ctx;
             if (checkLegacy) {
                 TbbEventMap::const_accessor prior;
-                CHECK_FAIL_RETURN_STATUS(!tbbEventMap_.find(prior, out.keys[i]), K_DUPLICATED, "Duplicate event id");
+                CHECK_FAIL_RETURN_STATUS(!tbbEventMap_.find(prior, out.Key(i)), K_DUPLICATED, "Duplicate event id");
             }
         }
         const auto indexStart = out.trace ? urma_read::TraceNowNs() : 0;
@@ -3701,9 +3700,7 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
         if (state == NativeRoutes::Registration::REGISTERED) {
             out.compactEvents = true;
             created = count;
-            for (size_t i = 0; i < count; ++i) {
-                lease->AddWr();
-            }
+            lease->AddWr(static_cast<uint32_t>(count));
             if (nativeWrMetrics_) {
                 out.metricSamples = RecordReadSamples(initial, count, nativeBatchMetrics_);
             }
@@ -3719,7 +3716,6 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
             auto &wr = work.wrs[i];
             wr.tjetty = target;
             wr.user_ctx = (firstId + i) & URMA_EFFECTIVE_REQUEST_ID_MASK;
-            out.keys[i] = wr.user_ctx;
             auto &event = (*block)[i].emplace(wr.user_ctx, lease, std::string{}, std::string{}, wr.rw.src.sge->len,
                                               UrmaEvent::OperationType::READ, nullptr);
             event.AttachReadGroup(out.group, i);
@@ -3730,9 +3726,7 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
         CHECK_FAIL_RETURN_STATUS(jetty->IsValid(), K_URMA_ERROR, "Urma jetty is invalid");
         const auto indexStart = out.trace ? urma_read::TraceNowNs() : 0;
         auto registered = RegisterReadBlock(block, out, created);
-        for (size_t i = 0; i < created; ++i) {
-            lease->AddWr();
-        }
+        lease->AddWr(static_cast<uint32_t>(created));
         RETURN_IF_NOT_OK(registered);
         if (out.trace) {
             out.trace->eventAllocNs = indexStart - buildStart;
@@ -3747,7 +3741,6 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
                                          UrmaEvent::OperationType::READ, nullptr, nullptr, nullptr, std::nullopt,
                                          false, &out, created));
             lease->AddWr();
-            out.keys[created] = wr.user_ctx;
         }
     }
     if (out.trace) {
@@ -3810,11 +3803,12 @@ Status UrmaManager::WaitNativeReads(const urma_read::Submitted &submitted, const
     }
     if (drained) {
         const bool erased = submitted.compactEvents
-                                ? nativeRoutes_->Erase(submitted.keys[0], submitted.count)
-                                : submitted.directEvents && nativeSlots_->Erase(submitted.keys.data(), submitted.count);
+                                ? nativeRoutes_->EraseChain(submitted.firstId, submitted.count)
+                                : submitted.directEvents
+                                      && nativeSlots_->EraseRange(submitted.firstId, submitted.count);
         if (!erased) {
             for (size_t i = 0; i < submitted.count; ++i) {
-                DeleteEvent(submitted.keys[i]);
+                DeleteEvent(submitted.Key(i));
             }
         }
         if (submitted.trace) {
@@ -3827,7 +3821,7 @@ Status UrmaManager::WaitNativeReads(const urma_read::Submitted &submitted, const
     Status result;
     UrmaSequentialWaitContext context;
     for (size_t i = 0; i < submitted.count; ++i) {
-        auto rc = WaitToFinish(submitted.keys[i], remainingMs(), nullptr, &context);
+        auto rc = WaitToFinish(submitted.Key(i), remainingMs(), nullptr, &context);
         if (rc.IsOk()) {
             ++completed;
         } else if (result.IsOk()) {

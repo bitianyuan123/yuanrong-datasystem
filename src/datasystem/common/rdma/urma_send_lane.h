@@ -79,9 +79,9 @@ public:
 
     // A lane tracks provider WRs, not business events. Add before the provider post so a
     // completion that races with the post return cannot release the Jetty early.
-    void AddWr()
+    void AddWr(uint32_t count = 1)
     {
-        pendingWrs_.fetch_add(1, std::memory_order_relaxed);
+        pendingWrs_.fetch_add(count, std::memory_order_relaxed);
     }
 
     SettleAction CompleteWr(bool success = true)

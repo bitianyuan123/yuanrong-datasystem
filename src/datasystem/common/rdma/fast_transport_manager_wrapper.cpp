@@ -409,7 +409,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     static const auto wrBudget = GetUint32FromEnv("DS_NATIVE_READ_WR_BUDGET", 0);
     static const auto fairShare = GetUint32FromEnv("DS_NATIVE_READ_FAIR_SHARE", 0);
     CHECK_FAIL_RETURN_STATUS(fairShare <= 1, K_INVALID, "Invalid DS_NATIVE_READ_FAIR_SHARE");
-    CHECK_FAIL_RETURN_STATUS(alignRows <= 1 && wrBudget <= MAX_PACKED_RAILS * urma_read::MAX_PIPELINE * urma_read::CHAIN,
+    CHECK_FAIL_RETURN_STATUS(alignRows <= 1 && wrBudget <= MAX_PACKED_RAILS * urma_read::MAX_PIPELINE * urma_read::MAX_CHAIN,
                              K_INVALID, "Invalid READ row alignment or per-call WR budget");
     static const auto postBurst = GetUint32FromEnv("DS_NATIVE_READ_POST_BURST", 1);
     CHECK_FAIL_RETURN_STATUS(postBurst && postBurst <= urma_read::MAX_POST_BURST
@@ -456,7 +456,8 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     CHECK_FAIL_RETURN_STATUS(!c4Planes || dstSge >= 2, K_NOT_SUPPORTED, "C4 planes require two destination SGEs");
     endpoint.dstSgeLimit = dstSge;
     static const auto threshold = GetUint64FromEnv("DS_NATIVE_READ_STRIPE_BYTES", urma_read::STRIPE_THRESHOLD);
-    CHECK_FAIL_RETURN_STATUS(chain && chain <= urma_read::CHAIN, K_INVALID, "DS_NATIVE_READ_CHAIN must be in [1,32]");
+    CHECK_FAIL_RETURN_STATUS(chain && chain <= urma_read::MAX_CHAIN, K_INVALID,
+                             "DS_NATIVE_READ_CHAIN must be in [1,128]");
     static urma_read::RailCursor nextRail;
     urma_read::ReadPressure pressure(adaptive || (jetties > 1 && jettyAuto));
     urma_read::Plan plan;
@@ -466,6 +467,9 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                              K_INVALID, "Invalid native READ ranges or mixed peer instances");
     const size_t boundedDepth = plan.BoundedDepth(chain, depth, wrBudget);
     CHECK_FAIL_RETURN_STATUS(boundedDepth, K_INVALID, "WR budget must cover one chain per active rail");
+    stats.issuerWrBudget = wrBudget;
+    stats.issuerSubmitters = submitters;
+    stats.issuerRailParallel = crossRail;
     plan.submitters = submitters;
     plan.parallelRails = crossRail;
     plan.postBurst = postBurst;
