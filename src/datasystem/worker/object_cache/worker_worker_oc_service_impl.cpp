@@ -77,7 +77,9 @@
 
 DS_DEFINE_uint32(hisparse_packed_stripe_bytes, 8192, "Minimum packed bytes to stripe on independent UDMA devices.");
 DS_DEFINE_uint32(hisparse_packed_sge, 13, "Maximum local SGE per packed URMA WRITE (1..13).");
-DS_DEFINE_uint32(hisparse_packed_chain, 20, "Maximum WRITE requests per packed URMA post (1..32, up to 256 SGE).");
+DS_DEFINE_uint32(hisparse_packed_chain, 20, "Maximum WRITE requests per packed URMA post (1..64).");
+DS_DEFINE_uint32(hisparse_packed_post_sge, 256, "Maximum SGE per packed URMA post (1..832).");
+DS_DEFINE_uint32(hisparse_packed_pipeline, 1, "Outstanding packed RPC WRITE chains per rail (1..8).");
 DS_DEFINE_uint32(hisparse_packed_merge, 0, "Packed URMA ranges: 0 legacy, 1 no folding, 2 fold adjacent per object.");
 DS_DECLARE_string(worker_address);
 
@@ -1426,9 +1428,15 @@ static Status WritePackedRails(const RemoteSegInfo &target, const std::vector<Lo
     }
 
     auto *report = rsp.has_native_read() ? rsp.mutable_native_read() : nullptr;
-    auto submit = [&](size_t i, const packed::RailPost &batch, std::vector<uint64_t> &keys) {
+    const auto depth = report ? FLAGS_hisparse_packed_pipeline : 1U;
+    CHECK_FAIL_RETURN_STATUS(depth && depth <= RemoteSegInfo::MAX_PACKED_PIPELINE, K_INVALID,
+                             "Invalid packed WRITE pipeline depth");
+    packed::GatherActivity activity;
+    auto submit = [&](size_t i, const packed::RailPost &batch, std::vector<uint64_t> &keys,
+                      std::shared_ptr<EventWaiter> waiter = nullptr) {
         auto &rail = manager.PackedRail(i);
         auto remote = target;
+        remote.packedWaiter = std::move(waiter);
         remote.segOffset += batch.offset;
         ++posts;
         bool posted = false;
@@ -1436,6 +1444,9 @@ static Status WritePackedRails(const RemoteSegInfo &target, const std::vector<Lo
         auto rc = rail.UrmaGatherWriteTracked(remote, batch.spans, false, keys, context, nullptr, &posted);
         pending |= rc.IsError() && posted;
         if (report) {
+            if (rc.IsOk()) {
+                activity.Posted(i, keys.size());
+            }
             report->set_post_ns(report->post_ns() + native_read::Elapsed(start));
             report->set_wrs(report->wrs() + keys.size());
             report->set_rpc_write_spans(report->rpc_write_spans() + batch.spans.size());
@@ -1445,6 +1456,9 @@ static Status WritePackedRails(const RemoteSegInfo &target, const std::vector<Lo
         return rc;
     };
     auto drain = [&](size_t i, std::vector<uint64_t> &keys) {
+        if (report) {
+            activity.Retired(i, keys.size());
+        }
         auto start = report ? native_read::Clock::now() : native_read::Clock::time_point{};
         auto rc = manager.PackedRail(i).WaitGatherEvents(keys);
         pending |= rc.IsError();
@@ -1453,7 +1467,30 @@ static Status WritePackedRails(const RemoteSegInfo &target, const std::vector<Lo
         }
         return rc;
     };
-    RETURN_IF_NOT_OK(packed::SubmitRailWaves(plans, submit, drain));
+    if (depth == 1) {
+        RETURN_IF_NOT_OK(packed::SubmitRailWaves(plans, submit, drain));
+    } else {
+        packed::RailCredits credits{};
+        for (size_t i = 0; i < plans.size(); ++i) {
+            size_t width = 0;
+            for (const auto &batch : plans[i].posts) {
+                width = std::max(width, (batch.spans.size() + limits.sge - 1) / limits.sge);
+            }
+            if (width) {
+                credits[i] = std::min<size_t>(depth, manager.PackedRail(i).PackedWriteChains(width));
+            }
+        }
+        uint64_t blockedNs = 0;
+        auto remaining = [] { return GetRequestContext()->reqTimeoutDuration.CalcRemainingTime(); };
+        RETURN_IF_NOT_OK(packed::SubmitRailPipeline(plans, credits, limits.sge, submit, drain, remaining, blockedNs));
+        report->set_wait_ns(report->wait_ns() + blockedNs);
+    }
+    if (report) {
+        report->set_pipeline_cap(depth);
+        report->set_peak_depth(activity.peakDepth);
+        report->set_peak_chains(activity.peakChains);
+        report->set_peak_outstanding_wrs(activity.peakWrs);
+    }
     for (size_t i = 0; i < count; ++i) {
         if (count > 1) {
             rsp.add_packed_rail_bytes(plans[i].bytes);
@@ -1511,7 +1548,8 @@ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteRe
         payload.reserve(groups.size());
     }
     std::vector<LocalSgeInfo> spans;
-    packed::GatherLimits limits{ FLAGS_hisparse_packed_sge, FLAGS_hisparse_packed_chain, FLAGS_hisparse_packed_merge, 0 };
+    packed::GatherLimits limits{ FLAGS_hisparse_packed_sge, FLAGS_hisparse_packed_chain, FLAGS_hisparse_packed_merge,
+                                 0, FLAGS_hisparse_packed_post_sge };
     if (dma) {
 #ifdef USE_URMA
         auto &manager = UrmaManager::Instance();

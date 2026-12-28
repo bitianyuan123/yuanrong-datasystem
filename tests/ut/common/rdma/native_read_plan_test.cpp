@@ -17,6 +17,7 @@
 #include <thread>
 #include <unordered_set>
 #include "datasystem/common/rdma/native_read_plan.h"
+#include "datasystem/common/rdma/native_read_pipeline.h"
 #include "datasystem/common/rdma/native_read_wr.h"
 #if __has_include(<ub/umdk/urma/urma_types.h>) && !defined(USE_URMA_MOCK)
 #include <ub/umdk/urma/urma_types.h>
@@ -54,6 +55,155 @@ struct Result {
     bool IsOk() const { return ok; }
     bool IsError() const { return !ok; }
 };
+
+TEST(NativeReadPlan, SqPipelineUsesImmutablePartitionsAndIndependentRefill)
+{
+    constexpr size_t count = 4097;
+    Plan plan;
+    plan.submitters = 2;
+    auto &rows = plan.rails[2];
+    for (size_t i = 0; i < count; ++i) {
+        rows.push_back({ 64, 64 + i * 1024, 128 + i * 584, 584 });
+    }
+    plan.Schedule(4, 128, 16, 1, 0, 0, 3);
+    const auto cfg = PipelineConfig::Select(plan, 16);
+    EXPECT_EQ(PipelineConfig::Select(plan, 16, count + 1).posters, 0u);
+    EXPECT_EQ(PipelineConfig::Select(plan, 16, count).posters, 2u);
+    ASSERT_EQ(cfg.posters, 2u);
+    ASSERT_EQ(cfg.rail, 2u);
+    NativeReadStats stats;
+    stats.trace = std::make_shared<BatchTrace>();
+    std::promise<void> otherStarted, independent;
+    auto begin = otherStarted.get_future();
+    auto advanced = independent.get_future();
+    std::vector<uint8_t> coverage(rows.size(), 0);
+    auto launch = [](size_t n, auto task) {
+        ASSERT_EQ(n, 2u);
+        auto first = std::async(std::launch::async, [&] { task(0, 0); });
+        task(1, 1);
+        first.get();
+    };
+    auto post = [&](NativeReadStats &part, int rank, size_t rail, const Piece *data, size_t size, Submitted &out) {
+        EXPECT_EQ(rail, 2u);
+        EXPECT_TRUE(out.strictWindow);
+        EXPECT_EQ(out.laneCount, 2u);
+        EXPECT_EQ(out.laneBase, rank ? 1u : 3u);
+        EXPECT_LT(out.lane, 2u);
+        const size_t start = data - rows.data();
+        EXPECT_EQ(rank, start >= 17 * 128 ? 1 : 0);
+        if (rank && !part.posts) {
+            otherStarted.set_value();
+            EXPECT_EQ(advanced.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        } else if (!rank && !part.posts) {
+            EXPECT_EQ(begin.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        }
+        if (!rank && part.posts == 8) {
+            independent.set_value();
+        }
+        for (size_t i = 0; i < size; ++i) {
+            ++coverage.at(start + i);
+        }
+        out.jettyId = (out.laneBase + out.lane) % 4;
+        out.count = size;
+        out.bytes = size * 584;
+        out.dstSges = size;
+        ++part.posts;
+        ++part.trace->chains;
+        return Result{};
+    };
+    auto wait = [](NativeReadStats &, int, size_t, const Submitted &out, uint64_t &done) {
+        done += out.count;
+        return Result{};
+    };
+    auto ready = [](const Submitted &out) { return out.jettyId % 2 == 0; };
+    ASSERT_TRUE(RunPipelines<Result>(plan, cfg, stats, launch, post, wait, +ready).IsOk());
+    EXPECT_TRUE(stats.drained);
+    EXPECT_EQ(stats.wrs, count);
+    EXPECT_EQ(stats.completed, count);
+    EXPECT_EQ(stats.bytes, count * 584);
+    EXPECT_EQ(stats.railBytes[2], stats.bytes);
+    EXPECT_EQ(stats.rails, 1u);
+    EXPECT_EQ(stats.posts, 33u);
+    EXPECT_EQ(stats.parallelPosts, stats.posts);
+    EXPECT_EQ(stats.trace->chains, stats.posts);
+    EXPECT_EQ(stats.peakPosters, 2u);
+    EXPECT_GT(stats.readyReaps, 0u);
+    EXPECT_LE(stats.peakChains, 16u);
+    EXPECT_LE(stats.peakOutstandingWrs, 2048u);
+    EXPECT_TRUE(std::all_of(coverage.begin(), coverage.end(), [](auto n) { return n == 1; }));
+}
+
+TEST(NativeReadPlan, SqPipelineCancelsUnissuedSlicesAndDrainsPartialPosts)
+{
+    Plan plan;
+    plan.submitters = 3;
+    plan.rails[0].resize(768);
+    plan.Schedule(5, 32, 13, 1, 0, 0, 4);
+    const auto cfg = PipelineConfig::Select(plan, 13);
+    ASSERT_EQ(cfg.posters, 3u);
+    auto launch = [](size_t n, auto task) {
+        for (size_t i = 0; i < n; ++i) {
+            task(i, i);
+        }
+    };
+    for (bool failWait : { false, true }) {
+        NativeReadStats stats;
+        auto post = [](NativeReadStats &part, size_t rank, size_t, const Piece *, size_t count, Submitted &out) {
+            EXPECT_EQ(rank, 0u);
+            out.count = ++part.posts == 3 ? 7 : count;
+            out.jettyId = (out.laneBase + out.lane) % 5;
+            return Result{ out.count == count };
+        };
+        size_t waited = 0;
+        auto wait = [&](NativeReadStats &, size_t, size_t, const Submitted &out, uint64_t &done) {
+            ++waited;
+            if (failWait && out.count == 7) {
+                return Result{ false };
+            }
+            done += out.count;
+            return Result{};
+        };
+        EXPECT_TRUE(RunPipelines<Result>(plan, cfg, stats, launch, post, wait, nullptr).IsError());
+        EXPECT_EQ(stats.wrs, 71u);
+        EXPECT_EQ(stats.completed, failWait ? 64u : 71u);
+        EXPECT_EQ(stats.drained, !failWait);
+        EXPECT_EQ(waited, 3u);
+    }
+    plan.fanout = 2;
+    EXPECT_EQ(PipelineConfig::Select(plan, 13).posters, 0u);
+}
+
+TEST(NativeReadPlan, SqCaptureSeparatesFinalCqeFromReapAndIgnoresDuplicateCqes)
+{
+    QueueCapture capture;
+    ChainTrace c(3);
+    c.postBegin = 100;
+    c.postEnd = 130;
+    c.CompleteMask(3, { 101, 111 });
+    c.CompleteMask(3, { 112, 122 });
+    c.Complete(2, { 138, 150 });
+    capture.samples.push_back({ 200, 215, 260, 300, 45, 60, 9, 0, 1 });
+    capture.Record(c, 180, 0, 9, 3);
+    capture.samples.push_back({ 220, 225, 235, 240, 10, 15, 9, 0, 1 });
+    capture.samples.push_back({ 110, 115, 140, 145, 25, 30, 9, 1, 1 });
+    size_t records = 0;
+    capture.Summarize([&](auto rail, auto id, const auto &q, auto head, auto tail) {
+        ++records;
+        EXPECT_EQ(id, 9u);
+        EXPECT_EQ(q.window, 200u);
+        EXPECT_EQ(q.held, rail ? 30u : 250u);
+        EXPECT_EQ(q.low, rail ? 25u : 55u);
+        EXPECT_EQ(q.high, rail ? 30u : 147u);
+        EXPECT_EQ(q.posts, rail ? 1u : 3u);
+        EXPECT_EQ(q.wrs, rail ? 1u : 5u);
+        EXPECT_EQ(q.gaps, rail ? 0u : 1u);
+        EXPECT_EQ(q.gapNs, rail ? 0u : 50u);
+        EXPECT_EQ(q.maxGap, q.gapNs);
+        EXPECT_EQ(head, rail ? 10u : 0u);
+        EXPECT_EQ(tail, rail ? 160u : 40u);
+    });
+    EXPECT_EQ(records, 2u);
+}
 
 NativeReadStats RunReadPlan(const Plan &plan, size_t ceiling = DEFAULT_PIPELINE, size_t sge = 1,
                             size_t chain = CHAIN)

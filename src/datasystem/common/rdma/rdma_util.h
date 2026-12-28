@@ -18,6 +18,7 @@
 #define DATASYSTEM_COMMON_RDMA_RDMA_UTIL_H
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cerrno>
 #include <functional>
@@ -72,8 +73,21 @@ public:
         CHECK_EQ(0, bthread_mutex_destroy(&mtx_));
     }
 
+    EventWaiter(std::shared_ptr<EventWaiter> queue, std::shared_ptr<Event> token, size_t count) : EventWaiter()
+    {
+        groupQueue_ = std::move(queue);
+        groupToken_ = std::move(token);
+        remaining_.store(count, std::memory_order_relaxed);
+    }
+
     void Notify(std::shared_ptr<Event> event)
     {
+        if (groupQueue_) {
+            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                groupQueue_->Notify(groupToken_);
+            }
+            return;
+        }
         {
             std::lock_guard<bthread_mutex_t> lock(mtx_);
             ready_.push(event);
@@ -125,6 +139,9 @@ private:
     bthread_mutex_t mtx_;
     bthread_cond_t cv_;
     std::queue<std::shared_ptr<Event>> ready_;
+    std::shared_ptr<EventWaiter> groupQueue_;
+    std::shared_ptr<Event> groupToken_;
+    std::atomic<size_t> remaining_{ 0 };
 };
 
 class Event : public std::enable_shared_from_this<Event> {
@@ -246,9 +263,12 @@ struct RemoteSegInfo {
     bool packedLegacyFold = false;
     const std::string *packedInstance = nullptr;
 
+    std::shared_ptr<EventWaiter> packedWaiter = nullptr;
+
     static constexpr uint32_t MAX_GATHER_SGE = 13;
-    static constexpr uint32_t MAX_PACKED_WR = 32;
-    static constexpr uint32_t MAX_PACKED_SGE = 256;
+    static constexpr uint32_t MAX_PACKED_WR = 64;
+    static constexpr uint32_t MAX_PACKED_SGE = MAX_PACKED_WR * MAX_GATHER_SGE;
+    static constexpr uint32_t MAX_PACKED_PIPELINE = 8;
 
     uint32_t GatherSgeLimit() const
     {

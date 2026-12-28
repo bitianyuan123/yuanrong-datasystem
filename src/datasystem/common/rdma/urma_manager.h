@@ -128,6 +128,15 @@ public:
      */
     static UrmaManager &Instance();
 
+    size_t PackedWriteChains(size_t width) const
+    {
+        if (!urmaResource_ || !width) {
+            return 0;
+        }
+        const auto tokens = urmaResource_->WrTokenCapacity();
+        return tokens && tokens < width ? 0 : urmaResource_->NativeReadChains(width);
+    }
+
     size_t NativeReadChains(size_t width) const
     {
         return urmaResource_ ? urmaResource_->NativeReadChains(width) : 1;
@@ -937,6 +946,7 @@ private:
     };
 
     struct UrmaGatherWriteContext {
+        std::shared_ptr<EventWaiter> packedWaiter;
         std::shared_ptr<void> localBufferOwner;
         std::string remoteAddress;
         TbbUrmaConnectionMap::const_accessor connectionAccessor;

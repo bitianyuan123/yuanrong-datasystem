@@ -48,6 +48,7 @@ struct NativeReadStats {
     uint64_t rails = 0;
     uint64_t completionGroups = 0;
     uint64_t creditStalls = 0;
+    uint64_t creditWaitNs = 0;
     uint64_t fairBatches = 0;
     uint64_t earlyCreditPosts = 0;
     uint64_t issuerBatches = 0;
@@ -349,6 +350,7 @@ struct Submitted {
     uint32_t laneBase = 0;
     uint32_t lane = 0;
     uint32_t jettyId = UINT32_MAX;
+    bool strictWindow = false;
     bool compactEvents = false;
     bool templatePost = false;
     bool templateReuse = false;
@@ -718,11 +720,18 @@ struct PostTask {
     bool skipped = false;
 };
 
+struct QueueSlice {
+    const Piece *first = nullptr;
+    size_t count = 0;
+    size_t rail = 0;
+    const std::atomic<bool> *cancel = nullptr;
+};
+
 // Keep at most depth chains per rail. A failed post can still own a prefix of its chain.
 template <typename Result, typename Post, typename Wait, typename Parallel = std::nullptr_t>
 Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, size_t chain = CHAIN,
                size_t depth = 1, bool refill = true, bool (*ready)(const Submitted &) = nullptr,
-               Parallel parallel = nullptr)
+               Parallel parallel = nullptr, const QueueSlice *slice = nullptr)
 {
     Result result;
     chain = std::clamp(chain, size_t{ 1 }, MAX_CHAIN);
@@ -742,13 +751,16 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
     std::array<QueueWindow, MAX_PACKED_RAILS> queues;
     stats.jettyLimit = plan.jettyLimit;
     stats.minChain = chain;
+    const auto pieceCount = [&](size_t rail) {
+        return slice ? (slice->rail == rail ? slice->count : size_t{ 0 }) : plan.rails[rail].size();
+    };
     auto widths = plan.widths;
     auto maximum = plan.lanes;
     for (size_t r = 0; r < plan.rails.size(); ++r) {
         auto &width = widths[r];
         width = width ? width : chain;
         maximum[r] = plan.jettyLimit && maximum[r] ? maximum[r] : depth;
-        capacity += std::min(maximum[r], (plan.rails[r].size() + width - 1) / width);
+        capacity += std::min(maximum[r], (pieceCount(r) + width - 1) / width);
         stats.minChain = std::min<uint32_t>(stats.minChain, width);
         stats.selectedJetties = std::max<uint32_t>(stats.selectedJetties, plan.lanes[r]);
     }
@@ -830,6 +842,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         out = Submitted{};
         out.canDrain = canDrain;
         if (plan.jettyLimit) {
+            out.strictWindow = slice != nullptr;
             out.laneCount = plan.lanes[rail];
             out.laneBase = plan.laneBase;
             out.lane = (offset / widths[rail]) % out.laneCount;
@@ -853,7 +866,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
     if (std::any_of(plan.railCapacity.begin(), plan.railCapacity.end(), [](auto n) { return n != 0; })) {
         shares.emplace(plan.railCapacity, maximum);
     }
-    while (result.IsOk()) {
+    while (result.IsOk() && (!slice || !slice->cancel->load(std::memory_order_relaxed))) {
         if (shares) {
             shares->Adjust(maximum, depth, stats);
         }
@@ -935,9 +948,10 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         const bool issuedRails = progress;
         pendingWork = issuedRails;
         for (size_t rail = 0; !issuedRails && rail < plan.rails.size() && result.IsOk(); ++rail) {
-            const auto &list = plan.rails[rail];
+            const auto count = pieceCount(rail);
+            const auto *pieces = slice ? slice->first : plan.rails[rail].data();
             auto &pos = next[rail];
-            if (pos >= list.size()) {
+            if (pos >= count) {
                 continue;
             }
             pendingWork = true;
@@ -957,7 +971,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
             if constexpr (!std::is_same_v<Parallel, std::nullptr_t>) {
                 if (plan.submitters > 1 && plan.lanes[rail] > 1) {
                     slots = std::min({ plan.submitters, plan.lanes[rail], railDepth - active[rail],
-                                       (list.size() - pos + width - 1) / width, MAX_READ_JETTIES });
+                                       (count - pos + width - 1) / width, MAX_READ_JETTIES });
                 }
                 if (slots > 1) {
                     std::array<PostTask<Result>, MAX_READ_JETTIES> localTasks;
@@ -965,7 +979,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                     const size_t posters = slots;
                     if (scratch && !(firstWave && plan.activeReads)) {
                         slots = std::min({ posters * burst, railDepth - active[rail],
-                                           (list.size() - pos + width - 1) / width });
+                                           (count - pos + width - 1) / width });
                     }
                     const auto begin = first + size;
                     for (size_t i = 0; i < slots; ++i) {
@@ -978,8 +992,8 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                         }
                         tasks[i].rail = rail;
                         tasks[i].out = &prepare(rail, (begin + i) % capacity, offset, true);
-                        tasks[i].pieces = list.data() + offset;
-                        tasks[i].count = std::min(width, list.size() - offset);
+                        tasks[i].pieces = pieces + offset;
+                        tasks[i].count = std::min(width, count - offset);
                     }
                     parallel(rail, tasks, posters);
                     ++stats.parallelGroups;
@@ -1011,9 +1025,9 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                     continue;
                 }
                 const auto offset = pos + i * width;
-                while (result.IsOk()) {
+                while (result.IsOk() && (!slice || !slice->cancel->load(std::memory_order_relaxed))) {
                     auto &out = prepare(rail, (first + size) % capacity, offset, size != 0);
-                    auto rc = post(rail, list.data() + offset, std::min(width, list.size() - offset), out);
+                    auto rc = post(rail, pieces + offset, std::min(width, count - offset), out);
                     if (!out.blockedCredits || out.count) {
                         result = rc;
                         if (out.count) {

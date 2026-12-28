@@ -210,6 +210,17 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     Every WR still requires its own completion. `peak_outstanding_wrs` includes completed but unreaped WRs.
     Explicit rails use `DS_HISPARSE_UDMA_RAILS` for Workers and `DS_HISPARSE_CLIENT_UDMA_RAILS` for Clients.
     Leave both unset for the native bonding device. Logical rail bytes do not prove physical port distribution.
+  - `DS_NATIVE_READ_SQ_PIPELINE=1` gives each parallel submitter an independent send and drain
+    window on one active rail. Use fixed Jetty allocation with at least two submitters, grouped waits,
+    ready-first refill and unit post/reap bursts. Disable AUTO, JETTY_AUTO, FAIR_SHARE and RAIL_PARALLEL.
+    `DS_NATIVE_READ_SQ_MIN_PIECES` keeps short plans on the existing path. Both options default to 0.
+    Each WR still has its own CQE. A partial post cancels further scheduling and drains accepted work.
+    `DS_NATIVE_READ_QUEUE_STATS=1` needs `DS_NATIVE_READ_TRACE=1` and logs per-SQ software occupancy
+    and refill delays. Use it in diagnostic runs only. See native_read_pipeline.h and native_read_trace.h.
+  - Optional packed RPC WRITE supports `--hisparse_packed_pipeline=1..8` outstanding chains per rail
+    for native compact windows. The default is 1. The limits for `--hisparse_packed_chain` and
+    `--hisparse_packed_post_sge` are 64 and 832. The default limits remain 20 and 256. Each WR
+    uses at most 13 source SGEs, subject to provider capabilities. Track every completion before publishing.
   - `DS_NATIVE_READ_RPC_WRITE_MIN_RUNS` on the proxy defaults to 0. A positive threshold routes compact
     destinations with enough separate source runs to the versioned packed WRITE protocol before posting.
     Validate B generation and completion, then publish A's original shared window. Never retry a partial DMA.

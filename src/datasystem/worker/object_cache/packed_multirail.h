@@ -95,6 +95,109 @@ inline Status PlanRails(const std::vector<LocalSgeInfo> &spans, const GatherLimi
     return Status::OK();
 }
 
+struct GatherActivity {
+    std::array<uint32_t, MAX_PACKED_RAILS> depth{};
+    size_t chains = 0;
+    size_t wrs = 0;
+    size_t peakDepth = 0;
+    size_t peakChains = 0;
+    size_t peakWrs = 0;
+
+    void Posted(size_t rail, size_t count)
+    {
+        peakDepth = std::max<size_t>(peakDepth, ++depth[rail]);
+        peakChains = std::max(peakChains, ++chains);
+        wrs += count;
+        peakWrs = std::max(peakWrs, wrs);
+    }
+
+    void Retired(size_t rail, size_t count)
+    {
+        --depth[rail];
+        --chains;
+        wrs -= count;
+    }
+};
+
+using RailCredits = std::array<size_t, MAX_PACKED_RAILS>;
+
+template <typename Post, typename Drain, typename Remaining>
+Status SubmitRailPipeline(const RailPlans &plans, const RailCredits &credits, size_t sge, Post post, Drain drain,
+                          Remaining remaining, uint64_t &blockedNs)
+{
+    CHECK_FAIL_RETURN_STATUS(!plans.empty() && plans.size() <= MAX_PACKED_RAILS && sge
+                                 && sge <= RemoteSegInfo::MAX_GATHER_SGE,
+                             K_INVALID, "Invalid packed WRITE pipeline");
+    size_t depth = 0;
+    for (size_t i = 0; i < plans.size(); ++i) {
+        CHECK_FAIL_RETURN_STATUS((credits[i] || plans[i].posts.empty())
+                                     && credits[i] <= RemoteSegInfo::MAX_PACKED_PIPELINE,
+                                 K_INVALID, "Invalid packed WRITE rail credit");
+        depth = std::max(depth, credits[i]);
+    }
+
+    auto queue = std::make_shared<EventWaiter>();
+    std::vector<std::vector<uint64_t>> keys(depth * plans.size());
+    std::array<size_t, MAX_PACKED_RAILS> next{};
+    size_t active = 0;
+    auto fill = [&](size_t slot) {
+        const auto rail = slot % plans.size();
+        if (slot / plans.size() >= credits[rail] || next[rail] == plans[rail].posts.size()) {
+            return Status::OK();
+        }
+        CHECK_FAIL_RETURN_STATUS(remaining() > 0, K_RPC_DEADLINE_EXCEEDED, "Packed WRITE deadline expired");
+        const auto &batch = plans[rail].posts[next[rail]++];
+        const auto expected = (batch.spans.size() + sge - 1) / sge;
+        CHECK_FAIL_RETURN_STATUS(expected && expected <= RemoteSegInfo::MAX_PACKED_WR,
+                                 K_INVALID, "Packed WRITE chain out of range");
+        auto notify = std::make_shared<EventWaiter>(queue, std::make_shared<Event>(slot), expected);
+        RETURN_IF_NOT_OK(post(rail, batch, keys[slot], std::move(notify)));
+        CHECK_FAIL_RETURN_STATUS(keys[slot].size() == expected, K_RUNTIME_ERROR, "Unexpected packed WRITE handle count");
+        ++active;
+        return Status::OK();
+    };
+    auto retire = [&](size_t slot) {
+        auto rc = drain(slot % plans.size(), keys[slot]);
+        keys[slot].clear();
+        return rc;
+    };
+
+    Status result;
+    for (size_t slot = 0; slot < keys.size() && result.IsOk(); ++slot) {
+        result = fill(slot);
+    }
+    while (active && result.IsOk()) {
+        std::shared_ptr<Event> token;
+        const auto start = std::chrono::steady_clock::now();
+        result = queue->WaitAny(std::chrono::milliseconds(std::max<int64_t>(remaining(), 0)), token);
+        blockedNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
+                         .count();
+        if (result.IsError()) {
+            break;
+        }
+        const auto slot = token->GetRequestId();
+        if (slot >= keys.size() || keys[slot].empty()) {
+            result = Status(K_RUNTIME_ERROR, "Unknown packed WRITE completion");
+            break;
+        }
+        --active;
+        result = retire(slot);
+        if (result.IsOk()) {
+            result = fill(slot);
+        }
+    }
+    // Only the per-WR drain can release the buffers. A failed/short post may never signal its group.
+    for (size_t slot = 0; slot < keys.size(); ++slot) {
+        if (!keys[slot].empty()) {
+            auto rc = retire(slot);
+            if (result.IsOk()) {
+                result = rc;
+            }
+        }
+    }
+    return result;
+}
+
 template <typename Post, typename Wait>
 Status SubmitRailWaves(const RailPlans &plans, Post post, Wait wait)
 {

@@ -284,9 +284,119 @@ TEST(PackedIntervalsTest, SgeAndPostLimitsAreIndependentAndCannotGrowTheStack)
     EXPECT_TRUE(target.ValidGatherCount(257));
     target.packedSgeLimit = 1;
     EXPECT_TRUE(target.ValidGatherCount(32));
-    EXPECT_FALSE(target.ValidGatherCount(33));
+    EXPECT_TRUE(target.ValidGatherCount(64));
+    EXPECT_FALSE(target.ValidGatherCount(65));
     target.packedSgeLimit = 14;
     EXPECT_FALSE(target.ValidGatherCount(1));
+}
+
+TEST(PackedIntervalsTest, PackedPipelineRefillsTheFirstCompletedSlotAcrossRails)
+{
+    std::vector<LocalSgeInfo> spans(16, { 1024, 4096, 1088, 0, 1, 16 });
+    packed::RailPlans plans;
+    ASSERT_TRUE(packed::PlanRails(spans, { 1, 2, 1, 65536 }, 16, 2, 1, 0, plans).IsOk());
+    packed::GatherActivity stats;
+    std::vector<size_t> retired;
+    std::shared_ptr<EventWaiter> slow;
+    auto post = [&](size_t i, const packed::RailPost &batch, std::vector<uint64_t> &keys,
+                    std::shared_ptr<EventWaiter> completion) {
+        EXPECT_TRUE(keys.empty());
+        const auto start = batch.offset % 8;
+        keys.assign({ start, start + 1 });
+        stats.Posted(i, keys.size());
+        if (i == 0 && start == 0) {
+            slow = completion;
+            slow->Notify(nullptr);
+        } else {
+            completion->Notify(nullptr);
+            completion->Notify(nullptr);
+        }
+        if (i == 1 && start == 4) {
+            EXPECT_EQ(retired.front(), 8u);
+            slow->Notify(nullptr);
+        }
+        return Status::OK();
+    };
+    auto drain = [&](size_t i, std::vector<uint64_t> &keys) {
+        stats.Retired(i, keys.size());
+        retired.push_back(i * 8 + keys.front());
+        return Status::OK();
+    };
+    uint64_t blocked = 0;
+    auto rc = packed::SubmitRailPipeline(plans, { 1, 2 }, 1, post, drain, [] { return 100; }, blocked);
+    ASSERT_TRUE(rc.IsOk());
+    EXPECT_EQ(stats.chains, 0u);
+    EXPECT_EQ(stats.wrs, 0u);
+    EXPECT_EQ(stats.peakDepth, 2u);
+    EXPECT_EQ(stats.peakChains, 3u);
+    EXPECT_EQ(stats.peakWrs, 6u);
+    EXPECT_EQ(retired, (std::vector<size_t>{ 8, 10, 12, 0, 14, 2, 4, 6 }));
+}
+
+TEST(PackedIntervalsTest, PackedPipelineDrainsOnPostFailureTimeoutOrMissingCompletion)
+{
+    std::vector<LocalSgeInfo> spans(12, { 1024, 4096, 1088, 0, 1, 16 });
+    packed::RailPlans plans;
+    ASSERT_TRUE(packed::PlanRails(spans, { 1, 2, 1, 65536 }, 12, 2, 1, 0, plans).IsOk());
+    for (int fault = 0; fault < 5; ++fault) {
+        std::vector<uint64_t> posted;
+        std::vector<uint64_t> drained;
+        std::shared_ptr<EventWaiter> late;
+        auto post = [&](size_t, const packed::RailPost &batch, std::vector<uint64_t> &keys,
+                        std::shared_ptr<EventWaiter> completion) {
+            posted.push_back(batch.offset);
+            keys.push_back(batch.offset);
+            if (fault == 0 && batch.offset == 2) {
+                return Status(K_URMA_ERROR, "accepted prefix");
+            }
+            keys.push_back(batch.offset + 1);
+            late = completion;
+            if (fault != 1) {
+                completion->Notify(nullptr);
+                completion->Notify(nullptr);
+            }
+            return Status::OK();
+        };
+        auto drain = [&](size_t, std::vector<uint64_t> &keys) {
+            drained.push_back(keys.front());
+            return fault == 2 ? Status(K_URMA_ERROR, "failed WR") : Status::OK();
+        };
+        uint64_t ns = 0;
+        const size_t cap = fault == 3 ? 0 : (fault == 4 ? 9 : 2);
+        auto rc = packed::SubmitRailPipeline(plans, { 2, cap }, 1, post, drain, [] { return 1; }, ns);
+        EXPECT_TRUE(rc.IsError());
+        if (fault == 1 && late) {
+            late->Notify(nullptr);
+            late->Notify(nullptr);
+        }
+        EXPECT_EQ(posted.size(), fault > 2 ? 0u : (fault == 0 ? 3u : 4u));
+        EXPECT_EQ(posted, drained);
+    }
+}
+
+TEST(PackedIntervalsTest, ExtendedWriteChainsPreserveAllSpansAndBoundSingleWr)
+{
+    std::vector<LocalSgeInfo> spans(8192, { 1024, 4096, 1088, 0, 584, 16 });
+    packed::RailPlans plans;
+    for (uint32_t count : { 1u, 5u, 9u, 13u }) {
+        packed::GatherLimits limits{ count, 64, 1, 65536, 832 };
+        ASSERT_TRUE(packed::PlanRails(spans, limits, 8192 * 584, 1, 1, 0, plans).IsOk());
+        size_t wrs = 0;
+        size_t rows = 0;
+        for (const auto &post : plans[0].posts) {
+            EXPECT_EQ(post.offset, rows * 584);
+            EXPECT_LE(post.spans.size(), 64 * count);
+            rows += post.spans.size();
+            wrs += (post.spans.size() + count - 1) / count;
+        }
+        EXPECT_EQ(rows, spans.size());
+        EXPECT_EQ(wrs, (rows + count - 1) / count);
+        limits.postSge = 833;
+        EXPECT_FALSE(limits.Valid());
+        limits.postSge = 832;
+        limits.chain = 65;
+        EXPECT_FALSE(limits.Valid());
+    }
 }
 
 TEST(PackedIntervalsTest, SplitsAtWriteByteLimitWithoutSendingGaps)
@@ -319,7 +429,7 @@ TEST(PackedIntervalsTest, InvalidGatherConfigurationAndSubmitFailureStopNewPosts
         return ++calls == 2 ? Status(K_RUNTIME_ERROR, "test failure") : Status::OK();
     };
     const packed::GatherLimits invalid[] = { { 0, 1, 0, 8 }, { 14, 1, 0, 8 }, { 1, 0, 0, 8 },
-                                             { 1, 33, 0, 8 }, { 1, 1, 3, 8 }, { 1, 1, 0, 0 } };
+                                             { 1, 65, 0, 8 }, { 1, 1, 3, 8 }, { 1, 1, 0, 0 } };
     for (const auto &limits : invalid) {
         EXPECT_TRUE(packed::SubmitGatherBatches(spans, limits, 8, submit).IsError());
     }

@@ -4036,6 +4036,7 @@ Status UrmaManager::InitGatherWriteContext(const RemoteSegInfo &remoteInfo, size
 
     CHECK_FAIL_RETURN_STATUS(remoteInfo.ValidGatherCount(sgeNum), K_INVALID, "Invalid packed gather size");
     const size_t dstSgeNum = (sgeNum + wrSgeMaxNum - 1) / wrSgeMaxNum;
+    context.packedWaiter = remoteInfo.packedWaiter;
     context.srcSgeList.resize(sgeNum);
     context.dstSgeList.resize(dstSgeNum);
     context.wrList.resize(dstSgeNum);
@@ -4194,8 +4195,8 @@ Status UrmaManager::CreateGatherWriteEvent(
     context.transmittedSrcChipIds[dstSgeIdx] = transmittedSrcChipId;
     std::shared_ptr<UrmaEvent> event;
     RETURN_IF_NOT_OK(CreateEvent(requestId, context.connection, context.laneLease, context.remoteAddress, writeSize,
-                                 UrmaEvent::OperationType::WRITE, numaConfig.inflightCounter, nullptr, &event,
-                                 lateCompletionContext, true));
+                                 UrmaEvent::OperationType::WRITE, numaConfig.inflightCounter, context.packedWaiter,
+                                 &event, lateCompletionContext, true));
     event->SetSendChipId(numaConfig.srcChipId);
     event->SetDstChipId(dstChipId);
     context.laneLease->AddWr();

@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <time.h>
+#include <vector>
 
 #include "datasystem/common/rdma/native_read_routes.h"
 
@@ -69,7 +70,14 @@ struct ChainTrace {
             return;
         }
         seen |= fresh;
-        pending -= __builtin_popcount(fresh);
+        const auto n = __builtin_popcount(fresh);
+        pending -= n;
+        if (!firstCqe) {
+            firstCqe = timing.end;
+        }
+        if (timing.end >= firstCqe) {
+            pollDelta += (timing.end - firstCqe) * n;
+        }
         if (!pending) {
             poll = timing;
             notify = TraceNowNs();
@@ -79,6 +87,8 @@ struct ChainTrace {
     std::array<uint32_t, MAX_CHAIN_PARTS> completed{};
     uint64_t pending;
     PollTiming poll;
+    uint64_t firstCqe = 0;
+    uint64_t pollDelta = 0;
     uint64_t notify = 0;
     uint64_t postBegin = 0;
     uint64_t postEnd = 0;
@@ -125,7 +135,80 @@ struct TraceWindows {
     }
 };
 
+struct QueueSample {
+    uint64_t begin, end, poll, returned, lo, hi;
+    uint32_t jetty, rail, wrs;
+};
+
+struct QueueSummary {
+    uint64_t posts = 0, wrs = 0, held = 0, low = 0, high = 0;
+    uint64_t gaps = 0, gapNs = 0, maxGap = 0, first = 0, last = 0, window = 0;
+
+    void Add(const QueueSample &s)
+    {
+        if (!posts) {
+            first = s.begin;
+        } else if (s.begin > last) {
+            ++gaps;
+            gapNs += s.begin - last;
+            maxGap = std::max(maxGap, s.begin - last);
+        }
+        last = std::max(last, s.poll);
+        ++posts;
+        wrs += s.wrs;
+        held += (s.returned - s.end) * s.wrs;
+        low += s.lo;
+        high += s.hi;
+    }
+};
+
+struct QueueCapture {
+    std::vector<QueueSample> samples;
+
+    void Record(const ChainTrace &c, uint64_t returned, uint32_t rail, uint32_t id, uint32_t count)
+    {
+        if (c.pending || !c.postBegin || c.postBegin > c.postEnd || c.postEnd > returned ||
+            c.firstCqe < c.postBegin || c.firstCqe > c.poll.end || c.poll.end > returned) {
+            return;
+        }
+        // A CQE can be observed before post returns. The doorbell lies inside the call.
+        const auto upper = c.pollDelta + (c.firstCqe - c.postBegin) * count;
+        const auto cost = (c.postEnd - c.postBegin) * count;
+        samples.push_back({ c.postBegin, c.postEnd, c.poll.end, returned, upper - std::min(upper, cost), upper,
+                            id, rail, count });
+    }
+
+    template <class Report>
+    void Summarize(Report report)
+    {
+        if (samples.empty()) {
+            return;
+        }
+        uint64_t start = UINT64_MAX, end = 0;
+        for (const auto &s : samples) {
+            start = std::min(start, s.begin);
+            end = std::max(end, s.returned);
+        }
+        std::sort(samples.begin(), samples.end(), [](const auto &a, const auto &b) {
+            if (a.rail != b.rail) {
+                return a.rail < b.rail;
+            }
+            return a.jetty == b.jetty ? a.begin < b.begin : a.jetty < b.jetty;
+        });
+        for (size_t i = 0; i < samples.size();) {
+            const auto &head = samples[i];
+            QueueSummary totals;
+            totals.window = end - start;
+            do {
+                totals.Add(samples[i++]);
+            } while (i < samples.size() && samples[i].rail == head.rail && samples[i].jetty == head.jetty);
+            report(head.rail, head.jetty, totals, totals.first - start, end - totals.last);
+        }
+    }
+};
+
 struct BatchTrace {
+    QueueCapture queues;
     TraceWindows intervals;
     uint64_t chains = 0;
     uint64_t overlapNs = 0;
@@ -157,6 +240,57 @@ struct BatchTrace {
     uint64_t eventAllocNs = 0;
     uint64_t eventIndexNs = 0;
 
+    void Merge(const BatchTrace &other)
+    {
+        for (size_t i = 0; i < other.intervals.count; ++i) {
+            const auto &window = other.intervals.values[i];
+            AddWindow(window.postEnd, window.pollBegin);
+        }
+        queues.samples.insert(queues.samples.end(), other.queues.samples.begin(), other.queues.samples.end());
+        chains += other.chains;
+        overlapNs += other.overlapNs;
+        postCallNs += other.postCallNs;
+        postToPollNs += other.postToPollNs;
+        pollToNotifyNs += other.pollToNotifyNs;
+        notifyToReturnNs += other.notifyToReturnNs;
+        readyBacklogNs += other.readyBacklogNs;
+        waitReady += other.waitReady;
+        waitPending += other.waitPending;
+        pendingNs += other.pendingNs;
+        earlyCqe += other.earlyCqe;
+        creditWaitNs += other.creditWaitNs;
+        creditWaitCalls += other.creditWaitCalls;
+        creditWaitCpuNs += other.creditWaitCpuNs;
+        creditRetryNs += other.creditRetryNs;
+        creditRetryCpuNs += other.creditRetryCpuNs;
+        laneAcquireNs += other.laneAcquireNs;
+        prepareNs += other.prepareNs;
+        eventBuildNs += other.eventBuildNs;
+        groupWaitNs += other.groupWaitNs;
+        eventReapNs += other.eventReapNs;
+        postCpuNs += other.postCpuNs;
+        waitCpuNs += other.waitCpuNs;
+        eventBlocks += other.eventBlocks;
+        eventRoutes += other.eventRoutes;
+        eventEntries += other.eventEntries;
+        wrMetricSamples += other.wrMetricSamples;
+        eventAllocNs += other.eventAllocNs;
+        eventIndexNs += other.eventIndexNs;
+    }
+
+    void AddWindow(uint64_t sent, uint64_t polled)
+    {
+        if (sent >= polled || intervals.count == intervals.values.size()) {
+            return;
+        }
+        auto i = intervals.count++;
+        while (i && intervals.values[i - 1].postEnd > sent) {
+            intervals.values[i] = intervals.values[i - 1];
+            --i;
+        }
+        intervals.values[i] = { sent, polled };
+    }
+
     void Observe(const ChainTrace &chain, uint64_t waitBegin, uint64_t returned)
     {
         if (chain.pending || !chain.postBegin || !chain.poll.begin || chain.postEnd < chain.postBegin
@@ -178,14 +312,7 @@ struct BatchTrace {
         eventIndexNs += chain.eventIndexNs;
         postCallNs += chain.postEnd - chain.postBegin;
         pollToNotifyNs += chain.notify - chain.poll.end;
-        if (chain.postEnd < chain.poll.begin && intervals.count < intervals.values.size()) {
-            auto i = intervals.count++;
-            while (i && intervals.values[i - 1].postEnd > chain.postEnd) {
-                intervals.values[i] = intervals.values[i - 1];
-                --i;
-            }
-            intervals.values[i] = { chain.postEnd, chain.poll.begin };
-        }
+        AddWindow(chain.postEnd, chain.poll.begin);
         if (chain.poll.end > chain.postEnd) {
             postToPollNs += chain.poll.end - chain.postEnd;
         } else {
