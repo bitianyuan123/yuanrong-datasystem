@@ -219,6 +219,9 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
     }
     reply.set_pipeline_cap(stats.pipelineCap);
     reply.set_chain_limit(stats.chainLimit);
+    reply.set_issuer_wr_budget(stats.issuerWrBudget);
+    reply.set_issuer_submitters(stats.issuerSubmitters);
+    reply.set_issuer_rail_parallel(stats.issuerRailParallel);
     reply.set_credit_stalls(stats.creditStalls);
     reply.set_early_credit_posts(stats.earlyCreditPosts);
     reply.set_issuer_batches(stats.issuerBatches);
@@ -314,6 +317,9 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
     }
     total.set_pipeline_cap(part.pipeline_cap());
     total.set_chain_limit(part.chain_limit());
+    total.set_issuer_wr_budget(part.issuer_wr_budget());
+    total.set_issuer_submitters(part.issuer_submitters());
+    total.set_issuer_rail_parallel(part.issuer_rail_parallel());
     total.set_event_mode_mask(total.event_mode_mask() | part.event_mode_mask());
     total.set_credit_stalls(total.credit_stalls() + part.credit_stalls());
     total.set_early_credit_posts(total.early_credit_posts() + part.early_credit_posts());
@@ -707,6 +713,9 @@ struct Session {
         }
         counters["pipeline_cap"] = stats.pipeline_cap();
         counters["chain_limit"] = stats.chain_limit();
+        counters["issuer_wr_budget"] = stats.issuer_wr_budget();
+        counters["issuer_submitters"] = stats.issuer_submitters();
+        counters["issuer_rail_parallel"] = stats.issuer_rail_parallel();
         if (stats.trace_batches()) {
             counters["trace_batches"] += stats.trace_batches();
             counters["trace_chains"] += stats.trace_chains();

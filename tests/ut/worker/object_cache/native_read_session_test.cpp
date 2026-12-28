@@ -150,6 +150,10 @@ TEST_F(NativeReadSessionTest, CreditSharingAndStallTraceSurviveProxyReply)
     stats.fairBatches = stats.fairLimitedBatches = 1;
     stats.fairReaders = 8;
     stats.earlyCreditPosts = 13;
+    stats.chainLimit = 128;
+    stats.issuerWrBudget = 1024;
+    stats.issuerSubmitters = 4;
+    stats.issuerRailParallel = 1;
     stats.templatePosts = 23;
     stats.templateReuses = 20;
     stats.issuerBatches = 1;
@@ -181,6 +185,10 @@ TEST_F(NativeReadSessionTest, CreditSharingAndStallTraceSurviveProxyReply)
     EXPECT_EQ(session.counters.at("early_credit_posts"), 26U);
     EXPECT_EQ(session.counters.at("template_posts"), 46U);
     EXPECT_EQ(session.counters.at("template_reuses"), 40U);
+    EXPECT_EQ(session.counters.at("chain_limit"), 128U);
+    EXPECT_EQ(session.counters.at("issuer_wr_budget"), 1024U);
+    EXPECT_EQ(session.counters.at("issuer_submitters"), 4U);
+    EXPECT_EQ(session.counters.at("issuer_rail_parallel"), 1U);
     EXPECT_EQ(session.counters.at("issuer_batches"), 2U);
     EXPECT_EQ(session.counters.at("issuer_waits"), 4U);
     EXPECT_EQ(session.counters.at("issuer_wait_ns"), 6U);
@@ -419,7 +427,7 @@ TEST(NativeReadPostGroup, BoundedPostBurstsDrainOnCreditStallAndPartialFailure)
                     out.count = failed ? 1 : n;
                     out.bytes = out.count * 8;
                     out.jettyId = out.lane;
-                    out.keys[0] = off;
+                    out.firstId = off;
                     for (size_t i = 0; i < out.count; ++i) {
                         EXPECT_EQ(accepted[off + i].fetch_add(1), 0u);
                     }
@@ -440,13 +448,13 @@ TEST(NativeReadPostGroup, BoundedPostBurstsDrainOnCreditStallAndPartialFailure)
                 size_t drained = 0;
                 auto wait = [&](size_t, const Submitted &out, uint64_t &completed) {
                     drained += out.count;
-                    if (fault == 3 && out.keys[0] == 0) {
+                    if (fault == 3 && out.firstId == 0) {
                         return Status(K_URMA_WAIT_TIMEOUT, "late CQE");
                     }
                     completed += out.count;
                     return Status::OK();
                 };
-                auto ready = [](const Submitted &out) { return out.keys[0] % 3 != 0; };
+                auto ready = [](const Submitted &out) { return out.firstId % 3 != 0; };
                 auto rc = Execute<Status>(plan, stats, post, wait, 4, 64, true, +ready, parallel);
                 EXPECT_EQ(rc.IsOk(), fault <= 1);
                 EXPECT_EQ(stats.drained, fault != 3);

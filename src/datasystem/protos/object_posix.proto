@@ -297,6 +297,9 @@ message NativeReadReplyPb {
   uint64 trace_credit_wait_cpu_ns = 100;
   uint64 template_posts = 101;
   uint64 template_reuses = 102;
+  uint32 issuer_wr_budget = 103;
+  uint32 issuer_submitters = 104;
+  uint32 issuer_rail_parallel = 105;
 }
 
 message GetReqPb {

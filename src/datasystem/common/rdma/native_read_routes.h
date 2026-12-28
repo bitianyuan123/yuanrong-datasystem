@@ -14,6 +14,7 @@
 #ifndef DATASYSTEM_COMMON_RDMA_NATIVE_READ_ROUTES_H
 #define DATASYSTEM_COMMON_RDMA_NATIVE_READ_ROUTES_H
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -25,17 +26,26 @@
 namespace datasystem {
 namespace urma_read {
 constexpr size_t ROUTE_WIDTH = 32;
+constexpr size_t MAX_CHAIN = 128;
+constexpr size_t MAX_CHAIN_PARTS = MAX_CHAIN / ROUTE_WIDTH;
+static_assert(MAX_CHAIN_PARTS * ROUTE_WIDTH == MAX_CHAIN);
 constexpr uint64_t ROUTE_OFFSET = ROUTE_WIDTH - 1;
 
 // Every producer, including ordinary non-READ WRs, reserves from the same monotonic ID source.
-inline uint64_t ReserveRouteIds(std::atomic<uint64_t> &sequence, size_t count)
+inline uint64_t ReserveRouteIds(std::atomic<uint64_t> &sequence, size_t count, uint64_t mask = UINT64_MAX,
+                                bool aligned = true)
 {
+    const uint64_t padding = aligned ? ROUTE_OFFSET : 0;
     uint64_t next = sequence.load(std::memory_order_relaxed);
     uint64_t base;
     do {
-        base = (next + ROUTE_OFFSET) & ~ROUTE_OFFSET;
+        base = (next + padding) & ~padding;
+        // A provider generation must contain the entire range, including the tail.
+        if ((base & mask) > mask - (count - 1)) {
+            base = (base | mask) + 1;
+        }
     } while (!sequence.compare_exchange_weak(next, base + count, std::memory_order_relaxed));
-    return base;
+    return base & mask;
 }
 
 template <typename Event, typename Owner, typename Group, typename Trace>
@@ -55,27 +65,22 @@ public:
                         const std::shared_ptr<Group> &group, const std::shared_ptr<Trace> &trace, uint64_t createdUs,
                         Length length)
     {
-        if ((base & ROUTE_OFFSET) || count < 2 || count > ROUTE_WIDTH || !group || !owner) {
+        if ((base & ROUTE_OFFSET) || count < 2 || count > MAX_CHAIN || !group || !owner) {
             return Registration::INVALID;
         }
-        auto &slot = Lookup(base);
-        std::lock_guard<std::mutex> guard(slot.mutex);
-        if (slot.live) {
-            return slot.base == base ? Registration::INVALID : Registration::BUSY;
+        if (count <= ROUTE_WIDTH) {
+            return InsertPart(base, count, 0, owner, group, trace, createdUs, length);
         }
-        slot.base = base;
-        slot.owner = owner;
-        slot.group = group;
-        slot.trace = trace;
-        slot.createdUs = createdUs;
-        slot.completed = 0;
-        slot.dispatched = 0;
-        slot.seen = 0;
-        for (size_t i = 0; i < count; ++i) {
-            slot.items[i] = Item{ length(i), UINT32_MAX, UINT16_MAX };
+        for (size_t offset = 0; offset < count; offset += ROUTE_WIDTH) {
+            auto status = InsertPart(base + offset, std::min(ROUTE_WIDTH, count - offset), offset, owner, group,
+                                     trace, createdUs, length);
+            if (status != Registration::REGISTERED) {
+                if (offset) {
+                    EraseChain(base, offset);
+                }
+                return status;
+            }
         }
-        slot.live = Mask(count);
-        size_.fetch_add(count, std::memory_order_relaxed);
         return Registration::REGISTERED;
     }
 
@@ -127,9 +132,9 @@ public:
         }
         slot.completed |= bit;
         if (slot.trace) {
-            slot.trace->Complete(index, timing);
+            slot.trace->Complete(slot.offset + index, timing);
         }
-        slot.group->Complete(index, false);
+        slot.group->Complete(slot.offset + index, false);
         return true;
     }
 
@@ -204,9 +209,9 @@ public:
         auto &event = (*slot.events)[index];
         if (!event) {
             event = make(slot.owner.lock(), slot.items[index], slot.createdUs);
-            event->AttachReadGroup(slot.group, index);
+            event->AttachReadGroup(slot.group, slot.offset + index);
             if (slot.trace) {
-                event->AttachReadTrace(slot.trace, index);
+                event->AttachReadTrace(slot.trace, slot.offset + index);
             }
             if (slot.completed & (uint32_t{ 1 } << index)) {
                 event->NotifyAll();
@@ -216,7 +221,24 @@ public:
         return true;
     }
 
-    bool Erase(uint64_t id, size_t count = 1)
+    // Called only for a drained chain or a registration rolled back before posting.
+    bool EraseChain(uint64_t base, size_t count)
+    {
+        if ((base & ROUTE_OFFSET) || !count || count > MAX_CHAIN) {
+            return false;
+        }
+        if (count <= ROUTE_WIDTH) {
+            return Erase(base, count, 0);
+        }
+        for (size_t offset = 0; offset < count; offset += ROUTE_WIDTH) {
+            if (!Erase(base + offset, std::min(ROUTE_WIDTH, count - offset), offset)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool Erase(uint64_t id, size_t count = 1, size_t offset = MAX_CHAIN)
     {
         auto index = id & ROUTE_OFFSET;
         if (!count || count > ROUTE_WIDTH - index) {
@@ -225,7 +247,7 @@ public:
         auto &slot = Lookup(id);
         std::lock_guard<std::mutex> guard(slot.mutex);
         const auto mask = Mask(count) << index;
-        if (!slot.Matches(id) || (slot.live & mask) != mask) {
+        if (!slot.Matches(id) || (slot.live & mask) != mask || (offset != MAX_CHAIN && slot.offset != offset)) {
             return false;
         }
         slot.live &= ~mask;
@@ -254,6 +276,7 @@ private:
         std::mutex mutex;
         uint64_t base = 0;
         uint64_t createdUs = 0;
+        uint32_t offset = 0;
         uint32_t live = 0;
         uint32_t completed = 0;
         uint32_t dispatched = 0;
@@ -273,6 +296,33 @@ private:
             return events ? (*events)[index].get() : nullptr;
         }
     };
+
+    template <typename Length>
+    Registration InsertPart(uint64_t base, size_t count, size_t offset, const std::shared_ptr<Owner> &owner,
+                            const std::shared_ptr<Group> &group, const std::shared_ptr<Trace> &trace, uint64_t createdUs,
+                            Length &length)
+    {
+        auto &slot = Lookup(base);
+        std::lock_guard<std::mutex> guard(slot.mutex);
+        if (slot.live) {
+            return slot.base == base ? Registration::INVALID : Registration::BUSY;
+        }
+        slot.base = base;
+        slot.offset = static_cast<uint32_t>(offset);
+        slot.owner = owner;
+        slot.group = group;
+        slot.trace = trace;
+        slot.createdUs = createdUs;
+        slot.completed = 0;
+        slot.dispatched = 0;
+        slot.seen = 0;
+        for (size_t i = 0; i < count; ++i) {
+            slot.items[i] = Item{ length(offset + i), UINT32_MAX, UINT16_MAX };
+        }
+        slot.live = Mask(count);
+        size_.fetch_add(count, std::memory_order_relaxed);
+        return Registration::REGISTERED;
+    }
 
     template <typename Timing>
     uint32_t Publish(uint64_t base, uint32_t mask, const Timing &timing)
@@ -295,9 +345,9 @@ private:
             slot.dispatched |= fresh;
             slot.completed |= fresh;
             if (slot.trace) {
-                slot.trace->CompleteMask(fresh, timing);
+                slot.trace->CompleteMask(fresh, timing, slot.offset);
             }
-            slot.group->CompleteMask(fresh);
+            slot.group->CompleteMask(fresh, slot.offset);
         }
         return mask;
     }

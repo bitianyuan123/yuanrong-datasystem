@@ -36,9 +36,26 @@ public:
     static constexpr size_t CAPACITY = 4096;
     static constexpr size_t STRIPE = 64;
 
+    struct Range {
+        uint64_t base;
+        uint64_t operator[](size_t i) const { return base + i; }
+    };
+
     bool TryInsert(const uint64_t *keys, size_t count, const std::shared_ptr<EventBlock<Event>> &block)
     {
-        if (!block || block->size() != count || !IsRange(keys, count)) {
+        return IsRange(keys, count) && TryInsertKeys(keys, count, block);
+    }
+
+    bool TryInsertRange(uint64_t first, size_t count, const std::shared_ptr<EventBlock<Event>> &block)
+    {
+        return count && count <= STRIPE && TryInsertKeys(Range{ first }, count, block);
+    }
+
+private:
+    template <typename Keys>
+    bool TryInsertKeys(Keys keys, size_t count, const std::shared_ptr<EventBlock<Event>> &block)
+    {
+        if (!block || block->size() != count) {
             return false;
         }
         return WithLocks(keys, count, [&] {
@@ -56,6 +73,7 @@ public:
         });
     }
 
+public:
     bool Find(uint64_t key, std::shared_ptr<Event> &out)
     {
         const auto index = Slot(key);
@@ -70,9 +88,23 @@ public:
 
     bool Erase(const uint64_t *keys, size_t count)
     {
-        if (!IsRange(keys, count)) {
-            return false;
-        }
+        return IsRange(keys, count) && EraseKeys(keys, count);
+    }
+
+    bool EraseRange(uint64_t first, size_t count)
+    {
+        return count && count <= STRIPE && EraseKeys(Range{ first }, count);
+    }
+
+    size_t Size() const
+    {
+        return count_.load(std::memory_order_relaxed);
+    }
+
+private:
+    template <typename Keys>
+    bool EraseKeys(Keys keys, size_t count)
+    {
         // Hold the block through unlock. The poller may also still own an alias.
         std::shared_ptr<Event> hold;
         return WithLocks(keys, count, [&] {
@@ -91,12 +123,6 @@ public:
         });
     }
 
-    size_t Size() const
-    {
-        return count_.load(std::memory_order_relaxed);
-    }
-
-private:
     static size_t Slot(uint64_t key)
     {
         return key % CAPACITY;
@@ -115,8 +141,8 @@ private:
         return true;
     }
 
-    template <typename Fn>
-    bool WithLocks(const uint64_t *keys, size_t count, Fn fn)
+    template <typename Keys, typename Fn>
+    bool WithLocks(Keys keys, size_t count, Fn fn)
     {
         auto &first = locks_[Slot(keys[0]) / STRIPE].mutex;
         auto &last = locks_[Slot(keys[count - 1]) / STRIPE].mutex;

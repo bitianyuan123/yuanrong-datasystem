@@ -86,6 +86,9 @@ struct NativeReadStats {
     uint64_t rpcWriteSpans = 0;
     uint32_t pipelineCap = 0;
     uint32_t chainLimit = 0;
+    uint32_t issuerWrBudget = 0;
+    uint32_t issuerSubmitters = 0;
+    uint32_t issuerRailParallel = 0;
     uint64_t activeReads = 0;
     uint64_t dstSges = 0;
     uint64_t postNs = 0;
@@ -251,9 +254,14 @@ template <class Signal>
 class CompletionGroup {
 public:
     explicit CompletionGroup(size_t count, std::string address = {}, std::string instance = {}, bool lazy = false)
-        : mask_((uint64_t{ 1 } << count) - 1), lazy_(lazy), signal_(0), address_(std::move(address)),
-          instance_(std::move(instance))
+        : count_(count), mask_(Mask(count <= ROUTE_WIDTH ? count : (count + ROUTE_OFFSET) / ROUTE_WIDTH)),
+          lazy_(lazy), signal_(0), address_(std::move(address)), instance_(std::move(instance))
     {
+        if (count > ROUTE_WIDTH) {
+            for (auto &part : parts_) {
+                std::atomic_init(&part, uint64_t{ 0 });
+            }
+        }
     }
 
     const std::string &Address() const { return address_; }
@@ -263,14 +271,21 @@ public:
 
     void Complete(size_t index, bool failed)
     {
-        Publish((uint64_t{ 1 } << index) | (failed ? FAILED : 0));
+        if (index < count_) {
+            CompletePart(index / ROUTE_WIDTH, (uint64_t{ 1 } << (index % ROUTE_WIDTH)) | (failed ? FAILED : 0));
+        }
     }
 
-    void CompleteMask(uint32_t successes) { Publish(successes); }
+    void CompleteMask(uint32_t successes, size_t offset = 0)
+    {
+        if (offset < count_) {
+            CompletePart(offset / ROUTE_WIDTH, successes);
+        }
+    }
 
     bool Success(size_t count, int64_t timeoutMs)
     {
-        if (timeoutMs < 0 || (uint64_t{ 1 } << count) - 1 != mask_) {
+        if (timeoutMs < 0 || count != count_ || !count || count > MAX_CHAIN) {
             return false;
         }
         auto state = bits_.load(std::memory_order_acquire);
@@ -286,6 +301,29 @@ public:
     }
 
 private:
+    static uint64_t Mask(size_t count)
+    {
+        return (uint64_t{ 1 } << std::min(count, ROUTE_WIDTH)) - 1;
+    }
+
+    // Only the last CQE in each route publishes to the chain-wide waiter.
+    void CompletePart(size_t part, uint64_t update)
+    {
+        if (count_ <= ROUTE_WIDTH) {
+            Publish(update);
+            return;
+        }
+        if (part >= MAX_CHAIN_PARTS) {
+            return;
+        }
+        const auto expected = Mask(count_ - part * ROUTE_WIDTH);
+        const auto before = parts_[part].fetch_or(update, std::memory_order_acq_rel);
+        const auto after = before | update;
+        if ((before & expected) != expected && (after & expected) == expected) {
+            Publish((uint64_t{ 1 } << part) | (after & FAILED));
+        }
+    }
+
     void Publish(uint64_t update)
     {
         const auto before = bits_.fetch_or(update, std::memory_order_acq_rel);
@@ -296,7 +334,9 @@ private:
 
     static constexpr uint64_t FAILED = uint64_t{ 1 } << CHAIN;
     static constexpr uint64_t ARMED = FAILED << 1;
+    const size_t count_;
     const uint64_t mask_;
+    std::array<std::atomic<uint64_t>, MAX_CHAIN_PARTS> parts_;
     std::atomic<uint64_t> bits_{ 0 };
     const bool lazy_;
     Signal signal_;
@@ -466,7 +506,9 @@ struct Submitted {
     std::shared_ptr<ReadCredits> credits;
     std::shared_ptr<UrmaConnection> owner;
     std::shared_ptr<CompletionGroup<Event>> group;
-    std::array<uint64_t, CHAIN> keys;
+    uint64_t firstId = 0;
+    uint64_t Key(size_t index) const { return firstId + index; }
+
     size_t count = 0;
     size_t dstSges = 0;
     uint64_t bytes = 0;
@@ -484,7 +526,7 @@ struct UnpostedRead {
             work.credits->Release(reserved - work.count);
         }
         for (size_t i = work.count; i < created; ++i) {
-            erase(work.keys[i]);
+            erase(work.Key(i));
         }
     }
 
@@ -852,7 +894,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                Parallel parallel = nullptr)
 {
     Result result;
-    chain = std::clamp(chain, size_t{ 1 }, CHAIN);
+    chain = std::clamp(chain, size_t{ 1 }, MAX_CHAIN);
     depth = std::clamp(depth, size_t{ 1 }, MAX_PIPELINE);
     const auto ceiling = depth;
     stats.pipelineCap = static_cast<uint32_t>(ceiling);
