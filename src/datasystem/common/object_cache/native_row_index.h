@@ -247,14 +247,16 @@ struct Indexed {
     }
 
     bool Snapshot(const Selection &sel, const Tables &layers, uint64_t bytes, std::vector<size_t> &local,
-                  std::vector<Slice> &slices)
+                  std::vector<Slice> &slices, RowPolicy &policy)
     {
         if (sel.pages.empty() || layers.size() > MAX_SPANS / sel.pages.size()) {
             return false;
         }
         Ordinals unique(layers.size() * sel.pages.size());
-        grants.reserve(std::min<size_t>(16, layers.size() * sel.pages.size()));
+        grants.reserve(std::min<size_t>(64, layers.size() * sel.pages.size()));
+        const auto start = policy.times.Now();
         std::lock_guard<std::mutex> lock(domain->mutex);
+        policy.times.lockWait = policy.times.Now() - start;
         for (size_t layer = 0; layer < layers.size(); ++layer) {
             const Table *table = nullptr;
             uint64_t owner = 0;
@@ -274,6 +276,9 @@ struct Indexed {
                 const auto *entry = table->FindLocked(page, offset);
                 if (!entry || !mask || (mask & ~entry->mask)) {
                     return false;
+                }
+                if (entry->mask != UINT64_MAX) {
+                    policy.gapBytes = 0;
                 }
                 const auto &g = entry->grant;
                 if (!layer && !g) {
@@ -323,21 +328,26 @@ struct Indexed {
 
 inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, const Selection &sel,
                                        const Tables &layers, const Layout &src, const Layout &dst,
-                                       const std::vector<uint64_t> &bounds)
+                                       const std::vector<uint64_t> &bounds, RowPolicy policy = {})
 {
     if (!domain || !src.bytes || !src.rows || src.rows != sel.pageRows || layers.empty()
         || layers.size() != bounds.size() || sel.pages.empty() || layers.size() > MAX_SPANS / sel.pages.size()) {
         return nullptr;
     }
+    auto &times = policy.times;
+    const auto start = times.Now();
     auto out = std::make_shared<Indexed>(domain);
     std::vector<size_t> local;
     std::vector<Slice> slices;
     slices.reserve(sel.pages.size() * layers.size());
-    if (!out->Snapshot(sel, layers, src.bytes, local, slices)) {
+    if (!out->Snapshot(sel, layers, src.bytes, local, slices, policy)) {
         return nullptr;
     }
+    const auto snapped = times.Now();
+    times.snapshot = snapped - start;
     std::shared_ptr<Selection> remote;
     if (!local.empty()) {
+        policy.gapBytes = 0;
         auto split = Split(sel, local);
         remote = std::move(split.first);
         for (size_t i = 0; i < local.size(); ++i) {
@@ -347,6 +357,7 @@ inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, co
     }
     std::unordered_set<Scope *> scopes;
     std::unordered_map<std::string_view, size_t> parents;
+    parents.reserve(out->grants.size());
     std::vector<size_t> ids;
     ids.reserve(out->grants.size());
     std::vector<uint64_t> lengths;
@@ -370,10 +381,13 @@ inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, co
         }
     }
     const auto &selected = remote ? *remote : sel;
-    out->plan = Build(selected, lengths, slices, src, dst, bounds);
+    const auto deduped = times.Now();
+    times.dedup = deduped - snapped;
+    out->plan = Build(selected, lengths, slices, src, dst, bounds, policy);
     if (!out->plan) {
         return nullptr;
     }
+    out->plan->times.build = times.Now() - deduped;
     out->plan->keys = std::move(keys);
     out->pages = slices.size();
     out->count = selected.items.size();
