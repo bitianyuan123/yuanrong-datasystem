@@ -222,6 +222,15 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     `DS_NATIVE_READ_TRACE=1` reports every successful batch and counts 584-byte plan pieces,
     absolute source alignment (64 and 1024 bytes) and 64 KiB boundary crossings. Compacted or
     longer runs are excluded. Scatter packing may reduce hardware WR count further.
+  - DS_NATIVE_READ_JFC_SHARDS=K selects 1 (default) to 8 send completion queues per context.
+    K > 1 requires polling, non-bonded devices, at least K send lanes and DS_URMA_POLL_SPIN=0 or 2.
+    The send pool assigns new Jetties round-robin across K queues.
+    Receives stay on shard zero. One poller per JFC owns its completion buffers and statistics.
+    List distinct DS_URMA_POLL_CPUS in shard * rails + rail order, separate from issuers.
+    Spin mode 2 kicks only the target READ poller. Inspect URMA_POLL_CONFIG and URMA_POLL_TOTAL
+    per rail/shard with DS_URMA_POLL_STATS=1. Disable stats for paired timing.
+    DS_NATIVE_READ_CQE_RUNS=1 batches verified contiguous successes in software. It defaults
+    to 0 and never infers success from an ordered tail. Keep one hardware status per WR.
   - DS_NATIVE_READ_SQ_PIPELINE=1 supports independent send, drain and ready-first refill
     on a single rail or with DS_NATIVE_READ_RAIL_PARALLEL=1 across all active contexts.
     Use fixed JETTIES per rail, at least one SUBMITTER per participating rail (two in total),

@@ -890,6 +890,11 @@ public:
 
     Status ModifyToError();
 
+    size_t CompletionShard() const
+    {
+        return completionShard_;
+    }
+
     uint32_t GetJettyId() const
     {
         return jettyId_;
@@ -907,6 +912,7 @@ private:
     // Provider deletion clears raw_, but a wrapper can remain referenced by a timeout lease or
     // pending-delete work. Keep its immutable provider-assigned identity separate from the handle.
     const uint32_t jettyId_;
+    size_t completionShard_ = 0;
     urma_jetty_t *raw_ = nullptr;
     std::shared_ptr<UrmaJfr> sharedJfr_;
     UrmaResource *resource_ = nullptr;
@@ -1242,6 +1248,21 @@ public:
      */
     urma_jfc_t *GetJfc() const;
 
+    size_t CompletionShards() const
+    {
+        return 1 + sendJfcs_.size();
+    }
+
+    urma_jfc_t *SendJfc(size_t shard) const
+    {
+        return shard ? sendJfcs_[shard - 1]->Raw() : GetJfc();
+    }
+
+    size_t NextSendShard()
+    {
+        return sendJfcs_.empty() ? 0 : nextSendShard_.fetch_add(1, std::memory_order_relaxed) % CompletionShards();
+    }
+
     /**
      * @brief Get the resource token used for segment and JFR protection.
      * @return Reference to the Urma token.
@@ -1517,6 +1538,8 @@ private:
     std::unique_ptr<UrmaJfce> jfce_;
     bool eventModeEnabled_ = false;
     std::unique_ptr<UrmaJfc> jfc_;
+    std::vector<std::unique_ptr<UrmaJfc>> sendJfcs_;
+    std::atomic<uint32_t> nextSendShard_{ 0 };
     std::unique_ptr<ThreadPool> deleteJettyThread_;
     std::mutex pendingDeleteMutex_;
     // jetty id to pending delete jetty object with trace context

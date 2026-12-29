@@ -44,6 +44,24 @@ inline bool Option(const char *value, uint32_t limit, uint32_t &out)
     return true;
 }
 
+struct CompletionLayout {
+    static constexpr uint32_t MAX_SHARDS = 8;
+    static constexpr uint32_t MAX_POLLERS = 4 * MAX_SHARDS;
+    uint32_t shards = 1;
+
+    bool Configure(const char *value, bool bond, bool event, size_t lanes)
+    {
+        shards = 1;
+        return Option(value, MAX_SHARDS, shards) && shards
+               && (shards == 1 || (!bond && !event && shards <= lanes));
+    }
+
+    size_t Shard(size_t lane) const
+    {
+        return lane % shards;
+    }
+};
+
 struct PollOptions {
     static constexpr uint32_t MAX_BATCH = 64;
     uint32_t spin = 0;
@@ -54,9 +72,10 @@ struct PollOptions {
     uint32_t balance = 0;
     uint32_t minPorts = 0;
     uint32_t ordered = 0;
+    uint32_t runs = 0;
     int cpu = -1;
 
-    bool Configure(bool bond, bool event, size_t rail, size_t rails)
+    bool Configure(bool bond, bool event, size_t rail, size_t rails, size_t shard = 0)
     {
         *this = {};
         uint32_t tail = 0;
@@ -69,12 +88,17 @@ struct PollOptions {
             || !Option(std::getenv("DS_URMA_REQUIRE_BALANCE"), 1, balance)
             || !Option(std::getenv("DS_URMA_MIN_ACTIVE_PORTS"), 20, minPorts)
             || !Option(std::getenv("DS_NATIVE_READ_ORDERED"), 1, ordered)
+            || !Option(std::getenv("DS_NATIVE_READ_CQE_RUNS"), 1, runs)
             || (spin && event) || (event && batch) || (minPorts && !balance)
             || (balance && !bond) || (ordered && bond) || (std::getenv("DS_URMA_BALANCE_LEVEL") && !balance)) {
             return false;
         }
         const auto *cpus = std::getenv("DS_URMA_POLL_CPUS");
-        return !cpus || ChooseCpu(cpus, rail, rails);
+        CompletionLayout layout;
+        return layout.Configure(std::getenv("DS_NATIVE_READ_JFC_SHARDS"), bond, event, CompletionLayout::MAX_SHARDS)
+               && !(layout.shards > 1 && spin == 1) && shard < layout.shards && rail < rails
+               && rails <= CompletionLayout::MAX_POLLERS / layout.shards
+               && (!cpus || ChooseCpu(cpus, shard * rails + rail, rails * layout.shards));
     }
 
     static bool Strict()
@@ -186,6 +210,9 @@ struct PollStats {
     uint64_t kicks = 0;
     uint64_t restNs = 0;
     uint64_t errors = 0;
+    uint64_t runCqes = 0;
+    uint64_t activePollNs = 0;
+    uint64_t dispatchNs = 0;
 };
 
 class PollControl {

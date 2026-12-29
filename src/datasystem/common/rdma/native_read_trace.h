@@ -52,7 +52,7 @@ struct PollTiming {
     uint64_t end = 0;
 };
 
-// The single rail poller writes completion fields before publishing the final event.
+// The one poller for this chain's send JFC writes completion fields before publishing the final event.
 // The posting thread reads them only after a successful drain of every WR in this chain.
 struct ChainTrace {
     explicit ChainTrace(size_t count) : pending(count) {}
@@ -90,6 +90,7 @@ struct ChainTrace {
     uint64_t firstCqe = 0;
     uint64_t pollDelta = 0;
     uint64_t notify = 0;
+    uint32_t shard = 0;
     uint64_t postBegin = 0;
     uint64_t postEnd = 0;
     uint64_t laneAcquire = 0;
@@ -138,9 +139,11 @@ struct TraceWindows {
 struct QueueSample {
     uint64_t begin, end, poll, returned, lo, hi;
     uint32_t jetty, rail, wrs;
+    uint32_t shard = 0;
 };
 
 struct QueueSummary {
+    uint32_t shard = 0;
     uint64_t posts = 0, wrs = 0, held = 0, low = 0, high = 0;
     uint64_t gaps = 0, gapNs = 0, maxGap = 0, first = 0, last = 0, window = 0;
 
@@ -148,6 +151,7 @@ struct QueueSummary {
     {
         if (!posts) {
             first = s.begin;
+            shard = s.shard;
         } else if (s.begin > last) {
             ++gaps;
             gapNs += s.begin - last;
@@ -175,7 +179,7 @@ struct QueueCapture {
         const auto upper = c.pollDelta + (c.firstCqe - c.postBegin) * count;
         const auto cost = (c.postEnd - c.postBegin) * count;
         samples.push_back({ c.postBegin, c.postEnd, c.poll.end, returned, upper - std::min(upper, cost), upper,
-                            id, rail, count });
+                            id, rail, count, c.shard });
     }
 
     template <class Report>

@@ -1434,6 +1434,118 @@ TEST(NativeReadPlan, WidePostsPreservePayloadWithoutExceedingBudget)
     }
 }
 
+TEST(NativeReadPlan, JfcLayoutGuardsAndFanout)
+{
+    CompletionLayout layout;
+    ASSERT_TRUE(layout.Configure(nullptr, true, true, 0));
+    EXPECT_EQ(layout.shards, 1U);
+    EXPECT_FALSE(layout.Configure("0", false, false, 8));
+    EXPECT_FALSE(layout.Configure("9", false, false, 8));
+    EXPECT_FALSE(layout.Configure("2", true, false, 2));
+    EXPECT_FALSE(layout.Configure("2", false, true, 2));
+    EXPECT_FALSE(layout.Configure("4", false, false, 2));
+    for (uint32_t n = 1; n <= 8; ++n) {
+        ASSERT_TRUE(layout.Configure(std::to_string(n).c_str(), false, false, 8));
+        for (uint32_t i = 0; i < 8; ++i) {
+            EXPECT_EQ(layout.Shard(i), i % n);
+        }
+    }
+}
+
+TEST(NativeReadPlan, CompletionRunRequiresEveryIdBeforePublication)
+{
+    Routes routes;
+    auto owner = std::make_shared<int>(1);
+    auto group = std::make_shared<RouteGroup>(128);
+    auto trace = std::make_shared<ChainTrace>(128);
+    const uint64_t first = 2 * ROUTE_WIDTH;
+    ASSERT_EQ(routes.Insert(first, 128, owner, group, trace, 7, ReadBytes), Registration::REGISTERED);
+    std::array<uint64_t, 128> keys;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        keys[i] = first + i;
+    }
+    std::unordered_set<uint64_t> legacy;
+    auto run = [&](size_t start, size_t n) {
+        return routes.DispatchRun(keys.data() + start, n, PollTiming{ 1, 2 }, legacy);
+    };
+    EXPECT_FALSE(run(127, 1));
+    keys[45] = keys[44];
+    EXPECT_FALSE(run(0, 128));
+    keys[45] = first + 45;
+    std::swap(keys[13], keys[14]);
+    EXPECT_FALSE(run(0, 128));
+    std::swap(keys[13], keys[14]);
+    EXPECT_EQ(trace->pending, 128U);
+    EXPECT_TRUE(run(33, 64));
+    EXPECT_TRUE(run(33, 64));
+    EXPECT_TRUE(run(97, 31));
+    EXPECT_EQ(trace->pending, 33U);
+    EXPECT_FALSE(group->Ready());
+    EXPECT_TRUE(run(0, 33));
+    EXPECT_TRUE(group->Ready());
+    EXPECT_EQ(trace->pending, 0U);
+    EXPECT_TRUE(legacy.empty());
+    EXPECT_TRUE(routes.EraseChain(first, 128));
+    EXPECT_TRUE(run(0, 128));
+    EXPECT_EQ(legacy.size(), 128U);
+}
+
+TEST(NativeReadPlan, CompletionShardsPollConcurrentlyAndIsolateErrors)
+{
+    struct Signal {
+        explicit Signal(int) {}
+        void NotifyAll() {}
+        Result WaitFor(std::chrono::milliseconds) { return { false }; }
+    };
+    using G = CompletionGroup<Signal>;
+    using Table = ReadRoutes<RouteEvent, int, G, ChainTrace>;
+    Table routes;
+    auto owner = std::make_shared<int>(1);
+    std::vector<std::future<bool>> jobs;
+    for (size_t i = 0; i < 8; ++i) {
+        jobs.emplace_back(std::async(std::launch::async, [&, i] {
+            std::array<uint64_t, 128> keys;
+            std::unordered_set<uint64_t> legacy;
+            for (size_t epoch = 0; epoch < 16; ++epoch) {
+                const auto first = epoch * Table::CAPACITY * ROUTE_WIDTH + i * keys.size();
+                for (size_t j = 0; j < keys.size(); ++j) {
+                    keys[j] = first + j;
+                }
+                auto group = std::make_shared<G>(keys.size());
+                if (routes.Insert(first, keys.size(), owner, group, nullptr, 7, ReadBytes)
+                    != Table::Registration::REGISTERED) {
+                    return false;
+                }
+                const bool failure = i == epoch % 8;
+                if (!routes.DispatchRun(keys.data() + 64, 64, PollTiming{}, legacy) || group->Ready()) {
+                    return false;
+                }
+                if (failure) {
+                    routes.DispatchBatch(keys.data(), 64, PollTiming{}, legacy, true);
+                    if (legacy.size() != 64 || group->Ready()) {
+                        return false;
+                    }
+                    for (auto id : legacy) {
+                        group->Complete(id - first, id == first);
+                    }
+                    legacy.clear();
+                } else if (!routes.DispatchRun(keys.data(), 64, PollTiming{}, legacy)) {
+                    return false;
+                }
+                if (!group->Ready() || group->Success(keys.size(), 0) == failure
+                    || !routes.EraseChain(first, keys.size())) {
+                    return false;
+                }
+            }
+            return true;
+        }));
+    }
+    for (auto &job : jobs) {
+        EXPECT_TRUE(job.get());
+    }
+    EXPECT_EQ(routes.Size(), 0U);
+}
+
 TEST(NativeReadPlan, WideRouteUsesOneWaiterAndEveryDistinctCqe)
 {
     Routes routes;

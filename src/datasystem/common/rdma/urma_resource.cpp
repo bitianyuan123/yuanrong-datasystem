@@ -120,19 +120,21 @@ struct RetainedUrmaProviderDependencies {
     std::unique_ptr<UrmaContext> context;
     std::unique_ptr<UrmaJfce> jfce;
     std::unique_ptr<UrmaJfc> jfc;
+    std::vector<std::unique_ptr<UrmaJfc>> sendJfcs;
 };
 
 // A live Jetty/JFR makes provider deletion of the shared JFC unsafe. Retain the complete
 // dependency closure so neither a later UrmaResource destructor nor liburma unloading can
 // partially tear it down. NoDestructor leaves final reclamation to process/kernel exit.
 void RetainUrmaProviderDependenciesUntilProcessExit(std::unique_ptr<UrmaContext> context,
-                                                    std::unique_ptr<UrmaJfce> jfce, std::unique_ptr<UrmaJfc> jfc)
+                                                    std::unique_ptr<UrmaJfce> jfce, std::unique_ptr<UrmaJfc> jfc,
+                                                    std::vector<std::unique_ptr<UrmaJfc>> sendJfcs)
 {
     static NoDestructor<std::mutex> retainedMutex;
     static NoDestructor<std::vector<RetainedUrmaProviderDependencies>> retainedDependencies;
     std::lock_guard<std::mutex> lock(*retainedMutex);
     retainedDependencies->emplace_back(
-        RetainedUrmaProviderDependencies{ std::move(context), std::move(jfce), std::move(jfc) });
+        RetainedUrmaProviderDependencies{ std::move(context), std::move(jfce), std::move(jfc), std::move(sendJfcs) });
 }
 
 Status BuildRemoteJetty(const UrmaJfrInfo &info, urma_rjetty_t &remoteJetty)
@@ -477,7 +479,8 @@ Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::share
     jfsConfig.max_inline_data = 0;
     jfsConfig.rnr_retry = URMA_TYPICAL_RNR_RETRY;
     jfsConfig.err_timeout = 0;
-    jfsConfig.jfc = resource.GetJfc();
+    const auto shard = isSendJetty ? resource.NextSendShard() : 0;
+    jfsConfig.jfc = resource.SendJfc(shard);
     jfsConfig.user_ctx = 0;
     jfsConfig.flag.value = 0;
     jfsConfig.flag.bs.multi_path = 1;
@@ -496,6 +499,14 @@ Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::share
                                                       "suggest: %s",
                                                       errno, URMA_ERROR_SUGGEST));
     jetty = std::make_shared<UrmaJetty>(raw, sharedJfr, &resource, jettyType);
+    jetty->completionShard_ = shard;
+    if (resource.CompletionShards() > 1 && isSendJetty) {
+#ifndef USE_URMA_MOCK
+        CHECK_FAIL_RETURN_STATUS(raw->jetty_cfg.jfs_cfg.jfc == jfsConfig.jfc, K_URMA_ERROR,
+                                 "Provider changed the send completion queue");
+#endif
+        LOG(INFO) << "[URMA_SEND_JFC] jetty=" << jetty->GetJettyId() << " shard=" << shard;
+    }
     VLOG(1) << "urma create jetty id " << jetty->GetJettyId() << " success. jetty count: " << counter_.load();
     return Status::OK();
 }
@@ -1142,6 +1153,21 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
     eventModeEnabled_ = FLAGS_urma_event_mode;
     RETURN_IF_NOT_OK(UrmaJfc::Create(context_->Raw(), urmaDeviceAttribute_, jfc_,
                                      eventModeEnabled_ ? jfce_->Raw() : nullptr));
+    urma_read::CompletionLayout layout;
+    CHECK_FAIL_RETURN_STATUS(layout.Configure(std::getenv("DS_NATIVE_READ_JFC_SHARDS"), isBonding_,
+                                               eventModeEnabled_, GetEffectiveSendLaneCountPerPeer()),
+                             K_INVALID, "Invalid JFC shard count or unsupported event/bond configuration");
+    std::vector<std::unique_ptr<UrmaJfc>> queues;
+    for (size_t shard = 1; shard < layout.shards; ++shard) {
+        std::unique_ptr<UrmaJfc> next;
+        RETURN_IF_NOT_OK(UrmaJfc::Create(context_->Raw(), urmaDeviceAttribute_, next));
+#ifndef USE_URMA_MOCK
+        CHECK_FAIL_RETURN_STATUS(next->Raw()->jfc_cfg.depth >= jfc_->Raw()->jfc_cfg.depth, K_URMA_ERROR,
+                                 "Insufficient send JFC depth");
+#endif
+        queues.emplace_back(std::move(next));
+    }
+    sendJfcs_ = std::move(queues);
     if (eventModeEnabled_) {
         RETURN_IF_NOT_OK(jfc_->Rearm());
     }
@@ -1309,7 +1335,8 @@ void UrmaResource::Clear()
     isBonding_ = false;
     jettyPriority_ = 0;
     if (unsafeJettyCount != 0) {
-        RetainUrmaProviderDependenciesUntilProcessExit(std::move(context_), std::move(jfce_), std::move(jfc_));
+        RetainUrmaProviderDependenciesUntilProcessExit(std::move(context_), std::move(jfce_), std::move(jfc_),
+                                                       std::move(sendJfcs_));
         providerCleanupDeferred_.store(true, std::memory_order_release);
         if (packedSecondary_) {
             secondaryCleanupDeferred_.store(true, std::memory_order_release);
@@ -1319,6 +1346,7 @@ void UrmaResource::Clear()
                         "cleanup and liburma unloading to process exit";
         return;
     }
+    sendJfcs_.clear();
     jfc_.reset();
     jfce_.reset();
     context_.reset();
