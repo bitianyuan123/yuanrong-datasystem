@@ -20,6 +20,7 @@
 #include "datasystem/common/rdma/urma_manager.h"
 #include "datasystem/common/rdma/native_read_wr.h"
 #include "datasystem/common/shared_memory/mmap/explicit_huge_page.h"
+#include "datasystem/common/shared_memory/mmap/transport_page_audit.h"
 
 #include <sys/mman.h>
 #include <ub/umdk/urma/urma_opcode.h>
@@ -474,17 +475,31 @@ Status UrmaManager::InitMemoryBufferPool()
         memory::ExplicitHugePage page;
         CHECK_FAIL_RETURN_STATUS(
             memory::ExplicitHugePage::Parse(std::getenv("DS_URMA_CLIENT_HUGEPAGE_MB"), maxSize, false, page),
-            K_INVALID, "Explicit Client HugeTLB requires 2 or 1024 MiB, supported headers and an aligned pool");
+            K_INVALID, "Explicit Client HugeTLB requires 2/32/512/1024 MiB, supported headers and an aligned pool");
+        memory::TransparentPageAdvice thp;
+        CHECK_FAIL_RETURN_STATUS(
+            memory::TransparentPageAdvice::Parse(std::getenv("DS_URMA_CLIENT_THP"), page.bytes != 0, thp),
+            K_INVALID, "DS_URMA_CLIENT_THP requires on/off and a non-HugeTLB pool");
         memoryBuffer_ = mmap(nullptr, maxSize, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS | page.mapFlags, -1, 0);
         if (page.bytes && memoryBuffer_ != MAP_FAILED) {
             LOG(INFO) << "[URMA_HUGETLB] Client pool bytes=" << maxSize << " page_bytes=" << page.bytes;
         }
-        *ptr = memoryBuffer_;
         if (memoryBuffer_ == MAP_FAILED) {
+            memoryBuffer_ = nullptr;
             RETURN_STATUS(K_OUT_OF_MEMORY, "Failed to allocate memory buffer pool for client");
         }
-        RETURN_IF_NOT_OK(RegisterSegment(reinterpret_cast<uint64_t>(*ptr), maxSize));
+        int err = thp.Apply(memoryBuffer_, maxSize);
+        if (err != 0) {
+            (void)munmap(memoryBuffer_, maxSize);
+            memoryBuffer_ = nullptr;
+            RETURN_STATUS(K_RUNTIME_ERROR, "Client THP advice failed, errno=" + std::to_string(err));
+        }
+        RETURN_IF_NOT_OK(RegisterSegment(reinterpret_cast<uint64_t>(memoryBuffer_), maxSize));
+        if (memory::TransportPageAudit::Enabled()) {
+            LOG(INFO) << memory::TransportPageAudit::Describe("client", memoryBuffer_, maxSize);
+        }
+        *ptr = memoryBuffer_;
         return Status::OK();
     };
     auto hostdestroyFunc = [](void *ptr, size_t destroySize) -> Status {

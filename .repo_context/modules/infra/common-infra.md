@@ -94,6 +94,18 @@ Detailed follow-up docs now exist for:
 
 ## Transport And Memory Notes
 
+- Worker memfd arenas and the Client's pre-registered URMA pool can independently request HugeTLB
+  (2/32/512/1024 MiB via `DS_URMA_WORKER_HUGEPAGE_MB` or `DS_URMA_CLIENT_HUGEPAGE_MB`). The Worker also requires
+  `enable_huge_tlb=true`. Pools must be page-aligned in length. Only use sizes supported by the host kernel.
+- For ordinary mappings use `DS_URMA_WORKER_THP` or `DS_URMA_CLIENT_THP` (`on` or `off`) to apply explicit advice
+  before first touch. Leave both unset to preserve previous behavior. Worker comparisons should keep
+  `enable_thp=true` on both arms because `worker/data_worker.cpp::DisableTHP` can disable THP process-wide.
+  Explicit advice rejects HugeTLB and syscall failures. A successful hint does not guarantee promotion.
+  Opt-in `DS_URMA_PAGE_AUDIT=1` summarizes the exact host VMA at registration without addresses. It does not
+  determine device translation granularity. See `common/shared_memory/mmap/explicit_huge_page.h`,
+  `transport_page_audit.h`, `mem_mmap.cpp`, `common/rdma/urma_manager.cpp`, and
+  `tests/ut/common/shared_memory/mmap/transport_page_test.cpp`.
+
 - Verified:
   - `rpc` contains both generation tooling and the main ZMQ transport implementation.
   - selected ZMQ, message-queue, and URMA IO threads can be deprioritized together via `io_thread_nice`, which
@@ -103,7 +115,7 @@ Detailed follow-up docs now exist for:
     numa affinity is enabled it also records per-allocation NUMA ownership. Shared-memory pre-touch distribution is
     controlled by `shared_memory_distribution_policy` with values `none`, `interleave_all_numa`,
     `interleave_affinity_numa`; for interleave policies the implementation performs 1GB chunk round-robin across
-    selected NUMA nodes, applies `SYS_mbind` with `MPOL_BIND` per chunk, and then page-touches each chunk. The
+    selected NUMA nodes, applies `SYS_mbind` with `MPOL_PREFERRED` per chunk, and then page-touches each chunk. The
     distribution policy takes effect when `enable_urma=true` and
     `urma_register_whole_arena=true`. For `MemMmap`, `enable_huge_tlb=true` still selects explicit hugetlb mappings,
     while `enable_thp=true` leaves the process THP setting enabled and additionally applies `madvise(...,

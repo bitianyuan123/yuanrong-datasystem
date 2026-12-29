@@ -54,6 +54,7 @@ Status BaseMmap::SetupFileMapping(size_t size, int flags, bool isSeal)
     pointer_ = mmap(nullptr, size, PROT_READ | PROT_WRITE, flags, fd_, 0);
     if (pointer_ == MAP_FAILED) {
         RETRY_ON_EINTR(close(fd_));
+        fd_ = -1;
         pointer_ = nullptr;
         RETURN_STATUS(StatusCode::K_RUNTIME_ERROR, FormatString("failed to mmap shared %s: %s", type_, StrErr(errno)));
     }
