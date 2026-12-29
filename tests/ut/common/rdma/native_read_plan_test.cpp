@@ -13,10 +13,12 @@
 
 #include <gtest/gtest.h>
 #include <future>
+#include <sstream>
 #include "datasystem/common/rdma/native_poll.h"
 #include <thread>
 #include <unordered_set>
 #include "datasystem/common/rdma/native_read_plan.h"
+#include "datasystem/common/rdma/native_read_scope.h"
 #include "datasystem/common/rdma/native_read_pipeline.h"
 #include "datasystem/common/rdma/native_read_wr.h"
 #if __has_include(<ub/umdk/urma/urma_types.h>) && !defined(USE_URMA_MOCK)
@@ -484,6 +486,55 @@ TEST(NativeReadPlan, SqPipelineCancelsUnissuedSlicesAndDrainsPartialPosts)
     }
     plan.fanout = 2;
     EXPECT_EQ(PipelineConfig::Select(plan, 13).posters, 0u);
+}
+
+TEST(NativeReadPlan, ScopeCountsParallelWallTimeOnceAndExcludesNestedProviderFromOverlap)
+{
+    QueueCapture capture;
+    capture.samples.push_back({ 35, 50, 44, 65, 0, 0, 1, 0, 1, 0, { 15, 25, 35, { 36, 46 }, 50, 0, 0 } });
+    capture.samples.push_back({ 30, 50, 52, 75, 0, 0, 2, 0, 2, 1, { 10, 20, 30, { 35, 45 }, 55, 60, 70 } });
+    ReadScope s{ 1, 2, 4, 6, 8, 90 };
+    ASSERT_TRUE(s.Measure(capture));
+    EXPECT_EQ(s.elapsed[ReadScope::PREPARE], 15u);
+    EXPECT_EQ(s.elapsed[ReadScope::EVENT], 15u);
+    EXPECT_EQ(s.elapsed[ReadScope::POST], 20u);
+    EXPECT_EQ(s.elapsed[ReadScope::PROVIDER], 11u);
+    EXPECT_EQ(s.elapsed[ReadScope::WAIT], 15u);
+    EXPECT_EQ(s.elapsed[ReadScope::REAP], 10u);
+    EXPECT_EQ(s.busy, 60u);
+    EXPECT_EQ(s.overlap, 45u);
+    std::ostringstream text;
+    text << s;
+    EXPECT_NE(text.str().find(" pre_post_ns=22 submit_span_ns=20 cq_drain_ns=2 return_ns=23 finish_ns=15 queue_ns=45"),
+              std::string::npos);
+    EXPECT_FALSE(s.Measure(capture));
+}
+
+TEST(NativeReadPlan, ScopeHandlesEarlyCompletionAndRejectsMissingOrUnorderedSpans)
+{
+    QueueCapture capture;
+    ChainTrace chain(1);
+    chain.scope = { 10, 20, 30, { 36, 46 }, 50, 0, 0 };
+    chain.postBegin = 35;
+    chain.postEnd = 50;
+    chain.Complete(0, { 40, 44 });
+    capture.Record(chain, 65, 0, 1, 1);
+    ReadScope s{ 1, 2, 4, 6, 8, 90 };
+    auto good = s;
+    ASSERT_TRUE(good.Measure(capture));
+    EXPECT_EQ(good.overlap, 0u);
+    EXPECT_EQ(good.elapsed[ReadScope::WAIT], 15u);
+    std::ostringstream text;
+    text << good;
+    EXPECT_NE(text.str().find(" cq_drain_ns=0 return_ns=15 "), std::string::npos);
+    for (auto damaged : std::vector<ChainScope>{ {}, { 10, 22, 20, { 36, 46 }, 50 },
+                                               { 10, 20, 30, { 36, 51 }, 50 }, { 10, 20, 30, { 36, 46 }, 49 },
+                                               { 10, 20, 30, { 36, 46 }, 50, 55, 66 } }) {
+        auto broken = s;
+        capture.samples.front().scope = damaged;
+        EXPECT_FALSE(broken.Measure(capture));
+    }
+    EXPECT_FALSE(s.Measure(QueueCapture{}));
 }
 
 TEST(NativeReadPlan, SqCaptureSeparatesFinalCqeFromReapAndIgnoresDuplicateCqes)

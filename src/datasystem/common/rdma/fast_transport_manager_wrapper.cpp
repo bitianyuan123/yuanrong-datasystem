@@ -27,6 +27,7 @@
 
 #ifdef USE_URMA
 #include <sstream>
+#include "datasystem/common/rdma/native_read_scope.h"
 #include "datasystem/common/rdma/native_read_submit.h"
 #endif
 
@@ -215,6 +216,11 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
 {
     stats = {};
 #ifdef USE_URMA
+    static const auto scopeEnabled = GetUint32FromEnv("DS_NATIVE_READ_SCOPE", 0);
+    std::optional<urma_read::ReadScope> scope;
+    if (scopeEnabled) {
+        scope.emplace().begin = urma_read::TraceNowNs();
+    }
     CHECK_FAIL_RETURN_STATUS(IsUrmaEnabled(), K_NOT_SUPPORTED, "Native READ requires URMA");
     CHECK_FAIL_RETURN_STATUS(!spans.empty() && remainingMs && localBase && localSize <= UINT64_MAX - localBase
                                  && destination >= localBase && destination - localBase < localSize
@@ -292,6 +298,9 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     endpoint.trace = UrmaManager::TraceNativeReads();
     static const auto minPieces = GetUint32FromEnv("DS_NATIVE_READ_SQ_MIN_PIECES", 0);
     static const auto queueStats = GetUint32FromEnv("DS_NATIVE_READ_QUEUE_STATS", 0);
+    CHECK_FAIL_RETURN_STATUS(scopeEnabled <= 1 && (!scopeEnabled || queueStats), K_INVALID,
+                             "READ timing requires DS_NATIVE_READ_QUEUE_STATS=1");
+    endpoint.scope = scopeEnabled != 0;
     CHECK_FAIL_RETURN_STATUS(queueStats <= 1 && (!queueStats || endpoint.trace), K_INVALID,
                              "READ queue statistics require DS_NATIVE_READ_TRACE=1");
     CHECK_FAIL_RETURN_STATUS(pipeline <= 1 && (!pipeline || (minPieces <= urma_read::MAX_WR
@@ -313,6 +322,9 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                              "DS_NATIVE_READ_CHAIN must be in [1,128]");
     static urma_read::RailCursor nextRail;
     urma_read::ReadPressure pressure(adaptive || (jetties > 1 && jettyAuto));
+    if (scope) {
+        scope->plan = urma_read::TraceNowNs();
+    }
     urma_read::Plan plan;
     CHECK_FAIL_RETURN_STATUS(urma_read::Build(spans, destination, capacity, static_cast<uint32_t>(limit), count,
                                                nextRail.Next(count), plan, threshold, adaptive ? pressure.Active() : 0,
@@ -346,6 +358,9 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
             }
         }
     }
+    if (scope) {
+        scope->validate = urma_read::TraceNowNs();
+    }
     std::optional<urma_read::IssuerQueue::Permit> permit;
     if (issuerLimit && plan.PieceCount() >= issuerMin) {
         static urma_read::IssuerQueue issuers(issuerLimit);
@@ -366,6 +381,9 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                 RETURN_IF_NOT_OK(manager.PackedRail(rail).CheckNativeReadSegments(endpoint, list, begin));
             }
         }
+    }
+    if (scope) {
+        scope->launch = urma_read::TraceNowNs();
     }
     auto postOne = [&](NativeReadStats &part, const std::function<int64_t()> &left, size_t rail,
                        const urma_read::Piece *pieces, size_t size, urma_read::Submitted &submitted) {
@@ -478,9 +496,15 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     auto launch = [&](size_t n, auto work) {
         dedicated = urma_read::LaunchPipelines(n, submitters, remainingMs(), work, team);
     };
+    if (scope) {
+        scope->run = urma_read::TraceNowNs();
+    }
     auto rc = independent ? urma_read::RunPipelines<Status>(plan, cfg, stats, launch, postOne, waitOne, +ready)
                           : urma_read::Execute<Status>(plan, stats, post, wait, chain, boundedDepth, refill != 0,
                                                        readyFirst ? +ready : nullptr, parallel);
+    if (scope) {
+        scope->report = urma_read::TraceNowNs();
+    }
     if (pinned && !dedicated) {
         LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_TEAM] dedicated=0 eligible=" << (team != nullptr)
                                << " posters=" << cfg.posters;
@@ -521,6 +545,14 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                           << " cqe_hi_wr_ns=" << q.high << " gap_ns=" << q.gapNs << " max_gap_ns=" << q.maxGap
                           << " gaps=" << q.gaps << " head_ns=" << head << " tail_ns=" << tail;
             });
+            if (scope) {
+                if (scope->Measure(capture)) {
+                    LOG(INFO) << "[URMA_NATIVE_READ_SCOPE] batch=" << batch << " wrs=" << stats.wrs
+                              << " posts=" << stats.posts << *scope;
+                } else {
+                    LOG(WARNING) << "[URMA_NATIVE_READ_SCOPE_INCOMPLETE] batch=" << batch;
+                }
+            }
         } else {
             LOG(WARNING) << "[URMA_NATIVE_READ_QUEUE_INCOMPLETE] batch=" << batch << " posts=" << stats.posts
                          << " samples=" << capture.samples.size();

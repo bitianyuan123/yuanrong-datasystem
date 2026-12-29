@@ -52,6 +52,16 @@ struct PollTiming {
     uint64_t end = 0;
 };
 
+struct ChainScope {
+    uint64_t prepareBegin = 0;
+    uint64_t eventBegin = 0;
+    uint64_t eventEnd = 0;
+    PollTiming provider;
+    uint64_t waitBegin = 0;
+    uint64_t reapBegin = 0;
+    uint64_t reapEnd = 0;
+};
+
 // The one poller for this chain's send JFC writes completion fields before publishing the final event.
 // The posting thread reads them only after a successful drain of every WR in this chain.
 struct ChainTrace {
@@ -87,6 +97,7 @@ struct ChainTrace {
     std::array<uint32_t, MAX_CHAIN_PARTS> completed{};
     uint64_t pending;
     PollTiming poll;
+    ChainScope scope;
     uint64_t firstCqe = 0;
     uint64_t pollDelta = 0;
     uint64_t notify = 0;
@@ -140,6 +151,7 @@ struct QueueSample {
     uint64_t begin, end, poll, returned, lo, hi;
     uint32_t jetty, rail, wrs;
     uint32_t shard = 0;
+    ChainScope scope{};
 };
 
 struct QueueSummary {
@@ -179,7 +191,7 @@ struct QueueCapture {
         const auto upper = c.pollDelta + (c.firstCqe - c.postBegin) * count;
         const auto cost = (c.postEnd - c.postBegin) * count;
         samples.push_back({ c.postBegin, c.postEnd, c.poll.end, returned, upper - std::min(upper, cost), upper,
-                            id, rail, count, c.shard });
+                            id, rail, count, c.shard, c.scope });
     }
 
     template <class Report>

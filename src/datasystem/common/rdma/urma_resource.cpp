@@ -354,6 +354,22 @@ Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::share
                   << " native_read_limit=" << limit;
     }
 #endif
+#ifndef USE_URMA_MOCK
+    static const bool auditJfs = urma_read::PollOptions::Enabled("DS_NATIVE_READ_JFS_AUDIT");
+    if (isSendJetty && auditJfs) {
+        const auto &actual = raw->jetty_cfg.jfs_cfg;
+        LOG(INFO) << "[URMA_NATIVE_READ_JFS] shard=" << shard << " jfs=" << actual.depth
+                  << " jfc=" << (actual.jfc ? actual.jfc->jfc_cfg.depth : 0)
+                  << " priority=" << static_cast<uint32_t>(actual.priority)
+                  << " max_sge=" << static_cast<uint32_t>(actual.max_sge)
+                  << " multi_path=" << static_cast<uint32_t>(actual.flag.bs.multi_path)
+                  << " lock_free=" << static_cast<uint32_t>(actual.flag.bs.lock_free)
+                  << " rm=" << static_cast<uint32_t>(actual.trans_mode == URMA_TM_RM)
+                  << " err_timeout=" << static_cast<uint32_t>(actual.err_timeout)
+                  << " ordered=" << static_cast<uint32_t>(actual.flag.bs.order_type)
+                  << " bound=" << static_cast<uint32_t>(actual.jfc && actual.jfc == jfsConfig.jfc);
+    }
+#endif
     LOG(INFO) << "urma create jetty id " << jetty->GetJettyId() << " success. jetty count: " << counter_.load();
     return Status::OK();
 }

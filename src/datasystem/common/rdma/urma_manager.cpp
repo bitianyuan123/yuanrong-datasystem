@@ -2087,7 +2087,10 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
         }
     }
     if (out.trace) {
-        out.trace->eventBuildNs = urma_read::TraceNowNs() - buildStart;
+        out.trace->scope.prepareBegin = prepareStart;
+        out.trace->scope.eventBegin = buildStart;
+        out.trace->scope.eventEnd = urma_read::TraceNowNs();
+        out.trace->eventBuildNs = out.trace->scope.eventEnd - buildStart;
         out.trace->eventBlocks = grouped;
         out.trace->eventEntries = (out.directEvents || out.compactEvents) ? 0 : created;
         out.trace->wrMetricSamples = nativeWrMetrics_ ? created : 0;
@@ -2108,7 +2111,14 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     }
 #endif
     scratch.BeforePost();
+    auto *provider = peer.scope && out.trace ? &out.trace->scope.provider : nullptr;
+    if (provider) {
+        provider->begin = urma_read::TraceNowNs();
+    }
     const auto code = ds_urma_post_jetty_send_wr(raw, work.wrs.data(), &bad);
+    if (provider) {
+        provider->end = urma_read::TraceNowNs();
+    }
     if (pollControl_.config.spin == 2) {
         Poller(jetty->CompletionShard()).doorbell.Kick();
     }
@@ -2128,6 +2138,9 @@ Status UrmaManager::WaitNativeReads(const urma_read::Submitted &submitted, const
     const auto start = submitted.trace ? urma_read::TraceNowNs() : 0;
     const bool drained = submitted.group && submitted.group->Success(submitted.count, remainingMs());
     const auto reap = submitted.trace ? urma_read::TraceNowNs() : 0;
+    if (submitted.trace) {
+        submitted.trace->scope.waitBegin = start;
+    }
     if (submitted.trace && submitted.group) {
         submitted.trace->groupWaitNs = reap - start;
     }
@@ -2142,7 +2155,9 @@ Status UrmaManager::WaitNativeReads(const urma_read::Submitted &submitted, const
             }
         }
         if (submitted.trace) {
-            submitted.trace->eventReapNs = urma_read::TraceNowNs() - reap;
+            submitted.trace->scope.reapBegin = reap;
+            submitted.trace->scope.reapEnd = urma_read::TraceNowNs();
+            submitted.trace->eventReapNs = submitted.trace->scope.reapEnd - reap;
         }
         submitted.credits->Release(submitted.count);
         completed += submitted.count;
