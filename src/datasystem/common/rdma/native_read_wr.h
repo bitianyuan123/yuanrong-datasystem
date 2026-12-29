@@ -125,16 +125,31 @@ struct ReadDescriptors {
     {
         bytes_ = 0;
         const size_t stride = planes ? 2 : 1;
-        if (numWr == count && fixedStride_ == stride && orderBits_ == orderBits) {
+        const bool same = prepared_ && fixedStride_ == stride && orderBits_ == orderBits
+                          && wrs[0].opcode == opcode;
+        if (same && numWr == count) {
             return true;
+        }
+        // Ordered tails carry placement/fence bits. Only plain chains can move the terminator alone.
+        if (!same || orderBits) {
+            prepared_ = 0;
+        } else if (numWr && numWr < Capacity) {
+            wrs[numWr - 1].next = &wrs[numWr];
         }
         numWr = count;
         fixedStride_ = static_cast<uint8_t>(stride);
         orderBits_ = orderBits;
-        std::fill_n(sources.begin(), count, Sge{});
-        std::fill_n(destinations.begin(), count * stride, Sge{});
-        std::fill_n(wrs.begin(), count, Wr{});
-        for (size_t i = 0; i < count; ++i) {
+        if (count <= prepared_) {
+            if (count) {
+                wrs[count - 1].next = nullptr;
+            }
+            return true;
+        }
+        const auto added = count - prepared_;
+        std::fill_n(sources.begin() + prepared_, added, Sge{});
+        std::fill_n(destinations.begin() + prepared_ * stride, added * stride, Sge{});
+        std::fill_n(wrs.begin() + prepared_, added, Wr{});
+        for (size_t i = prepared_; i < count; ++i) {
             auto &wr = wrs[i];
             wr.opcode = opcode;
             wr.flag.bs.complete_enable = 1;
@@ -144,6 +159,7 @@ struct ReadDescriptors {
             wr.rw.dst.num_sge = static_cast<uint32_t>(stride);
             wr.next = i + 1 == count ? nullptr : &wrs[i + 1];
         }
+        prepared_ = count;
         return false;
     }
 
@@ -180,6 +196,7 @@ struct ReadDescriptors {
     }
 
 private:
+    size_t prepared_ = 0;
     uint64_t bytes_ = 0;
     uint8_t fixedStride_ = 0;
     uint32_t orderBits_ = 0;

@@ -482,7 +482,8 @@ inline size_t FlatParents(const std::vector<std::shared_ptr<Grant>> &grants, std
             ++scopeCount;
         }
         auto &id = parents.Find(g->keyHash, [&](size_t j) {
-            return (borrowed ? (*borrowed)[j]->key : keys[j]) == g->key;
+            return borrowed ? (*borrowed)[j]->keyHash == g->keyHash && (*borrowed)[j]->key == g->key
+                            : keys[j] == g->key;
         });
         if (!id) {
             if (borrowed) {

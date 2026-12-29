@@ -85,12 +85,19 @@ TEST(NativeRows, SessionIndexChecksCollisionsAndDropsBeforeRebind)
     EXPECT_EQ(*first[1], 73U);
     EXPECT_EQ(hits, 0U);
     bindings.rehash(1000);
+    auto collision = index.Resolve(bindings, names, hits);
+    ASSERT_EQ(collision, first);
+    EXPECT_EQ(hits, 2U);
     const ParentNames single{ names.back() };
     auto same = index.Resolve(bindings, single, hits);
     ASSERT_EQ(same.size(), 1U);
     EXPECT_EQ(hits, 1U);
     index.Invalidate(b);
     bindings.erase(b);
+    auto survivor = index.Resolve(bindings, ParentNames{ names.front() }, hits);
+    ASSERT_EQ(survivor.size(), 1U);
+    EXPECT_EQ(*survivor.front(), 71U);
+    EXPECT_EQ(hits, 0U);
     EXPECT_TRUE(index.Resolve(bindings, single, hits).empty());
     bindings.emplace(b, 79);
     auto next = index.Resolve(bindings, single, hits);
@@ -314,6 +321,50 @@ TEST(NativeRows, JoinedSortPreservesFullOrderAndRejectsUnsupportedShapes)
     CheckJoinedSort<584>();
     CheckJoinedSort<640>();
     CheckJoinedSort<1024>();
+}
+
+TEST(NativeRows, LinearBucketOrderPreservesSparseParentsRepeatedRowsAndPadding)
+{
+    constexpr size_t keys = 5000;
+    constexpr size_t count = keys + 2048;
+    std::vector<Row> rows;
+    for (int64_t n = 0; n < static_cast<int64_t>(count); ++n) {
+        const int64_t key = n % keys;
+        const int64_t row = n >= static_cast<int64_t>(keys) && n % 2 ? 13 : 56;
+        rows.push_back({ 0, key * 64 + row, n });
+    }
+    auto selection = Select(rows, 64, count);
+    for (const uint64_t width : { 584U, 656U, 704U }) {
+        const Layout src{ 64, width * 64, { { 0, width, width } } };
+        const Layout dst{ 16, width * 16 + 128, { { 0, width, width } } };
+        const std::vector<uint64_t> bounds{ count / 16 * dst.bytes + count % 16 * width };
+        std::vector<uint64_t> lengths(keys, src.bytes * 64);
+        std::vector<Slice> slices;
+        for (const auto &page : selection->pages) {
+            slices.push_back({ std::get<1>(page), 63 * src.bytes });
+        }
+        for (bool tooLarge : { false, true }) {
+            if (tooLarge) {
+                lengths.back() += src.bytes;
+                slices.back()[1] += src.bytes;
+            }
+            const auto plan = Build(*selection, lengths, slices, src, dst, bounds);
+            const auto wide = BuildSorted<Piece>(*selection, lengths, slices, src, dst, bounds);
+            ASSERT_TRUE(plan && wide);
+            const bool fast = plan->linearPlan && RowSortEnabled() && RadixSortEnabled() && !tooLarge && width != 704;
+            EXPECT_EQ(plan->rowSortStride, fast ? width : 0);
+            EXPECT_EQ(plan->spans, wide->spans);
+            EXPECT_EQ(plan->sizes, wide->sizes);
+            EXPECT_EQ(plan->size, (keys + 1024) * width);
+            EXPECT_EQ(plan->copied, count * width);
+            ASSERT_EQ(plan->ranges.size(), wide->ranges.size());
+            for (size_t i = 0; i < plan->ranges.size(); ++i) {
+                const auto &a = plan->ranges[i];
+                const auto &b = wide->ranges[i];
+                ASSERT_EQ(std::tie(a.key, a.offset, a.length), std::tie(b.key, b.offset, b.length));
+            }
+        }
+    }
 }
 
 TEST(NativeRows, LargePackedScatterMatchesWidePlanWithDuplicateSources)

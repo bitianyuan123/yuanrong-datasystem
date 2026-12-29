@@ -1527,8 +1527,10 @@ vector+set per failover call.
   names. A 64-page chunk may have a direct lookup hint (at most 4096 pointers per table). Sparse
   identifiers fall back to the ordinary map. A cached ordinal must still match the exact grant.
 - `BindingIndex` lives in the session. Under exclusive admission the direct lookup compares the
-  full key and borrows a node in `bindings`. Bucket collisions go through the map. Invalidate
-  before erase, clear before reset, and discard all borrowed pointers before a cold BIND.
+  full key and borrows a node in `bindings`. Each of at most 32768 buckets retains two nodes.
+  Misses go through the map. Invalidate both candidates before erase, clear before reset,
+  and discard all borrowed pointers before a cold BIND. Hash mismatch can reject a candidate
+  early in parent deduplication and plan validation. A hash match still requires equal keys.
   `physical_index_hits` counts accelerated parent lookups out of `physical_index_keys`.
   `physical_index_fallbacks` counts batches requiring the normal path. A hit does not skip
   registration, slice permissions, range bounds, DMA completion or quarantine.
@@ -1539,6 +1541,10 @@ vector+set per failover call.
   `read_index_snapshot_ns`, lock wait, process CPU and wall time with one thread.
 - `DS_NATIVE_READ_LINEAR_PLAN=1` with fast rows and dense plans handles tightly packed 64-row
   single-segment sources, including 656-byte rows. Destination block stride is independent.
-  `linear_plan_batches` records this path. The C4 dual-segment contract stays unchanged.
+  `linear_plan_batches` records this path. With radix and row sort enabled, unordered batches
+  of 1024+ packed pieces can use stable row/parent counting passes for 584/656-byte single
+  spans and 584/640/1024-byte C4 pairs. Up to 4096 rows per parent and 10000 parent ordinals
+  are supported. Unaligned or larger offsets still use the full sort. Verify the actual stride
+  and piece count via `URMA_NATIVE_ROW_SORT`. The C4 dual-segment contract stays unchanged.
   Run the NativeRows and NativeRowIndex tests with and without these options. Drain, unset and
   restart the client to roll back. No changes to stored metadata or RPC schemas are required.

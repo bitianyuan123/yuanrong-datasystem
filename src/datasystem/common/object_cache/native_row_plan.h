@@ -340,26 +340,30 @@ public:
     void Invalidate(const std::string &key)
     {
         if (!slots_.empty()) {
-            slots_[std::hash<std::string_view>{}(key) & (slots_.size() - 1)] = nullptr;
+            slots_[std::hash<std::string_view>{}(key) & (slots_.size() - 1)] = {};
         }
     }
 
     auto Resolve(const Bindings &bindings, const ParentNames &parents, size_t &hits)
     {
-        constexpr size_t MAX_SLOTS = 65536;
+        constexpr size_t MAX_BUCKETS = 32768;  // At most 65536 borrowed pointers.
         size_t n = 64;
-        while (n < bindings.size() * 2 && n < MAX_SLOTS) {
+        while (n < bindings.size() * 2 && n < MAX_BUCKETS) {
             n *= 2;
         }
         if (slots_.size() < n) {
-            slots_.assign(n, nullptr);
+            slots_.assign(n, {});
         }
         hits = 0;
         std::vector<const typename Bindings::mapped_type *> result;
         result.reserve(parents.size());
         for (const auto &parent : parents) {
-            auto &node = slots_[parent->keyHash & (slots_.size() - 1)];
+            auto &bucket = slots_[parent->keyHash & (slots_.size() - 1)];
+            const Node *node = bucket[0];
             if (node && node->first == parent->key) {
+                ++hits;
+            } else if (bucket[1] && bucket[1]->first == parent->key) {
+                node = bucket[1];
                 ++hits;
             } else {
                 const auto it = bindings.find(parent->key);
@@ -368,6 +372,8 @@ public:
                     break;
                 }
                 node = &*it;
+                bucket[1] = bucket[0];
+                bucket[0] = node;
             }
             result.emplace_back(&node->second);
         }
@@ -375,7 +381,7 @@ public:
     }
 
 private:
-    std::vector<const Node *> slots_;
+    std::vector<std::array<const Node *, 2>> slots_;
 };
 
 // Borrow only inside an exclusive session guard. Discard every pointer before a cold bind.
@@ -433,7 +439,9 @@ inline bool ValidReadPlan(const Plan &plan, size_t maxKeyBytes = SIZE_MAX)
         }
         if (unique) {
             const size_t hash = plan.parents.empty() ? std::hash<std::string_view>{}(key) : plan.parents[i]->keyHash;
-            auto &id = unique->Find(hash, [&](size_t j) { return plan.Key(j) == key; });
+            auto &id = unique->Find(hash, [&](size_t j) {
+                return (plan.parents.empty() || plan.parents[j]->keyHash == hash) && plan.Key(j) == key;
+            });
             if (id) {
                 return false;
             }
@@ -553,19 +561,19 @@ inline void PrefixOffsets(uint16_t *offsets, size_t buckets)
     }
 }
 
-template <uint64_t Stride>
+template <uint64_t Stride, size_t Spans = 2>
 inline bool SortJoinedRows(std::vector<PackedPiece> &pieces, size_t keys)
 {
     constexpr size_t extentRows = 64 * 64;
-    if (!keys || keys > extentRows || pieces.size() > MAX_SPANS) {
+    if (!keys || keys > MAX_SPANS || pieces.size() > MAX_SPANS) {
         return false;
     }
     std::array<uint16_t, extentRows> rows{};
-    std::array<uint16_t, extentRows> parents;
+    std::array<uint16_t, MAX_SPANS> parents;
     std::fill_n(parents.begin(), keys, 0);
     for (size_t i = 0; i < pieces.size(); ++i) {
         const auto p = pieces[i].Unpack();
-        if (p.source >= extentRows * Stride || p.key >= keys || p.source % Stride || p.index != i * 2) {
+        if (p.source >= extentRows * Stride || p.key >= keys || p.source % Stride || p.index != i * Spans) {
             return false;
         }
         ++rows[p.source / Stride];
@@ -573,7 +581,7 @@ inline bool SortJoinedRows(std::vector<PackedPiece> &pieces, size_t keys)
     }
     PrefixOffsets(rows.data(), rows.size());
     PrefixOffsets(parents.data(), keys);
-    // Stable passes preserve both original destination spans of duplicate rows.
+    // The input span ordinal breaks ties between duplicate rows in both layouts.
     auto *scratch = PackedScratch(pieces.size());
     for (const auto &item : pieces) {
         scratch[rows[item.Unpack().source / Stride]++] = item;
@@ -584,7 +592,7 @@ inline bool SortJoinedRows(std::vector<PackedPiece> &pieces, size_t keys)
     return true;
 }
 
-inline bool SortPacked(std::vector<PackedPiece> &pieces, uint64_t joinedStride = 0, size_t keys = 0)
+inline bool SortPacked(std::vector<PackedPiece> &pieces, uint64_t stride = 0, size_t keys = 0, bool linear = false)
 {
     constexpr uint64_t indexMask = (uint64_t{ 1 } << PackedPiece::BITS) - 1;
     constexpr uint64_t digitMask = (1u << 10) - 1;
@@ -597,11 +605,15 @@ inline bool SortPacked(std::vector<PackedPiece> &pieces, uint64_t joinedStride =
         std::reverse(pieces.begin(), pieces.end());
         return false;
     }
-    if (joinedStride && RowSortEnabled()
-        && ((joinedStride == 584 && SortJoinedRows<584>(pieces, keys))
-            || (joinedStride == 640 && SortJoinedRows<640>(pieces, keys))
-            || (joinedStride == 1024 && SortJoinedRows<1024>(pieces, keys)))) {
-        return true;
+    if (stride && RowSortEnabled()) {
+        const bool sorted = linear ? (stride == 584 && SortJoinedRows<584, 1>(pieces, keys))
+                                         || (stride == 656 && SortJoinedRows<656, 1>(pieces, keys))
+                                   : (stride == 584 && SortJoinedRows<584>(pieces, keys))
+                                         || (stride == 640 && SortJoinedRows<640>(pieces, keys))
+                                         || (stride == 1024 && SortJoinedRows<1024>(pieces, keys));
+        if (sorted) {
+            return true;
+        }
     }
     // BuildSorted appends spans in ordinal order. Stable passes can then omit the low 14 bits.
     uint64_t varying = 0;
@@ -641,11 +653,11 @@ inline bool SortPacked(std::vector<PackedPiece> &pieces, uint64_t joinedStride =
 }
 
 template <typename T>
-inline bool SortPieces(std::vector<T> &pieces, uint64_t joinedStride, size_t keys)
+inline bool SortPieces(std::vector<T> &pieces, uint64_t stride, size_t keys, bool linear = false)
 {
     if constexpr (std::is_same_v<T, PackedPiece>) {
         if (RadixSortEnabled()) {
-            return SortPacked(pieces, joinedStride, keys);
+            return SortPacked(pieces, stride, keys, linear);
         }
     }
     std::sort(pieces.begin(), pieces.end());
@@ -1034,8 +1046,8 @@ inline bool LinearRows(const Selection &selection, const std::vector<uint64_t> &
         return MaskedJoined(selection, slices.data(), capacity, out, width);
     }
     auto started = out.times.Now();
-    if (!std::is_sorted(pieces.begin(), pieces.end())) {
-        SortPieces(pieces, 0, lengths.size());
+    if (!std::is_sorted(pieces.begin(), pieces.end()) && SortPieces(pieces, width, lengths.size(), true)) {
+        out.rowSortStride = static_cast<uint16_t>(width);
     }
     const auto sorted = out.times.Now();
     out.times.sort = sorted - started;
