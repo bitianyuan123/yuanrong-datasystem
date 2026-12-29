@@ -11,3 +11,12 @@ ds_cc_test(
         "//tests/ut:ut_common",
     ],
 )
+
+ds_cc_test(
+    name = "transport_page_test",
+    srcs = ["transport_page_test.cpp"],
+    deps = [
+        "//src/datasystem/common/shared_memory:common_shared_memory",
+        "//tests/ut:ut_common",
+    ],
+)

@@ -20,6 +20,7 @@
 
 #include "datasystem/common/shared_memory/mmap/mem_mmap.h"
 #include "datasystem/common/shared_memory/mmap/explicit_huge_page.h"
+#include "datasystem/common/shared_memory/mmap/transport_page_audit.h"
 
 #include <fcntl.h>
 #include <optional>
@@ -68,8 +69,11 @@ Status MemMmap::Initialize(uint64_t size, bool populate, bool hugepage)
     ExplicitHugePage page;
     CHECK_FAIL_RETURN_STATUS(ExplicitHugePage::Parse(std::getenv("DS_URMA_WORKER_HUGEPAGE_MB"), size, true, page)
                                  && (!page.bytes || hugepage),
-                             K_INVALID, "Explicit Worker HugeTLB requires --enable_huge_tlb, 2 or 1024 MiB, "
+                             K_INVALID, "Explicit Worker HugeTLB requires --enable_huge_tlb, 2/32/512/1024 MiB, "
                                         "supported headers and an aligned arena");
+    TransparentPageAdvice thp;
+    CHECK_FAIL_RETURN_STATUS(TransparentPageAdvice::Parse(std::getenv("DS_URMA_WORKER_THP"), hugepage, thp),
+                             K_INVALID, "DS_URMA_WORKER_THP requires on/off and a non-HugeTLB arena");
     unsigned int mfdFlag = MFD_ALLOW_SEALING;
     if (hugepage) {
 #ifdef MFD_HUGETLB
@@ -94,7 +98,7 @@ Status MemMmap::Initialize(uint64_t size, bool populate, bool hugepage)
     if (hugepage) {
         flags = MAP_SHARED | MAP_HUGETLB | page.mapFlags;
     }
-    if (populate) {
+    if (populate && !thp.mode) {
         flags |= MAP_POPULATE;
     }
     type_ = "memory";
@@ -102,7 +106,11 @@ Status MemMmap::Initialize(uint64_t size, bool populate, bool hugepage)
     if (page.bytes) {
         LOG(INFO) << "[URMA_HUGETLB] Worker arena bytes=" << size << " page_bytes=" << page.bytes;
     }
-    if (FLAGS_enable_thp && !hugepage) {
+    if (thp.mode) {
+        int err = thp.Apply(pointer_, mmapSize_);
+        CHECK_FAIL_RETURN_STATUS(err == 0, K_RUNTIME_ERROR,
+                                 "Worker THP advice failed (on requires --enable_thp=true): " + StrErr(err));
+    } else if (FLAGS_enable_thp && !hugepage) {
         int ret = madvise(pointer_, mmapSize_, MADV_HUGEPAGE);
         if (ret != 0) {
             LOG(WARNING) << "madvise HUGEPAGE " << type_ << " failed: " << StrErr(errno);
@@ -117,8 +125,16 @@ Status MemMmap::Initialize(uint64_t size, bool populate, bool hugepage)
         LOG_IF_ERROR(rc, "DistributeMemoryAcross failed");
         LOG(INFO) << "DistributeMemory with policy " << policy << " took " << timer.ElapsedMilliSecond() << "ms";
     }
+    if (populate && thp.mode) {
+        int err = thp.Populate(pointer_, mmapSize_);
+        CHECK_FAIL_RETURN_STATUS(err == 0, K_RUNTIME_ERROR,
+                                 "Worker prefault after THP advice failed: " + StrErr(err));
+    }
     // If urma or rdma is enabled, register the memory.
     RETURN_IF_NOT_OK(RegisterFastTransportMemory(pointer_, mmapSize_));
+    if (TransportPageAudit::Enabled()) {
+        LOG(INFO) << TransportPageAudit::Describe("worker", pointer_, mmapSize_);
+    }
     return Status::OK();
 }
 

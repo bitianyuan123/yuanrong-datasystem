@@ -14,12 +14,14 @@
 #ifndef DATASYSTEM_EXPLICIT_HUGE_PAGE_H
 #define DATASYSTEM_EXPLICIT_HUGE_PAGE_H
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <string_view>
 #include <sys/mman.h>
 #ifdef __linux__
 #include <linux/memfd.h>
+#include <sys/prctl.h>
 #include <sys/vfs.h>
 #endif
 
@@ -37,7 +39,17 @@ struct ExplicitHugePage {
             return true;
         }
 #if defined(MAP_HUGETLB) && defined(MAP_HUGE_SHIFT) && defined(MFD_HUGE_SHIFT) && defined(MFD_HUGETLB)
-        const unsigned int shift = value == "2" ? 21U : value == "1024" ? 30U : 0U;
+        constexpr struct {
+            std::string_view mib;
+            unsigned int shift;
+        } sizes[] = { { "2", 21U }, { "32", 25U }, { "512", 29U }, { "1024", 30U } };
+        unsigned int shift = 0;
+        for (const auto &page : sizes) {
+            if (value == page.mib) {
+                shift = page.shift;
+                break;
+            }
+        }
         if (!shift || !size || size % (uint64_t{ 1 } << shift)) {
             return false;
         }
@@ -62,6 +74,55 @@ struct ExplicitHugePage {
 #else
         (void)fd;
         return bytes == 0;
+#endif
+    }
+};
+
+struct TransparentPageAdvice {
+    int mode = 0;
+
+    static bool Parse(const char *setting, bool hugeTlb, TransparentPageAdvice &out)
+    {
+        out = {};
+        if (setting == nullptr) {
+            return true;
+        }
+#if defined(MADV_HUGEPAGE) && defined(MADV_NOHUGEPAGE)
+        std::string_view value(setting);
+        if (!hugeTlb && (value == "on" || value == "off")) {
+            out.mode = value == "on" ? MADV_HUGEPAGE : MADV_NOHUGEPAGE;
+            return true;
+        }
+#else
+        (void)hugeTlb;
+#endif
+        return false;
+    }
+
+    int Apply(void *base, size_t size) const
+    {
+#if defined(PR_GET_THP_DISABLE) && defined(MADV_HUGEPAGE)
+        if (mode == MADV_HUGEPAGE) {
+            const int disabled = prctl(PR_GET_THP_DISABLE, 0UL, 0UL, 0UL, 0UL);
+            if (disabled < 0) {
+                return errno;
+            }
+            if (disabled == 1) {
+                return EACCES;
+            }
+        }
+#endif
+        return (mode == 0 || madvise(base, size, mode) == 0) ? 0 : errno;
+    }
+
+    int Populate(void *base, size_t size) const
+    {
+#ifdef MADV_POPULATE_WRITE
+        return madvise(base, size, MADV_POPULATE_WRITE) == 0 ? 0 : errno;
+#else
+        (void)base;
+        (void)size;
+        return ENOTSUP;
 #endif
     }
 };

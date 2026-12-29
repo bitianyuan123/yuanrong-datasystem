@@ -20,6 +20,7 @@
 #include "datasystem/common/rdma/urma_manager.h"
 #include "datasystem/common/rdma/native_read_wr.h"
 #include "datasystem/common/shared_memory/mmap/explicit_huge_page.h"
+#include "datasystem/common/shared_memory/mmap/transport_page_audit.h"
 #include "datasystem/common/rdma/client_port_health_admission_observer.h"
 
 #include <algorithm>
@@ -789,7 +790,11 @@ void UrmaManager::BuildTransportRegFunc(AllocatorFuncRegister &regFunc)
             memory::ExplicitHugePage page;
             CHECK_FAIL_RETURN_STATUS(
                 memory::ExplicitHugePage::Parse(std::getenv("DS_URMA_CLIENT_HUGEPAGE_MB"), poolSize, false, page),
-                K_INVALID, "Explicit Client HugeTLB requires 2 or 1024 MiB, supported headers and an aligned pool");
+                K_INVALID, "Explicit Client HugeTLB requires 2/32/512/1024 MiB, supported headers and an aligned pool");
+            memory::TransparentPageAdvice thp;
+            CHECK_FAIL_RETURN_STATUS(
+                memory::TransparentPageAdvice::Parse(std::getenv("DS_URMA_CLIENT_THP"), page.bytes != 0, thp),
+                K_INVALID, "DS_URMA_CLIENT_THP requires on/off and a non-HugeTLB pool");
             memoryBuffer_ = mmap(nullptr, poolSize, PROT_READ | PROT_WRITE,
                                  MAP_PRIVATE | MAP_ANONYMOUS | page.mapFlags, -1, 0);
             if (page.bytes && memoryBuffer_ != MAP_FAILED) {
@@ -798,6 +803,12 @@ void UrmaManager::BuildTransportRegFunc(AllocatorFuncRegister &regFunc)
             if (memoryBuffer_ == MAP_FAILED) {
                 memoryBuffer_ = nullptr;
                 RETURN_STATUS(K_OUT_OF_MEMORY, "Failed to allocate memory buffer pool for client");
+            }
+            int err = thp.Apply(memoryBuffer_, poolSize);
+            if (err != 0) {
+                (void)munmap(memoryBuffer_, poolSize);
+                memoryBuffer_ = nullptr;
+                RETURN_STATUS(K_RUNTIME_ERROR, "Client THP advice failed, errno=" + std::to_string(err));
             }
             Status bindRc = BindClientTransportMemory(memoryBuffer_, poolSize);
             if (bindRc.IsError()) {
@@ -810,6 +821,9 @@ void UrmaManager::BuildTransportRegFunc(AllocatorFuncRegister &regFunc)
                 (void)munmap(memoryBuffer_, poolSize);
                 memoryBuffer_ = nullptr;
                 return rc;
+            }
+            if (memory::TransportPageAudit::Enabled()) {
+                LOG(INFO) << memory::TransportPageAudit::Describe("client", memoryBuffer_, poolSize);
             }
         }
         *ptr = reinterpret_cast<uint8_t *>(memoryBuffer_)
