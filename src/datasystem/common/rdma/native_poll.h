@@ -72,6 +72,7 @@ struct PollOptions {
     uint32_t balance = 0;
     uint32_t minPorts = 0;
     uint32_t ordered = 0;
+    uint32_t orderBits = 0;
     uint32_t runs = 0;
     int cpu = -1;
 
@@ -91,6 +92,11 @@ struct PollOptions {
             || !Option(std::getenv("DS_NATIVE_READ_CQE_RUNS"), 1, runs)
             || (spin && event) || (event && batch) || (minPorts && !balance)
             || (balance && !bond) || (ordered && bond) || (std::getenv("DS_URMA_BALANCE_LEVEL") && !balance)) {
+            return false;
+        }
+        const auto *option = std::getenv("DS_NATIVE_READ_ORDER_BITS");
+        orderBits = ordered ? 7 : 0;
+        if (option && (!ordered || !Option(option, 7, orderBits))) {
             return false;
         }
         const auto *cpus = std::getenv("DS_URMA_POLL_CPUS");

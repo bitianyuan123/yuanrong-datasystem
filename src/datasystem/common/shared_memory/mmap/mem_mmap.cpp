@@ -21,6 +21,7 @@
 #include "datasystem/common/shared_memory/mmap/mem_mmap.h"
 #include "datasystem/common/shared_memory/mmap/explicit_huge_page.h"
 #include "datasystem/common/shared_memory/mmap/transport_page_audit.h"
+#include "datasystem/common/shared_memory/mmap/transport_numa.h"
 
 #include <fcntl.h>
 #include <optional>
@@ -74,6 +75,13 @@ Status MemMmap::Initialize(uint64_t size, bool populate, bool hugepage)
     TransparentPageAdvice thp;
     CHECK_FAIL_RETURN_STATUS(TransparentPageAdvice::Parse(std::getenv("DS_URMA_WORKER_THP"), hugepage, thp),
                              K_INVALID, "DS_URMA_WORKER_THP requires on/off and a non-HugeTLB arena");
+    TransportNuma placement;
+    CHECK_FAIL_RETURN_STATUS(placement.Parse(std::getenv("DS_URMA_WORKER_NUMA_NODE")), K_INVALID,
+                             "DS_URMA_WORKER_NUMA_NODE must be a decimal node in [0, 254]");
+    const bool registerArena = IsUrmaEnabled() && IsRegisterWholeArenaEnabled();
+    const std::string &policy = FLAGS_shared_memory_distribution_policy;
+    CHECK_FAIL_RETURN_STATUS(!placement.Enabled() || (registerArena && policy == "none"), K_INVALID,
+                             "Explicit Worker NUMA binding requires URMA, whole arena and distribution policy none");
     unsigned int mfdFlag = MFD_ALLOW_SEALING;
     if (hugepage) {
 #ifdef MFD_HUGETLB
@@ -98,7 +106,7 @@ Status MemMmap::Initialize(uint64_t size, bool populate, bool hugepage)
     if (hugepage) {
         flags = MAP_SHARED | MAP_HUGETLB | page.mapFlags;
     }
-    if (populate && !thp.mode) {
+    if (populate && !thp.mode && !placement.Enabled()) {
         flags |= MAP_POPULATE;
     }
     type_ = "memory";
@@ -116,16 +124,18 @@ Status MemMmap::Initialize(uint64_t size, bool populate, bool hugepage)
             LOG(WARNING) << "madvise HUGEPAGE " << type_ << " failed: " << StrErr(errno);
         }
     }
-    const std::string &policy = FLAGS_shared_memory_distribution_policy;
-    if (IsUrmaEnabled() && IsRegisterWholeArenaEnabled()
-        && (policy == "interleave_all_numa" || policy == "interleave_affinity_numa")) {
+    if (placement.Enabled()) {
+        const int err = placement.BindAndPopulate(pointer_, mmapSize_, page.bytes);
+        CHECK_FAIL_RETURN_STATUS(err == 0, K_RUNTIME_ERROR,
+                                 "Worker NUMA bind, prefault or placement verification failed: " + StrErr(err));
+    } else if (registerArena && (policy == "interleave_all_numa" || policy == "interleave_affinity_numa")) {
         Timer timer;
         Status rc = (policy == "interleave_all_numa") ? DistributeMemoryAcrossAllNumaNodes(pointer_, mmapSize_)
                                                       : DistributeMemoryAcrossAffinityNumaNodes(pointer_, mmapSize_);
         LOG_IF_ERROR(rc, "DistributeMemoryAcross failed");
         LOG(INFO) << "DistributeMemory with policy " << policy << " took " << timer.ElapsedMilliSecond() << "ms";
     }
-    if (populate && thp.mode) {
+    if (populate && thp.mode && !placement.Enabled()) {
         int err = thp.Populate(pointer_, mmapSize_);
         CHECK_FAIL_RETURN_STATUS(err == 0, K_RUNTIME_ERROR,
                                  "Worker prefault after THP advice failed: " + StrErr(err));
@@ -133,7 +143,11 @@ Status MemMmap::Initialize(uint64_t size, bool populate, bool hugepage)
     // If urma or rdma is enabled, register the memory.
     RETURN_IF_NOT_OK(RegisterFastTransportMemory(pointer_, mmapSize_));
     if (TransportPageAudit::Enabled()) {
+        if (placement.Enabled()) {
+            LOG(INFO) << placement.RegistrationTiming("worker", mmapSize_);
+        }
         LOG(INFO) << TransportPageAudit::Describe("worker", pointer_, mmapSize_);
+        LOG(INFO) << placement.Describe("worker", pointer_, mmapSize_, page.bytes, registerArena);
     }
     // If Remote H2D is enabled, pin and register the npu memory
     RETURN_IF_NOT_OK(RegisterHostMemory(pointer_, mmapSize_));
