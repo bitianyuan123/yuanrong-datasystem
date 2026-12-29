@@ -39,7 +39,7 @@ public:
         for (const char c : poll) {
             numPoll += c == ',';
         }
-        if (numPoll > MAX_RANKS) {
+        if (numPoll > CompletionLayout::MAX_POLLERS) {
             return;
         }
         for (size_t i = 0; i < count; ++i) {

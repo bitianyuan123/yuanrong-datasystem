@@ -580,7 +580,22 @@ private:
      * @brief Continously running Event handler thread that polls JFC
      * @return Status of the call.
      */
-    Status ServerEventHandleThreadMain();
+    struct CompletionPoller : urma_read::PollControl {
+        size_t shard = 0;
+        urma_read::PollTiming timing;
+        uint64_t activeEnd = 0;
+        std::unordered_set<uint64_t> finished;
+        std::unordered_map<uint64_t, int> failed;
+        std::unique_ptr<Thread> thread;
+    };
+
+    CompletionPoller &Poller(size_t shard)
+    {
+        return shard ? *extraPollers_[shard - 1] : pollControl_;
+    }
+
+    Status StartCompletionPollers(size_t rails);
+    Status ServerEventHandleThreadMain(size_t shard);
 
     /**
      * @brief Polls the Jfc(s) for maxTryCount times
@@ -588,7 +603,8 @@ private:
      * @param[in] numPollCRS number of jfcs to poll
      * @return Status of the call.
      */
-    Status PollJfcWait(urma_jfc_t *jfc, const uint64_t maxTryCount, const uint64_t numPollCRS = 1);
+    Status PollJfcWait(CompletionPoller &poll, urma_jfc_t *jfc, const uint64_t maxTryCount,
+                       const uint64_t numPollCRS = 1);
 
     /**
      * @brief Given list of CRs, fills successful req and failed req lists
@@ -600,7 +616,8 @@ private:
      */
     Status CheckCompletionRecordStatus(urma_cr_t completeRecords[], int count,
                                        std::unordered_set<uint64_t> &successCompletedReqs,
-                                       std::unordered_map<uint64_t, int> &failedCompletedReqs);
+                                       std::unordered_map<uint64_t, int> &failedCompletedReqs,
+                                       CompletionPoller *origin = nullptr);
 
     Status TryRecoverFailedJettyFromCompletion(uint64_t requestId, int statusCode, uint32_t jettyId);
 
@@ -645,6 +662,7 @@ private:
      * @return Status of the call.
      */
     Status CheckAndNotify();
+    Status NotifyPolled(CompletionPoller &poll);
     Status WaitToFinish(uint64_t requestId, int64_t timeoutMs, bool retainOnTimeout);
 
     /**
@@ -695,9 +713,9 @@ private:
     Status RemoveRemoteResources(const std::string &connectionKey, bool removeLocalJfr);
 
     // Polling thread
-    int PollCompletions(urma_jfc_t *jfc, uint32_t count, urma_cr_t *records);
-    urma_read::PollTiming nativePoll_;
-    urma_read::PollControl pollControl_;
+    int PollCompletions(CompletionPoller &poll, urma_jfc_t *jfc, uint32_t count, urma_cr_t *records);
+    CompletionPoller pollControl_;
+    std::vector<std::unique_ptr<CompletionPoller>> extraPollers_;
     bool jfcNeedsRearm_{ false };
     std::unique_ptr<Thread> serverEventThread_{ nullptr };
     std::unique_ptr<std::thread> perfThread_{ nullptr };
@@ -738,8 +756,6 @@ private:
     std::vector<std::shared_ptr<ShmUnit>> retainedDestinations_;
     std::unordered_map<UrmaConnection *, std::shared_ptr<UrmaConnection>> retainedReadConnections_;
     uint64_t retainedDestinationBytes_{ 0 };
-    std::unordered_set<uint64_t> finishedRequests_;
-    std::unordered_map<uint64_t, int> failedRequests_;
     std::atomic<bool> serverStop_{ false };
     mutable std::mutex connectionKeyMutex_;
     std::unordered_map<UrmaConnection *, std::string> connectionKeys_;

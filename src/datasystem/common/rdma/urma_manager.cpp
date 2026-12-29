@@ -210,6 +210,13 @@ Status UrmaManager::Stop()
         serverEventThread_->join();
         serverEventThread_.reset();
     }
+    for (auto &poll : extraPollers_) {
+        if (poll->thread && poll->thread->joinable()) {
+            poll->doorbell.Kick();
+            poll->thread->join();
+            poll->thread.reset();
+        }
+    }
     aeHandler_.Stop();
     return Status::OK();
 }
@@ -260,6 +267,9 @@ Status UrmaManager::Init(const HostPort &hostport)
     Raii rollback([this, &needRollback]() {
         if (needRollback) {
             initState_ = DISABLED;
+            if (serverEventThread_ || !packedRails_.empty()) {
+                LOG_IF_ERROR(Stop(), "Failed to stop partially initialized URMA completion threads");
+            }
         }
         waitInit_.Set();
     });
@@ -317,8 +327,7 @@ Status UrmaManager::Init(const HostPort &hostport)
               << " bonding=" << urmaResource_->IsBonding() << " explicit_devices=" << packedDevices_.size();
     jfcNeedsRearm_ = false;
     serverStop_ = false;
-    serverEventThread_ = std::make_unique<Thread>(&UrmaManager::ServerEventHandleThreadMain, this);
-    serverEventThread_->set_name("UrmaPollJfc");
+    RETURN_IF_NOT_OK(StartCompletionPollers(std::max<size_t>(1, packedDevices_.size())));
     aeHandler_.Init(urmaResource_.get());
     aeHandler_.Start(serverStop_);
 
@@ -384,8 +393,7 @@ Status UrmaManager::InitPackedRails(const HostPort &address)
         }
         rail->initState_ = INITIALIZED;
         rail->waitInit_.Set();
-        rail->serverEventThread_ = std::make_unique<Thread>(&UrmaManager::ServerEventHandleThreadMain, rail.get());
-        rail->serverEventThread_->set_name("PackedPollJfc");
+        RETURN_IF_NOT_OK(rail->StartCompletionPollers(packedDevices_.size()));
         rail->aeHandler_.Init(rail->urmaResource_.get());
         rail->aeHandler_.Start(rail->serverStop_);
         packedRails_.emplace_back(std::move(rail));
@@ -889,45 +897,73 @@ bool UrmaManager::TraceNativeReads()
     return enabled;
 }
 
-int UrmaManager::PollCompletions(urma_jfc_t *jfc, uint32_t count, urma_cr_t *records)
+int UrmaManager::PollCompletions(CompletionPoller &poll, urma_jfc_t *jfc, uint32_t count, urma_cr_t *records)
 {
-    const bool trace = TraceNativeReads();
+    const bool trace = TraceNativeReads() || poll.config.stats;
     if (trace) {
-        nativePoll_.begin = urma_read::TraceNowNs();
+        poll.timing.begin = urma_read::TraceNowNs();
     }
     const int n = ds_urma_poll_jfc(jfc, count, records);
     if (trace && n > 0) {
-        nativePoll_.end = urma_read::TraceNowNs();
+        poll.timing.end = urma_read::TraceNowNs();
+        if (poll.config.stats) {
+            poll.activeEnd = poll.timing.end;
+            poll.stats.activePollNs += poll.timing.end - poll.timing.begin;
+        }
     }
-    if (pollControl_.config.stats || pollControl_.config.spin == 2) {
-        pollControl_.Observe(n, count);
+    if (poll.config.stats || poll.config.spin == 2) {
+        poll.Observe(n, count);
     }
     return n;
 }
 
-Status UrmaManager::ServerEventHandleThreadMain()
+Status UrmaManager::StartCompletionPollers(size_t rails)
+{
+    extraPollers_.clear();
+    for (size_t shard = 1; shard < urmaResource_->CompletionShards(); ++shard) {
+        auto poll = std::make_unique<CompletionPoller>();
+        poll->index = pollControl_.index;
+        poll->shard = shard;
+        CHECK_FAIL_RETURN_STATUS(poll->config.Configure(false, false, poll->index, rails, shard),
+                                 K_INVALID, "Invalid JFC poller configuration");
+        extraPollers_.emplace_back(std::move(poll));
+    }
+    serverEventThread_ = std::make_unique<Thread>(&UrmaManager::ServerEventHandleThreadMain, this, 0);
+    serverEventThread_->set_name(packedSecondary_ ? "PackedPollJfc" : "UrmaPollJfc");
+    for (auto &poll : extraPollers_) {
+        poll->thread = std::make_unique<Thread>(&UrmaManager::ServerEventHandleThreadMain, this, poll->shard);
+        poll->thread->set_name("UrmaSendJfc" + std::to_string(poll->shard));
+    }
+    return Status::OK();
+}
+
+Status UrmaManager::ServerEventHandleThreadMain(size_t shard)
 {
     if (!Thread::SetCurrentThreadNice(FLAGS_io_thread_nice)) {
         LOG(WARNING) << "Failed to set nice for UrmaManager server event thread, nice=" << FLAGS_io_thread_nice
                      << ", errno=" << errno;
     }
-    auto &poll = pollControl_;
+    auto &poll = Poller(shard);
     const auto &config = poll.config;
     const bool pinned = config.Pin();
-    LOG(INFO) << "[URMA_POLL_CONFIG] rail=" << poll.index << " cpu=" << config.cpu << " pin_ok=" << pinned
+    LOG(INFO) << "[URMA_POLL_CONFIG] rail=" << poll.index << " shard=" << shard
+              << " shards=" << urmaResource_->CompletionShards() << " cpu=" << config.cpu << " pin_ok=" << pinned
               << " spin=" << config.spin << " spin_us=" << config.spinUs << " batch_override=" << config.batch
-              << " ordered=" << config.ordered << " stats=" << config.stats;
+              << " ordered=" << config.ordered << " stats=" << config.stats << " cqe_runs=" << config.runs;
     auto report = [&] {
         const auto &s = poll.stats;
-        LOG(INFO) << "[URMA_POLL_TOTAL] rail=" << poll.index << " thread_cpu_ns=" << urma_read::ThreadTimeNs()
+        LOG(INFO) << "[URMA_POLL_TOTAL] rail=" << poll.index << " shard=" << shard
+                  << " thread_cpu_ns=" << urma_read::ThreadTimeNs()
                   << " calls=" << s.calls << " cqes=" << s.cqes << " full=" << s.full << " empty=" << s.empty
                   << " spins=" << s.spins << " rests=" << s.rests << " posted=" << s.kicks
-                  << " rest_ns=" << s.restNs << " poll_errors=" << s.errors;
+                  << " rest_ns=" << s.restNs << " poll_errors=" << s.errors
+                  << " run_cqes=" << s.runCqes << " active_poll_ns=" << s.activePollNs
+                  << " dispatch_ns=" << s.dispatchNs;
     };
     uint64_t lastReport = 0;
     // Run this method until serverStop is called.
     while (!serverStop_.load()) {
-        Status rc = PollJfcWait(urmaResource_->GetJfc(), MAX_POLL_JFC_TRY_CNT,
+        Status rc = PollJfcWait(poll, urmaResource_->SendJfc(shard), MAX_POLL_JFC_TRY_CNT,
                                 config.batch ? config.batch : FLAGS_urma_poll_size);
         if (rc.IsError() && rc.GetCode() != K_TRY_AGAIN) {
             LOG_FIRST_AND_EVERY_N(ERROR, K_URMA_ERROR_LOG_EVERY_N)
@@ -935,7 +971,7 @@ Status UrmaManager::ServerEventHandleThreadMain()
         }
 
         // notify threads waiting on any finishedRequests
-        CheckAndNotify();
+        NotifyPolled(poll);
         if (config.stats && (poll.stats.calls & 255) < MAX_POLL_JFC_TRY_CNT) {
             const auto now = urma_read::TraceNowNs();
             if (now - lastReport >= 1000000000ULL) {
@@ -952,21 +988,36 @@ Status UrmaManager::ServerEventHandleThreadMain()
 
 Status UrmaManager::CheckAndNotify()
 {
-    for (const auto &failure : failedRequests_) {
-        finishedRequests_.insert(failure.first);
+    return NotifyPolled(pollControl_);
+}
+
+Status UrmaManager::NotifyPolled(CompletionPoller &poll)
+{
+    struct DispatchTimer {
+        CompletionPoller &state;
+        ~DispatchTimer()
+        {
+            if (state.activeEnd) {
+                state.stats.dispatchNs += urma_read::TraceNowNs() - state.activeEnd;
+                state.activeEnd = 0;
+            }
+        }
+    } timerGuard{ poll };
+    for (const auto &failure : poll.failed) {
+        poll.finished.insert(failure.first);
     }
-    if (finishedRequests_.empty()) {
+    if (poll.finished.empty()) {
         return Status::OK();
     }
 
-    // Iterate through the finishedRequests_ set and notify request threads
+    // Iterate through the poll.finished set and notify request threads
     Timer timer;
-    auto count = finishedRequests_.size();
-    for (auto it = finishedRequests_.begin(); it != finishedRequests_.end();) {
+    auto count = poll.finished.size();
+    for (auto it = poll.finished.begin(); it != poll.finished.end();) {
         auto requestId = *it;
-        if (nativeRoutes_ && nativeRoutes_->Dispatch(requestId, failedRequests_.count(requestId) != 0, nativePoll_)) {
-            failedRequests_.erase(requestId);
-            it = finishedRequests_.erase(it);
+        if (nativeRoutes_ && nativeRoutes_->Dispatch(requestId, poll.failed.count(requestId) != 0, poll.timing)) {
+            poll.failed.erase(requestId);
+            it = poll.finished.erase(it);
             continue;
         }
         TbbEventMap::accessor record;
@@ -977,13 +1028,13 @@ Status UrmaManager::CheckAndNotify()
             if (!indexed) {
                 event = record->second;
             }
-            auto failedIt = failedRequests_.find(requestId);
-            if (failedIt != failedRequests_.end()) {
+            auto failedIt = poll.failed.find(requestId);
+            if (failedIt != poll.failed.end()) {
                 event->SetFailed(failedIt->second);
-                failedRequests_.erase(failedIt);
+                poll.failed.erase(failedIt);
             }
             // Notify everyone who are waiting on the event
-            event->ObserveReadCompletion(nativePoll_);
+            event->ObserveReadCompletion(poll.timing);
             event->NotifyAll();
             event->CompleteReadGroup();
             if (!indexed) {
@@ -995,14 +1046,14 @@ Status UrmaManager::CheckAndNotify()
             }
             // delete the event and
             VLOG(1) << "[UrmaEventHandler] Notifying the request id: " << requestId;
-            // remove request id from finishedRequests_ set
-            // we dont need lock for finishedRequests_ as its accessed only by single thread
-            it = finishedRequests_.erase(it);
+            // remove request id from poll.finished set
+            // we dont need lock for poll.finished as its accessed only by single thread
+            it = poll.finished.erase(it);
         } else {
             LOG(INFO) << "[UrmaEventHandler] Event is missing, dropping request id: " << requestId;
             // The event may already be removed by waiter cleanup; drop this finished request id.
-            failedRequests_.erase(requestId);
-            it = finishedRequests_.erase(it);
+            poll.failed.erase(requestId);
+            it = poll.finished.erase(it);
         }
     }
     auto elapsedMs = timer.ElapsedMilliSecond();
@@ -1222,8 +1273,10 @@ Status UrmaManager::TryRecoverFailedJettyFromCompletion(uint64_t requestId, int 
 
 Status UrmaManager::CheckCompletionRecordStatus(urma_cr_t completeRecords[], int count,
                                                 std::unordered_set<uint64_t> &successCompletedReqs,
-                                                std::unordered_map<uint64_t, int> &failedCompletedReqs)
+                                                std::unordered_map<uint64_t, int> &failedCompletedReqs,
+                                                CompletionPoller *origin)
 {
+    auto &source = origin ? *origin : pollControl_;
     INJECT_POINT("UrmaManager.CheckCompletionRecordStatus", [&completeRecords](int index, int status) {
         if (completeRecords[index].status != URMA_CR_WR_FLUSH_ERR_DONE) {
             completeRecords[index].status = static_cast<urma_cr_status_t>(status);
@@ -1234,19 +1287,19 @@ Status UrmaManager::CheckCompletionRecordStatus(urma_cr_t completeRecords[], int
     size_t candidateCount = 0;
     const bool batch = nativeRoutes_ && static_cast<size_t>(count) <= candidates.size();
     for (int i = 0; i < count; i++) {
-#ifdef BUILD_PIPLN_H2D
-        // redirect pipeline h2d events
-        if (!packedSecondary_ && OsXprtPipln::PiplnH2DRecvEventHook(&completeRecords[i]))
-            continue;
-#endif
-        auto crStatus = completeRecords[i].status;
-        auto userCtx = completeRecords[i].user_ctx;
-        auto jettyId = completeRecords[i].local_id;
+        const auto crStatus = completeRecords[i].status;
+        const auto jettyId = completeRecords[i].local_id;
         if (crStatus == URMA_CR_WR_FLUSH_ERR_DONE) {
-            LOG(INFO) << "[URMA_POLL_JFC] Write flush error done for request id: " << userCtx
-                      << ", jetty id: " << jettyId;
             urmaResource_->AsyncDeleteJetty(jettyId);
-        } else if (crStatus == URMA_CR_SUCCESS) {
+            continue;
+        }
+#ifdef BUILD_PIPLN_H2D
+        if (!packedSecondary_ && !source.shard && OsXprtPipln::PiplnH2DRecvEventHook(&completeRecords[i])) {
+            continue;
+        }
+#endif
+        const auto userCtx = completeRecords[i].user_ctx;
+        if (crStatus == URMA_CR_SUCCESS) {
             VLOG(1) << "[URMA_POLL_JFC] Got event with request id: " << userCtx << ", count:" << count
                     << ", cpuid: " << sched_getcpu();
             if (batch) {
@@ -1269,8 +1322,13 @@ Status UrmaManager::CheckCompletionRecordStatus(urma_cr_t completeRecords[], int
 
     // A later error for the same key in this poll must win before any success wakes a reader.
     if (candidateCount) {
-        nativeRoutes_->DispatchBatch(candidates.data(), candidateCount, nativePoll_, successCompletedReqs,
-                                     !failedCompletedReqs.empty());
+        if (source.config.runs && failedCompletedReqs.empty()
+            && nativeRoutes_->DispatchRun(candidates.data(), candidateCount, source.timing, successCompletedReqs)) {
+            source.stats.runCqes += candidateCount;
+        } else {
+            nativeRoutes_->DispatchBatch(candidates.data(), candidateCount, source.timing, successCompletedReqs,
+                                         !failedCompletedReqs.empty());
+        }
     }
     if (!failedCompletedReqs.empty()) {
         RETURN_STATUS(K_URMA_ERROR,
@@ -1281,10 +1339,11 @@ Status UrmaManager::CheckCompletionRecordStatus(urma_cr_t completeRecords[], int
     return Status::OK();
 }
 
-Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount, const uint64_t numPollCRS)
+Status UrmaManager::PollJfcWait(CompletionPoller &poll, urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
+                                const uint64_t numPollCRS)
 {
     constexpr uint32_t maxBatch = urma_read::PollOptions::MAX_BATCH;
-    CHECK_FAIL_RETURN_STATUS(numPollCRS > 0 && numPollCRS <= (pollControl_.config.batch ? maxBatch : 16), K_INVALID,
+    CHECK_FAIL_RETURN_STATUS(numPollCRS > 0 && numPollCRS <= (poll.config.batch ? maxBatch : 16), K_INVALID,
                              "Invalid URMA poll batch size");
     urma_cr_t completeRecords[maxBatch];
     int cnt;
@@ -1304,13 +1363,13 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
         }
         Status status = jfcNeedsRearm_ ? Status(K_URMA_ERROR, "Failed to rearm URMA completion queue") : Status::OK();
         do {
-            cnt = PollCompletions(urmaJfc, numPollCRS, completeRecords);
+            cnt = PollCompletions(poll, urmaJfc, numPollCRS, completeRecords);
             CHECK_FAIL_RETURN_STATUS(cnt >= 0 && static_cast<uint64_t>(cnt) <= numPollCRS, K_URMA_ERROR,
                                      "Invalid URMA completion count");
             if (cnt > 0) {
-                auto rc = CheckCompletionRecordStatus(completeRecords, cnt, finishedRequests_, failedRequests_);
+                auto rc = CheckCompletionRecordStatus(completeRecords, cnt, poll.finished, poll.failed, &poll);
                 // A busy JFC may never become empty while other requests keep submitting.
-                CheckAndNotify();
+                NotifyPolled(poll);
                 if (rc.IsError() && status.IsOk()) {
                     status = rc;
                 }
@@ -1323,14 +1382,14 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
     // trys maxTryCount times to get an event
     for (uint64_t i = 0; i < maxTryCount; ++i) {
         const auto pollStart = tracePolling ? GetSteadyClockTimeStampUs() : 0;
-        cnt = PollCompletions(urmaJfc, numPollCRS, completeRecords);
+        cnt = PollCompletions(poll, urmaJfc, numPollCRS, completeRecords);
         const auto pollElapsedUs = tracePolling ? GetSteadyClockTimeStampUs() - pollStart : 0;
         LOG_IF(INFO, pollElapsedUs > URMA_LOG_LIMIT_US)
             << "[URMA_ELAPSED_POLL_JFC]: urma_poll_jfc cost " << pollElapsedUs << "us, cpuid: " << sched_getcpu()
             << ", suggest: " << URMA_ELAPSED_POLL_JFC_SUGGEST;
         if (cnt == 0) {
-            const bool pending = pollControl_.config.spin == 1 && InflightEvents();
-            if (pollControl_.Spin(pending)) {
+            const bool pending = poll.config.spin == 1 && InflightEvents();
+            if (poll.Spin(pending)) {
                 if (serverStop_.load(std::memory_order_relaxed)) {
                     return Status::OK();
                 }
@@ -1343,9 +1402,9 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
             };
             if (InflightEvents()) {
                 METRIC_TIMER(metrics::KvMetricId::URMA_NANOSLEEP_LATENCY);
-                pollControl_.Rest(ts);
+                poll.Rest(ts);
             } else {
-                pollControl_.Rest(ts);
+                poll.Rest(ts);
             }
             const auto sleepElapsedUs = tracePolling ? GetSteadyClockTimeStampUs() - sleepStart : 0;
             LOG_IF(INFO, sleepElapsedUs > URMA_LOG_LIMIT_US)
@@ -1357,14 +1416,14 @@ Status UrmaManager::PollJfcWait(urma_jfc_t *urmaJfc, const uint64_t maxTryCount,
                                     FormatString("[URMA_POLL_JFC]: call urma_poll_jfc failed, ret:%d, suggest: %s", cnt,
                                                  URMA_ERROR_SUGGEST));
         } else if (cnt > 0) {
-            return CheckCompletionRecordStatus(completeRecords, cnt, finishedRequests_, failedRequests_);
+            return CheckCompletionRecordStatus(completeRecords, cnt, poll.finished, poll.failed, &poll);
         }
         if (serverStop_.load()) {
             LOG(INFO) << "Worker exiting.";
             return Status::OK();
         }
     }
-    if (pollControl_.config.spin) {
+    if (poll.config.spin) {
         return Status::OK();
     }
     RETURN_STATUS(K_TRY_AGAIN, FormatString("No Event present in JFC"));
@@ -1958,6 +2017,9 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     CHECK_FAIL_RETURN_STATUS(peer.dstSgeLimit == 1, K_NOT_SUPPORTED, "Mock READ does not support scatter");
 #endif
     out.jettyId = jetty->GetJettyId();
+    if (out.trace) {
+        out.trace->shard = jetty->CompletionShard();
+    }
     const auto buildStart = out.trace ? urma_read::TraceNowNs() : 0;
     const bool compact = nativeRoutes_ && out.group;
     const auto routeBase = compact ? urma_read::ReserveRouteIds(requestId_, count) : 0;
@@ -2048,7 +2110,7 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     scratch.BeforePost();
     const auto code = ds_urma_post_jetty_send_wr(raw, work.wrs.data(), &bad);
     if (pollControl_.config.spin == 2) {
-        pollControl_.doorbell.Kick();
+        Poller(jetty->CompletionShard()).doorbell.Kick();
     }
     if (out.trace) {
         out.trace->postEnd = urma_read::TraceNowNs();

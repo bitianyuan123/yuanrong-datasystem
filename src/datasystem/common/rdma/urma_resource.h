@@ -376,7 +376,8 @@ public:
      * @param[out] jetty Created Jetty wrapper.
      * @return Status of the call.
      */
-    static Status Create(UrmaResource &resource, JettyType jettyType, std::shared_ptr<UrmaJetty> &jetty);
+    static Status Create(UrmaResource &resource, JettyType jettyType, std::shared_ptr<UrmaJetty> &jetty,
+                         size_t lane = 0);
 
     urma_jetty_t *Raw() const
     {
@@ -405,6 +406,11 @@ public:
 
     Status ModifyToError();
 
+    size_t CompletionShard() const
+    {
+        return completionShard_;
+    }
+
     uint32_t GetJettyId() const
     {
         return raw_->jetty_id.id;
@@ -419,6 +425,7 @@ private:
     friend class UrmaConnection;
     urma_read::ReadCredits nativeReadCredits_;
     static std::atomic<uint32_t> counter_;
+    size_t completionShard_ = 0;
     urma_jetty_t *raw_ = nullptr;
     std::shared_ptr<UrmaJfr> sharedJfr_;
     UrmaResource *resource_ = nullptr;
@@ -680,6 +687,16 @@ public:
      */
     urma_jfc_t *GetJfc() const;
 
+    size_t CompletionShards() const
+    {
+        return 1 + sendJfcs_.size();
+    }
+
+    urma_jfc_t *SendJfc(size_t shard) const
+    {
+        return shard ? sendJfcs_[shard - 1]->Raw() : GetJfc();
+    }
+
     /**
      * @brief Get the resource token used for segment and JFR protection.
      * @return Reference to the Urma token.
@@ -743,7 +760,8 @@ public:
      * @param[out] jetty Created Jetty wrapper.
      * @return Status of the call.
      */
-    Status CreateJetty(std::shared_ptr<UrmaJetty> &jetty, JettyType jettyType = JettyType::SEND);
+    Status CreateJetty(std::shared_ptr<UrmaJetty> &jetty, JettyType jettyType = JettyType::SEND,
+                       size_t lane = 0);
 
     size_t PackedWriteChains(size_t width) const
     {
@@ -843,6 +861,7 @@ private:
     std::unique_ptr<UrmaContext> context_;
     std::unique_ptr<UrmaJfce> jfce_;
     std::unique_ptr<UrmaJfc> jfc_;
+    std::vector<std::unique_ptr<UrmaJfc>> sendJfcs_;
     std::unique_ptr<ThreadPool> deleteJettyThread_;
     std::mutex pendingDeleteMutex_;
     // jetty id to pending delete jetty object with trace context

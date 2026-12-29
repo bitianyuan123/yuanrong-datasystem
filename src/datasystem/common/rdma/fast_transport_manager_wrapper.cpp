@@ -515,7 +515,8 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         if (capture.samples.size() == stats.posts) {
             capture.Summarize([&](uint32_t rail, uint32_t id, const auto &q, uint64_t head, uint64_t tail) {
                 LOG(INFO) << "[URMA_NATIVE_READ_QUEUE] batch=" << batch << " pipeline=" << independent
-                          << " rail=" << rail << " jetty=" << id << " posts=" << q.posts << " wrs=" << q.wrs
+                          << " rail=" << rail << " jetty=" << id << " shard=" << q.shard
+                          << " posts=" << q.posts << " wrs=" << q.wrs
                           << " window_ns=" << q.window << " held_wr_ns=" << q.held << " cqe_lo_wr_ns=" << q.low
                           << " cqe_hi_wr_ns=" << q.high << " gap_ns=" << q.gapNs << " max_gap_ns=" << q.maxGap
                           << " gaps=" << q.gaps << " head_ns=" << head << " tail_ns=" << tail;

@@ -64,9 +64,9 @@ protected:
     void Complete(uint64_t key, bool failed = false)
     {
         if (failed) {
-            manager.failedRequests_[key] = URMA_CR_REM_ACCESS_ABORT_ERR;
+            manager.pollControl_.failed[key] = URMA_CR_REM_ACCESS_ABORT_ERR;
         }
-        manager.finishedRequests_.insert(key);
+        manager.pollControl_.finished.insert(key);
         ASSERT_TRUE(manager.CheckAndNotify().IsOk());
     }
 

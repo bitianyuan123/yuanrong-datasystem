@@ -138,6 +138,33 @@ public:
         return true;
     }
 
+    // Verify every returned ID before publishing any bit. A tail alone never completes a prefix.
+    template <typename Timing, typename Set>
+    bool DispatchRun(const uint64_t *keys, size_t count, const Timing &timing, Set &legacy)
+    {
+        if (count < 8 || keys[count - 1] - keys[0] != count - 1) {
+            return false;
+        }
+        for (size_t i = 1; i < count; ++i) {
+            if (keys[i] != keys[0] + i) {
+                return false;
+            }
+        }
+        for (size_t i = 0; i < count;) {
+            const auto base = keys[i] & ~ROUTE_OFFSET;
+            const auto offset = keys[i] & ROUTE_OFFSET;
+            const auto n = std::min<size_t>(ROUTE_WIDTH - offset, count - i);
+            const uint32_t mask = Mask(n) << offset;
+            auto pending = mask & ~Publish(base, mask, timing);
+            while (pending) {
+                legacy.insert(base + __builtin_ctz(pending));
+                pending &= pending - 1;
+            }
+            i += n;
+        }
+        return true;
+    }
+
     template <typename Timing, typename Set>
     void DispatchBatch(const uint64_t *keys, size_t count, const Timing &timing, Set &legacy, bool hasFailures)
     {

@@ -289,7 +289,8 @@ UrmaJetty::~UrmaJetty()
     sharedJfr_.reset();
 }
 
-Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::shared_ptr<UrmaJetty> &jetty)
+Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::shared_ptr<UrmaJetty> &jetty,
+                         size_t lane)
 {
     METRIC_TIMER(metrics::KvMetricId::URMA_JETTY_CREATE_LATENCY);
     const bool isSendJetty = (jettyType == JettyType::SEND);
@@ -311,7 +312,8 @@ Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::share
     jfsConfig.max_inline_data = 0;
     jfsConfig.rnr_retry = URMA_TYPICAL_RNR_RETRY;
     jfsConfig.err_timeout = 0;
-    jfsConfig.jfc = resource.GetJfc();
+    const auto shard = isSendJetty ? lane % resource.CompletionShards() : 0;
+    jfsConfig.jfc = resource.SendJfc(shard);
     jfsConfig.user_ctx = 0;
     jfsConfig.flag.value = 0;
     jfsConfig.flag.bs.multi_path = 1;
@@ -330,6 +332,14 @@ Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::share
                                                       "suggest: %s",
                                                       errno, URMA_ERROR_SUGGEST));
     jetty = std::make_shared<UrmaJetty>(raw, sharedJfr, &resource);
+    jetty->completionShard_ = shard;
+    if (resource.CompletionShards() > 1 && isSendJetty) {
+#ifndef USE_URMA_MOCK
+        CHECK_FAIL_RETURN_STATUS(raw->jetty_cfg.jfs_cfg.jfc == jfsConfig.jfc, K_URMA_ERROR,
+                                 "Provider changed the send completion queue");
+#endif
+        LOG(INFO) << "[URMA_SEND_JFC] jetty=" << jetty->GetJettyId() << " shard=" << shard;
+    }
 #ifndef USE_URMA_MOCK
     LOG(INFO) << "[URMA_RAILS] requested_ctp_priority=" << static_cast<uint32_t>(jfsConfig.priority)
               << " actual_priority=" << static_cast<uint32_t>(raw->jetty_cfg.jfs_cfg.priority);
@@ -495,7 +505,8 @@ Status UrmaConnection::PrepareNativeReadJettysLocked(UrmaResource &resource)
     extra.reserve(width - 1);
     for (size_t i = 1; i < width; ++i) {
         std::shared_ptr<UrmaJetty> jetty;
-        RETURN_IF_NOT_OK_APPEND_MSG(resource.CreateJetty(jetty), "Failed to allocate native READ Jetty pool");
+        RETURN_IF_NOT_OK_APPEND_MSG(resource.CreateJetty(jetty, JettyType::SEND, i),
+                                     "Failed to allocate native READ Jetty pool");
         CHECK_FAIL_RETURN_STATUS(jetty->Raw()->jetty_cfg.jfs_cfg.trans_mode == URMA_TM_RM, K_NOT_SUPPORTED,
                                  "Native READ pool cannot share the target with an RC Jetty");
         extra.emplace_back(std::move(jetty));
@@ -558,7 +569,7 @@ Status UrmaConnection::ReCreateJetty(UrmaResource &resource, const std::shared_p
         }
         METRIC_TIMER(metrics::KvMetricId::URMA_JETTY_RECREATE_LATENCY);
         std::shared_ptr<UrmaJetty> replacement;
-        rc = resource.CreateJetty(replacement);
+        rc = resource.CreateJetty(replacement, JettyType::SEND, lane);
         if (rc.IsOk()) {
             replacement->BindConnection(shared_from_this());
             SendJetty(lane) = std::move(replacement);
@@ -714,6 +725,21 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
         LOG(INFO) << "[URMA_RAILS] shared_native_read_limit=" << sharedLimit;
     }
 #endif
+    urma_read::CompletionLayout layout;
+    CHECK_FAIL_RETURN_STATUS(layout.Configure(std::getenv("DS_NATIVE_READ_JFC_SHARDS"), isBonding_,
+                                               FLAGS_urma_event_mode, nativeReadJettys_),
+                             K_INVALID, "Invalid JFC shard count or unsupported event/bond configuration");
+    std::vector<std::unique_ptr<UrmaJfc>> queues;
+    for (size_t shard = 1; shard < layout.shards; ++shard) {
+        std::unique_ptr<UrmaJfc> next;
+        RETURN_IF_NOT_OK(UrmaJfc::Create(context_->Raw(), urmaDeviceAttribute_, next));
+#ifndef USE_URMA_MOCK
+        CHECK_FAIL_RETURN_STATUS(next->Raw()->jfc_cfg.depth >= jfc_->Raw()->jfc_cfg.depth, K_URMA_ERROR,
+                                 "Insufficient send JFC depth");
+#endif
+        queues.emplace_back(std::move(next));
+    }
+    sendJfcs_ = std::move(queues);
     if (FLAGS_urma_event_mode) {
         RETURN_IF_NOT_OK(jfc_->Rearm());
     }
@@ -823,16 +849,17 @@ void UrmaResource::Clear()
     nativeJfcCredits_.reset();
     sendDepth_ = JETTY_SIZE;
     nativeReadJettys_ = 1;
+    sendJfcs_.clear();
     jfc_.reset();
     jfce_.reset();
     context_.reset();
 }
 
-Status UrmaResource::CreateJetty(std::shared_ptr<UrmaJetty> &jetty, JettyType jettyType)
+Status UrmaResource::CreateJetty(std::shared_ptr<UrmaJetty> &jetty, JettyType jettyType, size_t lane)
 {
     CHECK_FAIL_RETURN_STATUS(context_ != nullptr, K_RUNTIME_ERROR, "URMA context is null when creating Jetty");
     CHECK_FAIL_RETURN_STATUS(jfc_ != nullptr, K_RUNTIME_ERROR, "URMA jfc is null when creating Jetty");
-    RETURN_IF_NOT_OK(UrmaJetty::Create(*this, jettyType, jetty));
+    RETURN_IF_NOT_OK(UrmaJetty::Create(*this, jettyType, jetty, lane));
     RETURN_IF_NOT_OK(RegisterJetty(jetty));
     return Status::OK();
 }
