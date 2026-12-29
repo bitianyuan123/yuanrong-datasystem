@@ -27,7 +27,9 @@
 #include "datasystem/common/util/rpc_util.h"
 
 #ifdef USE_URMA
+#include <mutex>
 #include <sstream>
+#include <unistd.h>
 #include "datasystem/common/rdma/native_read_scope.h"
 #include "datasystem/common/rdma/native_read_submit.h"
 #endif
@@ -495,10 +497,12 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     if (scope) {
         scope->plan = urma_read::TraceNowNs();
     }
+    static const auto fused = GetUint32FromEnv("DS_NATIVE_READ_FUSED_PLAN", 0);
+    CHECK_FAIL_RETURN_STATUS(fused <= 1, K_INVALID, "Invalid DS_NATIVE_READ_FUSED_PLAN");
     urma_read::Plan plan;
     CHECK_FAIL_RETURN_STATUS(urma_read::Build(spans, destination, capacity, static_cast<uint32_t>(limit), count,
                                                nextRail.Next(count), plan, threshold, adaptive ? pressure.Active() : 0,
-                                               c4Planes, alignRows != 0),
+                                               c4Planes, alignRows != 0, fused != 0),
                              K_INVALID, "Invalid native READ ranges or mixed peer instances");
     size_t boundedDepth = plan.BoundedDepth(chain, depth, wrBudget);
     CHECK_FAIL_RETURN_STATUS(boundedDepth, K_INVALID, "WR budget must cover one chain per active rail");
@@ -543,7 +547,9 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
             const size_t begin = first ? (plan.widths[rail] ? plan.widths[rail] : chain) : 0;
             first = false;
             if (begin < list.size()) {
-                RETURN_IF_NOT_OK(manager.PackedRail(rail).CheckNativeReadSegments(endpoint, list, begin));
+                // A uniform segment needs one import check per rail, including the first multi-poster chain.
+                const auto check = plan.fusedChecks && !plan.multipleSegments ? list.size() - 1 : begin;
+                RETURN_IF_NOT_OK(manager.PackedRail(rail).CheckNativeReadSegments(endpoint, list, check));
             }
         }
     }
@@ -723,6 +729,12 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
             LOG(WARNING) << "[URMA_NATIVE_READ_QUEUE_INCOMPLETE] batch=" << batch << " posts=" << stats.posts
                          << " samples=" << capture.samples.size();
         }
+        urma_read::SourceLocality locality;
+        locality.Observe(plan);
+        LOG(INFO) << "[URMA_NATIVE_READ_LOCALITY] batch=" << batch << " rows=" << spans.size()
+                  << " checks=" << (plan.fusedChecks ? plan.fusedChecks : spans.size())
+                  << " fused=" << (plan.fusedChecks != 0) << " pieces=" << plan.PieceCount()
+                  << " rails=" << stats.rails << locality;
     }
     stats.pipelineCap = depth;
     RETURN_IF_NOT_OK(rc);
@@ -732,6 +744,13 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
 #else
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #endif
+    if (plan.fusedChecks) {
+        static std::once_flag reported;
+        std::call_once(reported, [&] {
+            LOG(INFO) << "[URMA_NATIVE_READ_FUSED_PLAN] pid=" << getpid() << " active=1 rows=" << spans.size()
+                      << " checks=" << plan.fusedChecks << " pieces=" << plan.PieceCount() << " rails=" << plan.fanout;
+        });
+    }
     return Status::OK();
 #else
     (void)spans;

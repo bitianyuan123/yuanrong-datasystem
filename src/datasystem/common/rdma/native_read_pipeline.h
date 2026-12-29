@@ -14,6 +14,7 @@
 #ifndef DATASYSTEM_COMMON_RDMA_NATIVE_READ_PIPELINE_H
 #define DATASYSTEM_COMMON_RDMA_NATIVE_READ_PIPELINE_H
 
+#include <ostream>
 #include "datasystem/common/rdma/native_poll.h"
 #include "datasystem/common/rdma/native_read_plan.h"
 
@@ -71,6 +72,44 @@ struct RowAlignment {
         }
     }
 };
+
+// Count virtual page runs in plan order per rail. These are not hardware translations or observed TLB misses.
+struct SourceLocality {
+    struct Counter {
+        const char *suffix;
+        unsigned shift;
+        uint64_t runs = 0;
+        uint64_t split = 0;
+        uint64_t previous = UINT64_MAX;
+    };
+    std::array<Counter, 5> pages{ { { "4k", 12 }, { "64k", 16 }, { "2m", 21 }, { "512m", 29 }, { "1g", 30 } } };
+
+    void Observe(const Plan &plan)
+    {
+        for (const auto &rail : plan.rails) {
+            for (auto &p : pages) {
+                p.previous = UINT64_MAX;
+            }
+            for (const auto &piece : rail) {
+                for (auto &p : pages) {
+                    const auto first = piece.source >> p.shift;
+                    const auto last = (piece.source + piece.size - 1) >> p.shift;
+                    p.runs += (first != p.previous) + (last - first);
+                    p.split += first != last;
+                    p.previous = last;
+                }
+            }
+        }
+    }
+};
+
+inline std::ostream &operator<<(std::ostream &out, const SourceLocality &locality)
+{
+    for (const auto &p : locality.pages) {
+        out << " runs" << p.suffix << '=' << p.runs << " split" << p.suffix << '=' << p.split;
+    }
+    return out;
+}
 
 struct PipelineSplit {
     size_t first, count;

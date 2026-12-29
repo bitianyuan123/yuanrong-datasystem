@@ -507,6 +507,7 @@ struct Plan {
     std::array<std::vector<Piece>, MAX_PACKED_RAILS> rails;
     size_t longest = 0;
     bool multipleSegments = false;
+    size_t fusedChecks = 0;
     size_t activeReads = 0;
     size_t ports = 1;
     size_t fanout = 1;
@@ -640,14 +641,86 @@ bool BuildC4Planes(const std::vector<Span> &spans, uint64_t destination, uint32_
     return true;
 }
 
+struct ReadPartition {
+    size_t active;
+    bool balance;
+};
+
+inline ReadPartition Partition(size_t count, uint64_t bytes, size_t spans, uint32_t limit, uint64_t threshold,
+                               size_t activeReads)
+{
+    size_t active = bytes < threshold ? 1 : count;
+    // Near the plan size limit retain the fixed partition so AUTO cannot exhaust a rail's piece capacity.
+    const bool balance = activeReads && active > 1 && spans < MAX_WR / 2 && bytes / limit < MAX_WR / 2;
+    if (balance && threshold) {
+        active = std::min<uint64_t>(active, bytes / std::max<uint64_t>(1, threshold / 2));
+    }
+    return { active, balance };
+}
+
+// Grants remain immutable until drain. Only consecutive references to the same grant share peer validation.
+template <class Span>
+bool BuildFlatRows(const std::vector<Span> &spans, uint64_t destination, uint32_t limit, size_t start, Plan &plan)
+{
+    const auto &first = spans.front();
+    const auto &peer = first.remote.request_address();
+    const Span *previous = nullptr;
+    uint64_t segment = 0;
+    uint64_t base = 0;
+    size_t i = 0;
+    for (size_t r = 0; r < plan.fanout; ++r) {
+        const auto rail = (start + r) % plan.ports;
+        const auto rows = spans.size() / plan.fanout + (r < spans.size() % plan.fanout);
+        const auto end = i + rows;
+        plan.rails[rail].reserve(rows);
+        for (; i < end; ++i) {
+            const auto &span = spans[i];
+            const auto &remote = span.remote;
+            if (!previous || &remote != &previous->remote || &span.instanceId != &previous->instanceId) {
+                segment = remote.seg_va();
+                if (!segment || remote.seg_data_offset() > UINT64_MAX - segment || !remote.client_id().empty()
+                    || span.instanceId != first.instanceId || remote.request_address().host() != peer.host()
+                    || remote.request_address().port() != peer.port()) {
+                    return false;
+                }
+                base = segment + remote.seg_data_offset();
+                plan.multipleSegments |= segment != first.remote.seg_va();
+                ++plan.fusedChecks;
+                previous = &span;
+            }
+            if (span.length != first.length || span.offset > UINT64_MAX - base
+                || !plan.Add(rail, segment, base + span.offset, destination, span.length, limit)) {
+                return false;
+            }
+            destination += span.length;
+        }
+    }
+    return true;
+}
+
 template <class Span>
 bool Build(const std::vector<Span> &spans, uint64_t destination, uint64_t capacity, uint32_t limit,
            size_t count, size_t start, Plan &plan, uint64_t threshold = STRIPE_THRESHOLD, size_t activeReads = 0,
-           bool c4Planes = false, bool alignRows = false)
+           bool c4Planes = false, bool alignRows = false, bool fused = false)
 {
     if (spans.empty() || plan.longest || !count || count > MAX_PACKED_RAILS
         || !destination || capacity > UINT64_MAX - destination || !limit || spans.front().instanceId.empty()) {
         return false;
+    }
+    const auto rowBytes = spans.front().length;
+    if (fused && !c4Planes && rowBytes && rowBytes <= limit && capacity / rowBytes == spans.size()
+        && capacity % rowBytes == 0) {
+        const auto active = Partition(count, capacity, spans.size(), limit, threshold, activeReads).active;
+        if (spans.size() >= active && spans.size() <= MAX_WR * active && (alignRows || spans.size() % active == 0)) {
+            plan.ports = count;
+            plan.fanout = active;
+            plan.activeReads = activeReads;
+            if (BuildFlatRows(spans, destination, limit, start, plan)) {
+                return true;
+            }
+            // A mixed-length batch can have the same total as uniform rows. Rebuild before any post.
+            plan = Plan{};
+        }
     }
     const auto &peer = spans.front().remote.request_address();
     uint64_t total = 0;
@@ -664,12 +737,7 @@ bool Build(const std::vector<Span> &spans, uint64_t destination, uint64_t capaci
         plan.multipleSegments |= remote.seg_va() != spans.front().remote.seg_va();
         total += span.length;
     }
-    size_t active = total < threshold ? 1 : count;
-    // Near the plan size limit retain the fixed partition so AUTO cannot exhaust a rail's piece capacity.
-    const bool balance = activeReads && active > 1 && spans.size() < MAX_WR / 2 && total / limit < MAX_WR / 2;
-    if (balance && threshold) {
-        active = std::min<uint64_t>(active, total / std::max<uint64_t>(1, threshold / 2));
-    }
+    const auto [active, balance] = Partition(count, total, spans.size(), limit, threshold, activeReads);
     const auto stripe = total / active + (total % active != 0);
     plan.activeReads = activeReads;
     plan.ports = count;
