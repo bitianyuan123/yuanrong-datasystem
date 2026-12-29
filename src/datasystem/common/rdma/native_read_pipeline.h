@@ -262,6 +262,8 @@ inline void MergePipeline(NativeReadStats &stats, const NativeReadStats &part)
     stats.bytes += part.bytes;
     stats.dstSges += part.dstSges;
     stats.readyReaps += part.readyReaps;
+    stats.burstBatches |= part.burstBatches;
+    stats.burstReaps += part.burstReaps;
     stats.completionGroups += part.completionGroups;
     stats.creditStalls += part.creditStalls;
     stats.creditWaitNs += part.creditWaitNs;
@@ -307,6 +309,7 @@ Result RunPipelines(const Plan &plan, const PipelineConfig &cfg, NativeReadStats
         Plan local;
         local.jettyLimit = plan.jettyLimit;
         local.sqWrLimit = plan.sqWrLimit;
+        local.reapBurst = plan.reapBurst;
         const auto lanes = split(window.lanes);
         local.laneBase = (plan.laneBase + lanes.first) % plan.jettyLimit;
         local.lanes[route.rail] = lanes.count;

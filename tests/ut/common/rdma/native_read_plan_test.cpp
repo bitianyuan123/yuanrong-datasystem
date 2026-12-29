@@ -480,6 +480,47 @@ TEST(NativeReadPlan, RailProgressKeepsPerRailJettyPeaksAndFullBatchChainCount)
     progress.Retire(held[0], work, 0);
 }
 
+TEST(NativeReadPlan, IndependentPostersReapOnlyReadyChainsInBursts)
+{
+    Plan plan;
+    plan.parallelRails = true;
+    plan.submitters = plan.fanout = plan.ports = 2;
+    for (size_t r = 0; r < 2; ++r) {
+        plan.rails[r].resize(513);
+    }
+    plan.reapBurst = 4;
+    plan.Schedule(4, 32, 4, 1, 0, 0, 0);
+    const auto cfg = PipelineConfig::Select(plan, 4);
+    ASSERT_EQ(cfg.Routes(), "0,1");
+    for (bool allReady : { false, true }) {
+        NativeReadStats stats;
+        auto launch = [](size_t n, auto task) {
+            for (size_t i = 0; i < n; ++i) {
+                task(i, i);
+            }
+        };
+        auto post = [&](NativeReadStats &part, size_t rank, size_t rail, const Piece *, size_t size, Submitted &out) {
+            EXPECT_EQ(rank, rail);
+            out.jettyId = 0;
+            out.firstId = ++part.posts;
+            out.count = size;
+            out.bytes = 584 * size;
+            return Result{};
+        };
+        auto wait = [](NativeReadStats &, size_t, size_t, const Submitted &out, uint64_t &done) {
+            done += out.count;
+            return Result{};
+        };
+        auto ready = allReady ? +[](const Submitted &) { return true; } : +[](const Submitted &) { return false; };
+        EXPECT_TRUE(RunPipelines<Result>(plan, cfg, stats, launch, post, wait, ready).IsOk());
+        EXPECT_EQ(stats.burstBatches, 1U);
+        EXPECT_EQ(stats.burstReaps > 0, allReady);
+        EXPECT_EQ(stats.wrs, 1026U);
+        EXPECT_EQ(stats.completed, stats.wrs);
+        EXPECT_TRUE(stats.drained);
+    }
+}
+
 TEST(NativeReadPlan, RailPipelineCanRefillWhileAnotherRailWaitsAndCancelsOnError)
 {
     Plan plan;
@@ -1845,6 +1886,149 @@ static auto MakeEvent(const std::shared_ptr<int> &, const Routes::Item &data, ui
     event->port = data.port;
     event->chip = data.chip;
     return event;
+}
+
+TEST(NativeReadPlan, CompletionBlockSurvivesReusePeerReplacementAndPosterExit)
+{
+    std::shared_ptr<RouteGroup> retained;
+    std::thread issuer([&] {
+        Endpoint peer{ "sender", "epoch_a", 0, 0 };
+        peer.lazyWake = true;
+        auto first = RouteGroup::NewInBlock(128, peer);
+        retained = RouteGroup::NewInBlock(64, peer);
+        EXPECT_FALSE(first.owner_before(retained) || retained.owner_before(first));
+        for (size_t n = 0; n < 20; ++n) {
+            auto other = RouteGroup::NewInBlock(32, peer);
+            other->CompleteMask(UINT32_MAX);
+            EXPECT_TRUE(other->Ready());
+        }
+        peer.instanceId = "epoch_b";
+        auto changed = RouteGroup::NewInBlock(32, peer);
+        EXPECT_EQ(changed->Instance(), "epoch_b");
+        EXPECT_FALSE(first->Ready());
+    });
+    issuer.join();
+    EXPECT_EQ(retained->Address(), "sender");
+    EXPECT_EQ(retained->Instance(), "epoch_a");
+    EXPECT_FALSE(retained->Ready());
+    retained->CompleteMask(UINT32_MAX);
+    EXPECT_FALSE(retained->Ready());
+    retained->CompleteMask(UINT32_MAX, 32);
+    EXPECT_TRUE(retained->Success(64, 0));
+}
+
+TEST(NativeReadPlan, SegmentPinsAreBoundedAndRetainOnlyValidatedImports)
+{
+    auto owner = std::make_shared<uint64_t>(1);
+    {
+        SegmentPins<std::shared_ptr<uint64_t>, 2> pins;
+        size_t lookups = 0;
+        auto bind = [&](uint64_t key, auto &entry) {
+            ++lookups;
+            if (key == 7) {
+                return false;
+            }
+            entry = owner;
+            return true;
+        };
+        EXPECT_TRUE(pins.Bind(1, bind));
+        EXPECT_FALSE(pins.Bind(7, bind));
+        EXPECT_TRUE(pins.Bind(2, bind));
+        EXPECT_TRUE(pins.Bind(1, bind));
+        EXPECT_TRUE(pins.Bind(3, bind));
+        EXPECT_FALSE(pins.Bind(7, bind));
+        EXPECT_EQ(lookups, 5u);
+        EXPECT_EQ(pins.Size(), 2u);
+        EXPECT_EQ(owner.use_count(), 3);
+        EXPECT_EQ(pins.Find(1)->get(), owner.get());
+        EXPECT_FALSE(pins.Find(3));
+        EXPECT_FALSE(pins.Find(7));
+    }
+    EXPECT_EQ(owner.use_count(), 1);
+}
+
+TEST(NativeReadPlan, FoldInterleavedChainsPublishesOnlyDistinctCompleteMasks)
+{
+    Routes routes(true);
+    auto owner = std::make_shared<int>(1);
+    auto a = std::make_shared<RouteGroup>(128);
+    auto b = std::make_shared<RouteGroup>(79);
+    auto trace = std::make_shared<ChainTrace>(128);
+    ASSERT_EQ(routes.Insert(0, 128, owner, a, trace, 7, ReadBytes), Registration::REGISTERED);
+    ASSERT_EQ(routes.Insert(128, 79, owner, b, nullptr, 7, ReadBytes), Registration::REGISTERED);
+    std::vector<uint64_t> keys;
+    for (size_t i = 0; i < 128; ++i) {
+        keys.push_back((77 * i) % 128);
+        if (i < 79) {
+            keys.push_back(128 + (i == 65 ? 63 : i));
+        }
+    }
+    std::unordered_set<uint64_t> legacy;
+    uint64_t published = 0;
+    auto fold = [&](bool fail) {
+        return routes.DispatchFolded(keys.data(), keys.size(), PollTiming{ 3, 7 }, legacy, fail, published);
+    };
+    EXPECT_EQ(fold(true), 0U);
+    EXPECT_EQ(trace->pending, 128U);
+    EXPECT_FALSE(b->Ready());
+    EXPECT_EQ(fold(false), 2U);
+    EXPECT_EQ(published, 1U);
+    EXPECT_EQ(trace->pending, 0U);
+    EXPECT_TRUE(a->Success(128, 0));
+    EXPECT_FALSE(b->Ready());
+    EXPECT_TRUE(legacy.empty());
+    keys.assign(10, 193);
+    keys.push_back(Routes::CAPACITY * MAX_CHAIN + 127);
+    EXPECT_EQ(fold(false), 2U);
+    EXPECT_EQ(legacy, (std::unordered_set<uint64_t>{ Routes::CAPACITY * MAX_CHAIN + 127 }));
+    EXPECT_TRUE(b->Success(79, 0));
+    EXPECT_EQ(published, 2U);
+    EXPECT_TRUE(routes.EraseChain(0, 128));
+    EXPECT_TRUE(routes.EraseChain(128, 79));
+}
+
+TEST(NativeReadPlan, FoldLeavesOverflowPartialPostsAndFailedEventsRecoverable)
+{
+    Routes routes(true);
+    auto owner = std::make_shared<int>(1);
+    auto group = std::make_shared<RouteGroup>(64);
+    ASSERT_EQ(routes.Insert(0, 64, owner, group, nullptr, 7, ReadBytes), Registration::REGISTERED);
+    std::vector<uint64_t> keys;
+    for (size_t i = 0; i < 64; ++i) {
+        keys.push_back(i);
+    }
+    std::unordered_set<uint64_t> legacy;
+    uint64_t published = 0;
+    for (size_t i = 1; i <= 8; ++i) {
+        keys.push_back(i * MAX_CHAIN);
+    }
+    EXPECT_EQ(routes.DispatchFolded(keys.data(), keys.size(), PollTiming{}, legacy, false, published), 0U);
+    EXPECT_TRUE(legacy.empty());
+    EXPECT_FALSE(group->Ready());
+    keys[19] = 18;
+    EXPECT_EQ(routes.DispatchFolded(keys.data(), 64, PollTiming{}, legacy, false, published), 1U);
+    EXPECT_FALSE(group->Ready());
+    EXPECT_EQ(published, 0U);
+    keys[19] = 19;
+    ASSERT_TRUE(routes.EraseChain(0, 64));
+    group = std::make_shared<RouteGroup>(64);
+    ASSERT_EQ(routes.Insert(0, 64, owner, group, nullptr, 7, ReadBytes), Registration::REGISTERED);
+    ASSERT_TRUE(routes.Erase(60, 4));
+    EXPECT_EQ(routes.DispatchFolded(keys.data(), 60, PollTiming{}, legacy, false, published), 1U);
+    EXPECT_FALSE(group->Ready());
+    EXPECT_EQ(published, 0U);
+    ASSERT_TRUE(routes.EraseChain(0, 60));
+    group = std::make_shared<RouteGroup>(64);
+    ASSERT_EQ(routes.Insert(0, 64, owner, group, nullptr, 7, ReadBytes), Registration::REGISTERED);
+    ASSERT_FALSE(routes.Dispatch(1, true, PollTiming{}));
+    EXPECT_EQ(routes.DispatchFolded(keys.data(), 64, PollTiming{}, legacy, false, published), 1U);
+    EXPECT_EQ(published, 0U);
+    EXPECT_FALSE(group->Ready());
+    std::shared_ptr<RouteEvent> event;
+    EXPECT_TRUE(routes.Materialize(1, event, MakeEvent));
+    event->group->Complete(event->index, true);
+    EXPECT_TRUE(group->Ready());
+    EXPECT_FALSE(group->Success(64, 0));
 }
 
 TEST(NativeReadPlan, ChainRouteKeepsSingleOwnerAndChecksEveryCqe)

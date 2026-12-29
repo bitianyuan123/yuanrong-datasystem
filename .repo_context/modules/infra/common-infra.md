@@ -178,10 +178,27 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     per rail/shard with DS_URMA_POLL_STATS=1. Disable stats for paired timing.
     DS_NATIVE_READ_CQE_RUNS=1 batches verified contiguous successes in software. It defaults
     to 0 and never infers success from an ordered tail. Keep one hardware status per WR.
+  - DS_NATIVE_READ_BATCH_PIN=1 pins the issuer's peer, local registration and the first
+    eight imported segments per active rail in UrmaReadRanges. The threshold is
+    DS_NATIVE_READ_BATCH_PIN_MIN=256 plan pieces by default. Excess imports take the
+    ordinary checked path. Per-key accessors are released after all posters return,
+    including on error. A concurrent reconnect can wait for this batch's deadline.
+    B089 snapshots the Jetty pool once. Admission still checks SQ and shared CQ credits.
+    Jetty retirement closes credits. Neither errors nor late CQEs return a replacement's credits.
+    Inspect URMA_NATIVE_READ_BATCH_PIN for active rails, pinned source counts and posts.
+  - DS_NATIVE_READ_GROUP_BLOCK=1 allocates eight independent group slots per issuer-thread
+    block. GROUP_WAIT=1 is required. A late completion retains its own block and peer identity.
+    DS_NATIVE_READ_CQ_FOLD=1 requires DS_NATIVE_READ_EVENTS=3, DS_NATIVE_READ_CHAIN_ROUTES=1
+    and GROUP_WAIT=1. It folds successful polls with at least eight CQEs over up to eight
+    chains, preserving each distinct ID. A poll with a failure uses the original error path.
+    With DS_URMA_POLL_STATS=1 compare fold_cqes, fold_locks and fold_publishes per poller.
+    Disable BATCH_PIN, GROUP_BLOCK and CQ_FOLD and restart for the original baseline.
   - DS_NATIVE_READ_SQ_PIPELINE=1 supports independent send, drain and ready-first refill
     on a single rail or with DS_NATIVE_READ_RAIL_PARALLEL=1 across all active contexts.
     Use fixed JETTIES per rail, at least one SUBMITTER per participating rail (two in total),
-    at most min(8, rails * jetties), GROUP_WAIT=READY_FIRST=REFILL=1, unit bursts.
+    at most min(8, rails * jetties), GROUP_WAIT=READY_FIRST=REFILL=1 and POST_BURST=1.
+    DS_NATIVE_READ_REAP_BURST=1..64 bounds the number of chains reclaimed by each poster
+    under pressure. Additional reaps require observed readiness. The default is one.
     Disable AUTO, JETTY_AUTO and FAIR_SHARE. Rank order takes one queue group per rail,
     then visits rails again. Small or inactive plans can keep the original scheduler.
     Per-rail lane/depth peaks differ from batch-wide concurrent WR and poster peaks.

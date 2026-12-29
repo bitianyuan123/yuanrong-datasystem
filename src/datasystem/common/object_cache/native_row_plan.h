@@ -105,6 +105,15 @@ inline bool FastRowsEnabled()
     return enabled;
 }
 
+inline bool LinearPlanEnabled()
+{
+    static const bool enabled = [] {
+        const auto *setting = std::getenv("DS_NATIVE_READ_LINEAR_PLAN");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return enabled;
+}
+
 inline bool RowMaskEnabled()
 {
     static const bool enabled = [] {
@@ -280,12 +289,27 @@ struct RowPolicy {
     RowTimings times;
 };
 
+struct ParentName {
+    explicit ParentName(std::string name)
+        : key(std::move(name)), keyHash(std::hash<std::string_view>{}(key))
+    {
+    }
+    const std::string key;
+    const size_t keyHash;
+};
+
+using ParentNames = std::vector<std::shared_ptr<const ParentName>>;
+
 struct Plan {
     struct Range {
         size_t key;
         uint64_t offset;
         uint64_t length;
     };
+    size_t KeyCount() const { return parents.empty() ? keys.size() : parents.size(); }
+    const std::string &Key(size_t i) const { return parents.empty() ? keys[i] : parents[i]->key; }
+
+    ParentNames parents;
     std::vector<std::string> keys;
     std::vector<Range> ranges;
     std::vector<Row> spans;
@@ -301,6 +325,57 @@ struct Plan {
     bool fastIndexed = false;
     bool directJoined = false;
     bool maskedJoined = false;
+    bool linearPlan = false;
+    size_t parallelShards = 0;
+};
+
+// Client-only accelerator under SessionAccess. Map rehash preserves node addresses.
+// Evict the bucket before erasing a binding. A hash never grants authority.
+template <typename Bindings>
+class BindingIndex {
+    using Node = typename Bindings::value_type;
+public:
+    void Clear() { slots_.clear(); }
+
+    void Invalidate(const std::string &key)
+    {
+        if (!slots_.empty()) {
+            slots_[std::hash<std::string_view>{}(key) & (slots_.size() - 1)] = nullptr;
+        }
+    }
+
+    auto Resolve(const Bindings &bindings, const ParentNames &parents, size_t &hits)
+    {
+        constexpr size_t MAX_SLOTS = 65536;
+        size_t n = 64;
+        while (n < bindings.size() * 2 && n < MAX_SLOTS) {
+            n *= 2;
+        }
+        if (slots_.size() < n) {
+            slots_.assign(n, nullptr);
+        }
+        hits = 0;
+        std::vector<const typename Bindings::mapped_type *> result;
+        result.reserve(parents.size());
+        for (const auto &parent : parents) {
+            auto &node = slots_[parent->keyHash & (slots_.size() - 1)];
+            if (node && node->first == parent->key) {
+                ++hits;
+            } else {
+                const auto it = bindings.find(parent->key);
+                if (it == bindings.end()) {
+                    result.clear();
+                    break;
+                }
+                node = &*it;
+            }
+            result.emplace_back(&node->second);
+        }
+        return result;
+    }
+
+private:
+    std::vector<const Node *> slots_;
 };
 
 // Borrow only inside an exclusive session guard. Discard every pointer before a cold bind.
@@ -334,26 +409,31 @@ inline bool CompactPlanEnabled()
 }
 
 // Check internal plans before admission, including callers other than the Python binding.
-inline bool ValidReadPlan(const Plan &plan)
+inline bool ValidReadPlan(const Plan &plan, size_t maxKeyBytes = SIZE_MAX)
 {
-    if (plan.keys.empty() || plan.sizes.size() != plan.keys.size() || plan.ranges.size() > MAX_SPANS
-        || plan.ranges.size() < plan.keys.size() || !plan.size || plan.size > MAX_BYTES) {
+    if ((!plan.parents.empty() && (!plan.keys.empty() || !FastRowsEnabled())) || !plan.KeyCount()
+        || plan.sizes.size() != plan.KeyCount() || plan.ranges.size() > MAX_SPANS
+        || plan.ranges.size() < plan.KeyCount() || !plan.size || plan.size > MAX_BYTES) {
         return false;
     }
     std::unordered_set<std::string_view> seen;
     std::optional<Ordinals> unique;
     if (FastRowsEnabled()) {
-        unique.emplace(plan.keys.size());
+        unique.emplace(plan.KeyCount());
     }
     size_t cursor = 0;
     uint64_t total = 0;
-    for (size_t i = 0; i < plan.keys.size(); ++i) {
-        const std::string_view key(plan.keys[i]);
-        if (key.empty()) {
+    for (size_t i = 0; i < plan.KeyCount(); ++i) {
+        if (!plan.parents.empty() && !plan.parents[i]) {
+            return false;
+        }
+        const std::string_view key(plan.Key(i));
+        if (key.empty() || key.size() > maxKeyBytes) {
             return false;
         }
         if (unique) {
-            auto &id = unique->Find(std::hash<std::string_view>{}(key), [&](size_t j) { return plan.keys[j] == key; });
+            const size_t hash = plan.parents.empty() ? std::hash<std::string_view>{}(key) : plan.parents[i]->keyHash;
+            auto &id = unique->Find(hash, [&](size_t j) { return plan.Key(j) == key; });
             if (id) {
                 return false;
             }
@@ -385,8 +465,8 @@ template <typename Request>
 void AppendIntervals(const Plan &plan, Request &request)
 {
     size_t cursor = 0;
-    for (size_t i = 0; i < plan.keys.size(); ++i) {
-        request.add_object_keys(plan.keys[i]);
+    for (size_t i = 0; i < plan.KeyCount(); ++i) {
+        request.add_object_keys(plan.Key(i));
         const size_t begin = cursor;
         while (cursor < plan.ranges.size() && plan.ranges[cursor].key == i) {
             const auto &range = plan.ranges[cursor++];
@@ -704,30 +784,33 @@ public:
     static constexpr size_t MAX_RANGES = 256;
     static_assert(MAX_SPANS * ROW_BYTES <= MAX_BYTES);
 
+    explicit JoinedMerge(uint64_t width = ROW_BYTES) : width_(width) {}
+
     bool Append(Plan &out, size_t key, uint64_t source)
     {
         const bool same = key_ == key;
         if (same && source == previous_) {
             return true;
         }
-        if (same && source == previous_ + ROW_BYTES) {
-            out.ranges.back().length += ROW_BYTES;
+        if (same && source == previous_ + width_) {
+            out.ranges.back().length += width_;
         } else {
             if (!same) {
                 first_ = out.ranges.size();
             } else if (out.ranges.size() - first_ == MAX_RANGES) {
                 return false;
             }
-            out.ranges.push_back({ key, source, ROW_BYTES });
+            out.ranges.push_back({ key, source, width_ });
         }
-        out.size += ROW_BYTES;
-        out.sizes[key] += ROW_BYTES;
+        out.size += width_;
+        out.sizes[key] += width_;
         previous_ = source;
         key_ = key;
         return true;
     }
 
 private:
+    const uint64_t width_;
     size_t key_ = SIZE_MAX;
     size_t first_ = 0;
     uint64_t previous_ = 0;
@@ -793,11 +876,11 @@ inline bool DirectJoined(const Selection &selection, const Slice *pages, uint64_
 
 // Each set bit denotes one physical row, even when requests share a prefix. Rank within
 // the page gives its compact offset without sorting or writing spans out of input order.
-inline bool MaskedJoined(const Selection &selection, const Slice *pages, uint64_t capacity, Plan &out)
+inline bool MaskedJoined(const Selection &selection, const Slice *pages, uint64_t capacity, Plan &out,
+                         uint64_t width = JoinedMerge::ROW_BYTES)
 {
     constexpr size_t WIDTH = 64;
-    constexpr uint64_t ROW = JoinedMerge::ROW_BYTES;
-    constexpr uint64_t PAGE = WIDTH * ROW;
+    const uint64_t page = WIDTH * width;
     const auto begin = out.times.Now();
     static_assert(MAX_BYTES <= UINT32_MAX);
     const auto bins = out.sizes.size() * WIDTH;
@@ -805,7 +888,7 @@ inline bool MaskedJoined(const Selection &selection, const Slice *pages, uint64_
     ids.reserve(selection.pages.size());
     for (size_t i = 0; i < selection.pages.size(); ++i) {
         const auto &[key, base] = pages[i];
-        ids.push_back(static_cast<uint16_t>(key * WIDTH + base / PAGE));
+        ids.push_back(static_cast<uint16_t>(key * WIDTH + base / page));
     }
     std::vector<uint64_t> masks(bins);
     for (const auto &item : selection.items) {
@@ -817,32 +900,37 @@ inline bool MaskedJoined(const Selection &selection, const Slice *pages, uint64_
     const auto grouped = out.times.Now();
     out.times.sort = grouped - begin;
     std::vector<uint32_t> starts(bins);
-    JoinedMerge merge;
+    JoinedMerge merge(width);
     for (size_t i = 0; i < bins; ++i) {
         auto bits = masks[i];
         if (!bits) {
             continue;
         }
         starts[i] = static_cast<uint32_t>(out.size);
-        const auto base = (i % WIDTH) * PAGE;
+        const auto base = (i % WIDTH) * page;
         do {
-            if (!merge.Append(out, i / WIDTH, base + __builtin_ctzll(bits) * ROW)) {
+            if (!merge.Append(out, i / WIDTH, base + __builtin_ctzll(bits) * width)) {
                 return false;
             }
             bits &= bits - 1;
         } while (bits);
     }
-    for (const auto &item : selection.items) {
+    for (size_t i = 0; i < selection.items.size(); ++i) {
+        const auto &item = selection.items[i];
         const auto id = ids[item.page];
         const auto earlier = masks[id] & ((uint64_t{ 1 } << item.row) - 1);
-        const auto src = static_cast<int64_t>(starts[id] + __builtin_popcountll(earlier) * ROW);
-        const auto dst = static_cast<int64_t>(item.target * ROW);
-        out.spans.push_back({ src, dst, 576 });
-        out.spans.push_back({ src + 576, dst + 576, 8 });
+        const auto src = static_cast<int64_t>(starts[id] + __builtin_popcountll(earlier) * width);
+        if (out.linearPlan) {
+            out.spans[i][0] = src;
+        } else {
+            const auto dst = static_cast<int64_t>(item.target * width);
+            out.spans.push_back({ src, dst, 576 });
+            out.spans.push_back({ src + 576, dst + 576, 8 });
+        }
     }
     out.times.merge = out.times.Now() - grouped;
-    out.copied = selection.items.size() * ROW;
-    out.fastJoined = true;
+    out.copied = selection.items.size() * width;
+    out.fastJoined = !out.linearPlan;
     out.maskedJoined = true;
     return true;
 }
@@ -904,6 +992,66 @@ inline bool Compact(std::vector<T> &pieces, Plan &out, uint64_t joinedStride = 0
     return true;
 }
 
+// One contiguous source row maps to one destination span. Preserve physical block
+// stride even when the view of the final block omits trailing padding.
+inline bool LinearRows(const Selection &selection, const std::vector<uint64_t> &lengths,
+                       const std::vector<Slice> &slices, const Layout &src, const Layout &dst,
+                       uint64_t bound, Plan &out)
+{
+    const uint64_t width = src.segments.front()[2];
+    if (bound > INT64_MAX) {
+        throw std::invalid_argument("Native destination too large");
+    }
+    for (const auto &[key, offset] : slices) {
+        if (key >= lengths.size() || offset > lengths[key] || src.bytes > lengths[key] - offset || offset % src.bytes) {
+            throw std::invalid_argument("Invalid linear slice");
+        }
+    }
+    out.linearPlan = true;
+    const bool contiguous = dst.bytes == dst.rows * width;
+    const bool mask = RowMaskEnabled() && selection.items.size() >= 128 && lengths.size() <= 64
+                      && lengths.size() * 64 <= selection.items.size() * 2
+                      && std::all_of(lengths.begin(), lengths.end(), [&](auto n) { return n <= src.bytes * 64; });
+    std::vector<PackedPiece> pieces;
+    if (!mask) {
+        pieces.reserve(selection.items.size());
+    }
+    const auto blocks = bound / dst.bytes;
+    const auto capacity = blocks * dst.rows + std::min(dst.rows, (bound % dst.bytes) / width);
+    for (const auto &item : selection.items) {
+        if (item.page >= slices.size() || item.row >= 64 || item.target >= capacity) {
+            throw std::invalid_argument("Invalid linear address");
+        }
+        const auto destination = contiguous ? item.target * width
+                                            : (item.target / dst.rows) * dst.bytes + (item.target % dst.rows) * width;
+        if (!mask) {
+            const auto &[key, offset] = slices[item.page];
+            pieces.emplace_back(key, offset + item.row * width, out.spans.size());
+        }
+        out.spans.push_back({ 0, static_cast<int64_t>(destination), static_cast<int64_t>(width) });
+    }
+    if (mask) {
+        return MaskedJoined(selection, slices.data(), capacity, out, width);
+    }
+    auto started = out.times.Now();
+    if (!std::is_sorted(pieces.begin(), pieces.end())) {
+        SortPieces(pieces, 0, lengths.size());
+    }
+    const auto sorted = out.times.Now();
+    out.times.sort = sorted - started;
+    JoinedMerge merge(width);
+    for (const auto &piece : pieces) {
+        const auto p = piece.Unpack();
+        if (!merge.Append(out, p.key, p.source)) {
+            return false;
+        }
+        out.spans[p.index][0] = static_cast<int64_t>(out.size - width);
+    }
+    out.times.merge = out.times.Now() - sorted;
+    out.copied = selection.items.size() * width;
+    return true;
+}
+
 template <typename T>
 inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::vector<uint64_t> &lengths,
                                          const std::vector<Slice> &slices, const Layout &src, const Layout &dst,
@@ -920,6 +1068,20 @@ inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::
                       && dst.segments[1][0] == dst.segments[0][2]
                       && dst.segments[0][2] + dst.segments[1][2] == dst.bytes;
     result->ranges.reserve(joined ? count / 2 : count);
+    if (std::is_same_v<T, PackedPiece> && bounds.size() == 1 && src.rows == 64 && src.segments.size() == 1
+        && LinearPlanEnabled() && FastRowsEnabled() && DensePlanEnabled()) {
+        const auto width = src.segments[0][2];
+        if (src.bytes == width * 64 && src.segments[0] == Segment{ 0, width, width }
+            && dst.segments[0] == src.segments[0] && count <= MAX_BYTES / width) {
+            if (!LinearRows(selection, lengths, slices, src, dst, bounds.front(), *result)) {
+                return nullptr;
+            }
+            if (std::find(result->sizes.begin(), result->sizes.end(), 0) != result->sizes.end()) {
+                throw std::invalid_argument("Unused native parent");
+            }
+            return result;
+        }
+    }
     const bool direct = std::is_same_v<T, PackedPiece> && joined && pair && bounds.size() == 1
                         && DensePlanEnabled() && FastRowsEnabled() && !policy.gapBytes && !C4PlanesEnabled();
     if (!direct) {

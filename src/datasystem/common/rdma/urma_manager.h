@@ -27,6 +27,7 @@
 #include <tbb/concurrent_hash_map.h>
 
 #include "datasystem/common/rdma/native_read_plan.h"
+#include "datasystem/common/rdma/native_read_wr.h"
 #include "datasystem/common/rdma/native_poll.h"
 #include "datasystem/common/rdma/packed_rails.h"
 #include "datasystem/common/rdma/urma_async_event_handler.h"
@@ -89,6 +90,23 @@ public:
         return urmaResource_ == nullptr ? 0 : urmaResource_->GetMaxReadSize();
     }
 
+    class NativeReadBatch {
+    public:
+        const UrmaRemoteSegmentMap::const_accessor *Source(uint64_t base) const { return sources_.Find(base); }
+        size_t PinnedSources() const { return sources_.Size(); }
+
+    private:
+        friend class UrmaManager;
+        UrmaManager *owner_ = nullptr;
+        const urma_read::Endpoint *endpoint_ = nullptr;
+        TbbUrmaConnectionMap::const_accessor connection_;
+        UrmaLocalSegmentMap::const_accessor local_;
+        urma_read::SegmentPins<UrmaRemoteSegmentMap::const_accessor> sources_;
+        UrmaConnection::ReadJettys jettys_;
+    };
+
+    Status PinNativeRead(const urma_read::Endpoint &peer, const std::vector<urma_read::Piece> &pieces, bool uniform,
+                         NativeReadBatch &batch);
     Status CheckNativeReadSegments(const urma_read::Endpoint &peer, const std::vector<urma_read::Piece> &pieces,
                                    size_t begin);
     static bool TraceNativeReads();
@@ -97,7 +115,7 @@ public:
         return nativeEventMode_ <= 3 ? (1U << nativeEventMode_) : 0;
     }
     Status PostNativeReads(const urma_read::Endpoint &peer, const urma_read::Piece *pieces, size_t count,
-                           urma_read::Submitted &out, uint64_t &posts);
+                           urma_read::Submitted &out, uint64_t &posts, const NativeReadBatch *batch = nullptr);
     Status WaitNativeReads(const urma_read::Submitted &submitted, const std::function<int64_t()> &remainingMs,
                            uint64_t &completed);
 
@@ -742,8 +760,11 @@ private:
                                                 urma_read::ChainTrace>;
     std::unique_ptr<NativeRoutes> nativeRoutes_;
     bool MaterializeRead(uint64_t requestId, std::shared_ptr<UrmaEvent> &event);
+    Status BindReadDestination(const urma_read::Endpoint &peer, UrmaLocalSegmentMap::const_accessor &destination);
     uint32_t nativeEventMode_ = 0;
     uint32_t nativeChainRoutes_ = 0;
+    uint32_t nativeCqFold_ = 0;
+    uint32_t nativeGroupBlock_ = 0;
     uint32_t nativeWaitSpinUs_ = 0;
     uint32_t nativeWrMetrics_ = 1;
     uint32_t nativeBatchMetrics_ = 0;

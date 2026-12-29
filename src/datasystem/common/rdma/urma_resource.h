@@ -561,9 +561,15 @@ public:
      */
     std::shared_ptr<UrmaJetty> GetJetty() const;
 
+    struct ReadJettys {
+        std::array<std::shared_ptr<UrmaJetty>, urma_read::ReadCredits::MAX_JETTIES> lanes;
+        urma_read::ReadCredits::Queues queues{};
+    };
+
+    Status PinNativeReadJettys(UrmaResource &resource, ReadJettys &snapshot);
     Status PrepareNativeReadJettys(UrmaResource &resource);
     Status ReserveNativeReadJetty(UrmaResource &resource, size_t count, urma_read::Submitted &submitted,
-                                  std::shared_ptr<UrmaJetty> &jetty);
+                                  std::shared_ptr<UrmaJetty> &jetty, const ReadJettys *snapshot = nullptr);
 
     /**
      * @brief Recreate the connection Jetty for a failed request Jetty.

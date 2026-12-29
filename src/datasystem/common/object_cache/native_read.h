@@ -24,6 +24,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include "datasystem/common/object_cache/native_row_plan.h"
 #include "datasystem/common/rdma/fast_transport_manager_wrapper.h"
 #include "datasystem/common/util/uuid_generator.h"
 #include "datasystem/protos/object_posix.pb.h"
@@ -458,6 +459,7 @@ struct Session {
     uint64_t queueWaitNs = 0;
     uint64_t proxyFloor = 0;
     std::unordered_map<std::string, NativeReadGrantPb> bindings;
+    native_rows::BindingIndex<decltype(bindings)> physical;
     std::unordered_map<std::string, std::string> peers;
     std::unordered_set<std::string> proxyKeys;
     std::unordered_set<std::string> pendingDrops;
@@ -485,6 +487,7 @@ struct Session {
     void Invalidate(const std::vector<std::string> &keys)
     {
         for (const auto &key : keys) {
+            physical.Invalidate(key);
             bindings.erase(key);
             proxyKeys.erase(key);
             pendingDrops.insert(key);
@@ -588,6 +591,7 @@ struct Session {
         proxyKeys.clear();
         pendingDrops.clear();
         pendingPeers.clear();
+        physical.Clear();
         bindings.clear();
         grants = {};
         counters["pending_drops"] = 0;

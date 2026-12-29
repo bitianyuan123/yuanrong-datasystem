@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 #include <random>
+#include <thread>
 #include "datasystem/common/rdma/native_read_plan.h"
 #include "datasystem/common/object_cache/native_row_index.h"
 
@@ -25,6 +26,177 @@ const Layout c4{ 64, 37440, { { 0, 576, 576 }, { 36864, 8, 8 } } };
 const Layout linear{ 1, 584, { { 0, 576, 576 }, { 576, 8, 8 } } };
 
 const Layout interleaved{ 64, 37376, { { 0, 584, 576 }, { 576, 584, 8 } } };
+
+TEST(NativeRows, ExactLinearRowsMatchWidePlanIncludingLastBlockPadding)
+{
+    auto rows = std::vector<Row>{};
+    for (int64_t n = 0; n < 192; ++n) {
+        rows.push_back({ 0, (n * 7) % 159, 191 - n });
+    }
+    auto selected = Select(rows, 64, rows.size());
+    for (uint64_t width : { 584, 656 }) {
+        const Layout source{ 64, width * 64, { { 0, width, width } } };
+        const Layout target{ 32, width * 32 + 4096, { { 0, width, width } } };
+        const uint64_t end = 6 * target.bytes - 4096;
+        auto next = Select({ { 0, 1, 32 } }, 64, 33);
+        EXPECT_THROW(Build(*next, { source.bytes }, { { 0, 0 } }, source, target, { target.bytes - 1 }),
+                     std::invalid_argument);
+        std::vector<Slice> slices;
+        for (const auto &page : selected->pages) {
+            slices.push_back({ 0, std::get<1>(page) * source.bytes });
+        }
+        for (auto pages : { 64U, 65U }) {
+            const std::vector<uint64_t> lengths{ pages * source.bytes };
+            auto plan = Build(*selected, lengths, slices, source, target, { end });
+            auto ref = BuildSorted<Piece>(*selected, lengths, slices, source, target, { end });
+            ASSERT_TRUE(plan && ref);
+            EXPECT_EQ(plan->linearPlan, DensePlanEnabled() && FastRowsEnabled() && LinearPlanEnabled());
+            EXPECT_EQ(plan->maskedJoined, plan->linearPlan && pages == 64 && RowMaskEnabled());
+            EXPECT_EQ(plan->spans, ref->spans);
+            EXPECT_EQ(plan->sizes, ref->sizes);
+            EXPECT_EQ(plan->copied, rows.size() * width);
+            EXPECT_EQ(plan->size, 159 * width);
+            ASSERT_EQ(plan->ranges.size(), 1U);
+            EXPECT_EQ(plan->ranges[0].offset, 0U);
+            EXPECT_EQ(plan->ranges[0].length, plan->size);
+            EXPECT_THROW(Build(*selected, lengths, slices, source, target, { end - 1 }), std::invalid_argument);
+        }
+        slices.back()[1]++;
+        EXPECT_THROW(Build(*selected, { source.bytes * 64 }, slices, source, target, { end }), std::invalid_argument);
+    }
+}
+
+TEST(NativeRows, SessionIndexChecksCollisionsAndDropsBeforeRebind)
+{
+    using Bindings = std::unordered_map<std::string, unsigned>;
+    std::string a("authority-a"), b("authority-b");
+    auto bucket = [](std::string_view text) { return std::hash<std::string_view>{}(text) % 64; };
+    for (int i = 0; bucket(a) != bucket(b) && i < 4096; ++i) {
+        b = std::to_string(i);
+    }
+    ASSERT_EQ(bucket(a), bucket(b));
+    Bindings bindings{ { a, 71 }, { b, 73 } };
+    BindingIndex<Bindings> index;
+    ParentNames names{ std::make_shared<ParentName>(a), std::make_shared<ParentName>(b) };
+    size_t hits = 0;
+    auto first = index.Resolve(bindings, names, hits);
+    ASSERT_EQ(first.size(), 2U);
+    EXPECT_EQ(*first[0], 71U);
+    EXPECT_EQ(*first[1], 73U);
+    EXPECT_EQ(hits, 0U);
+    bindings.rehash(1000);
+    const ParentNames single{ names.back() };
+    auto same = index.Resolve(bindings, single, hits);
+    ASSERT_EQ(same.size(), 1U);
+    EXPECT_EQ(hits, 1U);
+    index.Invalidate(b);
+    bindings.erase(b);
+    EXPECT_TRUE(index.Resolve(bindings, single, hits).empty());
+    bindings.emplace(b, 79);
+    auto next = index.Resolve(bindings, single, hits);
+    ASSERT_EQ(next.size(), 1U);
+    EXPECT_EQ(*next.front(), 79U);
+    EXPECT_EQ(hits, 0U);
+    index.Clear();
+    bindings.clear();
+    EXPECT_TRUE(index.Resolve(bindings, names, hits).empty());
+}
+
+TEST(NativeRowIndex, ParallelSnapshotPinsEachGrantAndRejectsRevocation)
+{
+    auto jobs = [](size_t count, const std::function<void(size_t)> &run) {
+        std::vector<std::thread> workers;
+        for (size_t i = 1; i < count; ++i) {
+            workers.emplace_back(run, i);
+        }
+        run(0);
+        for (auto &worker : workers) {
+            worker.join();
+        }
+        return true;
+    };
+    const Layout src{ 64, 64 * 656, { { 0, 656, 656 } } };
+    const Layout dst{ 1, 656, { { 0, 656, 656 } } };
+    auto pool = std::make_shared<Domain>(true, jobs);
+    auto scope = std::make_shared<Scope>(pool);
+    auto table = std::make_shared<Table>(pool, 64);
+    std::shared_ptr<Grant> grant;
+    std::vector<Row> rows;
+    for (int64_t p = 0; p < 4096; ++p) {
+        if (p % 64 == 0) {
+            grant = std::make_shared<Grant>(scope, std::to_string(p / 128), 64 * src.bytes, src.bytes);
+        }
+        table->Set(p, grant, p % 64 * src.bytes, UINT64_MAX);
+        rows.push_back({ 0, p * 64, p });
+    }
+    auto sel = Select(rows, 64, rows.size());
+    auto invoke = [&] {
+        return Lookup(pool, *sel, { { { 0, table } } }, src, dst, { rows.size() * dst.bytes });
+    };
+    auto lease = invoke();
+    ASSERT_TRUE(lease);
+    const auto plan = lease->plan;
+    EXPECT_TRUE(ValidReadPlan(*plan));
+    EXPECT_EQ(plan->parallelShards, pool->Jobs(sel->pages.size()) > 1 ? pool->Jobs(sel->pages.size()) : 0U);
+    EXPECT_EQ(plan->parents.empty(), !(FastRowsEnabled() && CompactPlanEnabled()));
+    EXPECT_EQ(lease->grants.size(), 64U);
+    ASSERT_EQ(plan->KeyCount(), 32U);
+    EXPECT_EQ(plan->Key(31), "31");
+    EXPECT_FALSE(ValidReadPlan(*plan, 1));
+    EXPECT_TRUE(ValidReadPlan(*plan, 2));
+    EXPECT_EQ(plan->size, 2048 * 656U);
+    EXPECT_EQ(plan->spans.front()[0], plan->spans[64][0]);
+    EXPECT_FALSE(grant->Retire());
+    grant->Revoke(63 * src.bytes);
+    EXPECT_FALSE(invoke());
+    EXPECT_FALSE(scope->Close());
+    lease->Release();
+    EXPECT_TRUE(grant->Retire());
+    EXPECT_TRUE(scope->Close());
+    EXPECT_FALSE(invoke());
+    if (!plan->parents.empty()) {
+        plan->parents[1] = plan->parents[0];
+        EXPECT_FALSE(ValidReadPlan(*plan));
+        plan->parents[0].reset();
+        EXPECT_FALSE(ValidReadPlan(*plan));
+    }
+}
+
+TEST(NativeRowIndex, DenseChunkAndOrdinalHintsSurviveReorderEraseAndSparseReuse)
+{
+    auto domain = std::make_shared<Domain>(true);
+    auto scope = std::make_shared<Scope>(domain);
+    auto table = std::make_shared<Table>(domain, 64);
+    constexpr int64_t distant = int64_t{ 1 } << 32;
+    auto page = [&](uint64_t id, std::string key) {
+        auto grant = std::make_shared<Grant>(scope, key, interleaved.bytes, interleaved.bytes);
+        table->Set(id, grant, 0, UINT64_MAX);
+    };
+    page(0, "first");
+    page(distant, "far");
+    page(64, "next");
+    EXPECT_LT(table->StorageBytes(), 512U);
+    const Tables layers{ { { 0, table } } };
+    auto read = [&](int64_t a, int64_t b) {
+        auto rows = Select({ { 0, a * 64, 0 }, { 0, b * 64, 1 }, { 0, a * 64 + 1, 2 } }, 64, 3);
+        return Lookup(domain, *rows, layers, interleaved, linear, { 3 * linear.bytes });
+    };
+    auto old = read(0, 64);
+    auto flipped = read(64, 0);
+    ASSERT_TRUE(old && flipped);
+    EXPECT_EQ(flipped->plan->Key(1), "first");
+    table->Erase(0);
+    EXPECT_FALSE(read(0, 64));
+    page(0, "new");
+    auto fresh = read(0, distant);
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(fresh->plan->Key(0), "new");
+    EXPECT_EQ(fresh->plan->Key(1), "far");
+    EXPECT_EQ(old->plan->Key(0), "first");
+    table->Clear();
+    EXPECT_EQ(table->StorageBytes(), 0U);
+    EXPECT_FALSE(read(0, 64));
+}
 
 TEST(NativeRows, FullWidthSlotAndDestinationCollisionsRetainInputOrder)
 {

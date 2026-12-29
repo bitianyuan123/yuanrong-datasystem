@@ -536,25 +536,44 @@ Status UrmaConnection::PrepareNativeReadJettysLocked(UrmaResource &resource)
 #endif
 }
 
-Status UrmaConnection::ReserveNativeReadJetty(UrmaResource &resource, size_t count, urma_read::Submitted &submitted,
-                                             std::shared_ptr<UrmaJetty> &jetty)
+Status UrmaConnection::PinNativeReadJettys(UrmaResource &resource, ReadJettys &snapshot)
 {
     std::lock_guard<std::mutex> lock(jettyMutex_);
     RETURN_IF_NOT_OK(PrepareNativeReadJettysLocked(resource));
+    for (size_t i = 0; i < resource.NativeReadJettys(); ++i) {
+        auto &lane = SendJetty(i);
+        CHECK_FAIL_RETURN_STATUS(lane && lane->IsValid(), K_URMA_ERROR, "Unavailable native READ Jetty");
+        snapshot.lanes[i] = lane;
+        snapshot.queues[i] = &lane->nativeReadCredits_;
+    }
+    return Status::OK();
+}
+
+Status UrmaConnection::ReserveNativeReadJetty(UrmaResource &resource, size_t count, urma_read::Submitted &submitted,
+                                             std::shared_ptr<UrmaJetty> &jetty, const ReadJettys *snapshot)
+{
+    std::unique_lock<std::mutex> lock(jettyMutex_, std::defer_lock);
+    if (!snapshot) {
+        lock.lock();
+        RETURN_IF_NOT_OK(PrepareNativeReadJettysLocked(resource));
+    }
     const auto size = resource.NativeReadJettys();
     CHECK_FAIL_RETURN_STATUS(submitted.laneCount && submitted.laneCount <= size
                                  && submitted.lane < submitted.laneCount,
                              K_INVALID, "Native READ Jetty window exceeds configured pool");
-    urma_read::ReadCredits::Queues queues;
-    for (size_t i = 0; i < size; ++i) {
-        queues[i] = &SendJetty(i)->nativeReadCredits_;
+    urma_read::ReadCredits::Queues temporary;
+    if (!snapshot) {
+        for (size_t i = 0; i < size; ++i) {
+            temporary[i] = &SendJetty(i)->nativeReadCredits_;
+        }
     }
+    const auto &queues = snapshot ? snapshot->queues : temporary;
     const urma_read::ReadCredits::Window window{ submitted.laneBase, submitted.laneCount, submitted.lane,
                                                 submitted.strictWindow, submitted.sqWrLimit };
     const auto slot = urma_read::ReadCredits::TryTakeLeast(queues, size, window, count, submitted.creditEpoch,
                                                           &submitted.sqGranted);
     CHECK_FAIL_RETURN_STATUS(slot < size, K_URMA_ERROR, "No valid native READ Jetty");
-    jetty = SendJetty(slot);
+    jetty = snapshot ? snapshot->lanes[slot] : SendJetty(slot);
     submitted.lane = static_cast<uint32_t>(slot);
     submitted.credits = std::shared_ptr<urma_read::ReadCredits>(jetty, queues[slot]);
     if (submitted.creditEpoch) {

@@ -26,7 +26,44 @@
 #include "datasystem/common/object_cache/native_row_plan.h"
 
 namespace datasystem::native_rows {
+inline bool PhysicalIndexEnabled()
+{
+    static const bool enabled = [] {
+        const auto *setting = std::getenv("DS_NATIVE_READ_PHYSICAL_INDEX");
+        const auto *concurrency = std::getenv("DS_NATIVE_READ_CONCURRENCY");
+        return setting && std::string_view(setting) == "1" && (!concurrency || std::string_view(concurrency) == "1")
+               && FastRowsEnabled() && CompactPlanEnabled();
+    }();
+    return enabled;
+}
+
+inline size_t PlannerThreads()
+{
+    static const size_t threads = [] {
+        const char *setting = std::getenv("DS_NATIVE_READ_PLAN_THREADS");
+        if (!setting) {
+            return size_t{ 1 };
+        }
+        const auto text = std::string_view(setting);
+        if (text.size() != 1 || text.front() < '1' || text.front() > '8') {
+            throw std::invalid_argument("Expected DS_NATIVE_READ_PLAN_THREADS=1..8");
+        }
+        return static_cast<size_t>(text.front() - '0');
+    }();
+    return threads;
+}
+
+using RowJobs = bool (*)(size_t, const std::function<void(size_t)> &);
+
 struct Domain {
+    explicit Domain(bool client = false, RowJobs run = nullptr) : clientIndex(client), runJobs(run) {}
+    const bool clientIndex;
+    const RowJobs runJobs;
+    size_t Jobs(size_t count) const
+    {
+        return runJobs && count >= 2048 ? std::min(PlannerThreads(), count / 1024) : 1;
+    }
+
     std::mutex mutex;
 };
 
@@ -48,9 +85,9 @@ struct Scope {
     bool closed = false;
 };
 
-struct Grant {
+struct Grant : ParentName {
     Grant(std::shared_ptr<Scope> owner, std::string name, uint64_t bytes, uint64_t stride)
-        : scope(std::move(owner)), key(std::move(name)), size(bytes), pageBytes(stride)
+        : ParentName(std::move(name)), scope(std::move(owner)), size(bytes), pageBytes(stride)
     {
         if (key.empty() || !pageBytes || !size || size % pageBytes || size / pageBytes > live.size()) {
             throw std::invalid_argument("Invalid native extent geometry");
@@ -82,12 +119,11 @@ struct Grant {
     }
 
     const std::shared_ptr<Scope> scope;
-    const std::string key;
-    const size_t keyHash = FastRowsEnabled() ? std::hash<std::string_view>{}(key) : 0;
     const uint64_t size;
     const uint64_t pageBytes;
     std::bitset<1024> live;
     size_t active = 0;
+    uint16_t lastOrdinal = 0;
     bool retired = false;
 };
 
@@ -106,6 +142,9 @@ public:
         }
     }
 
+    Table(const Table &) = delete;
+    Table &operator=(const Table &) = delete;
+
     void Set(uint64_t page, const std::shared_ptr<Grant> &grant, uint64_t offset, uint64_t mask)
     {
         std::lock_guard<std::mutex> lock(domain->mutex);
@@ -118,7 +157,15 @@ public:
             }
             grant->live.set(grant->Slot(offset));
         }
-        chunks_[page / WIDTH].Put(page % WIDTH, { grant, offset, mask });
+        const auto id = page / WIDTH;
+        auto &chunk = chunks_[id];
+        chunk.Put(page % WIDTH, { grant, offset, mask });
+        if (domain->clientIndex && id < MAX_DIRECT && id <= 2 * chunks_.size()) {
+            if (id >= direct_.size()) {
+                direct_.resize(id + 1);
+            }
+            direct_[id] = &chunk;
+        }
     }
 
     void Erase(uint64_t page)
@@ -126,6 +173,9 @@ public:
         std::lock_guard<std::mutex> lock(domain->mutex);
         auto it = chunks_.find(page / WIDTH);
         if (it != chunks_.end() && it->second.Erase(page % WIDTH)) {
+            if (it->first < direct_.size()) {
+                direct_[it->first] = nullptr;
+            }
             chunks_.erase(it);
         }
     }
@@ -135,16 +185,25 @@ public:
         decltype(chunks_) old;
         std::lock_guard<std::mutex> lock(domain->mutex);
         old.swap(chunks_);
+        decltype(direct_){}.swap(direct_);
     }
 
     const Entry *FindLocked(uint64_t page, uint64_t &offset) const
     {
-        auto it = chunks_.find(page / WIDTH);
+        const auto id = page / WIDTH;
         const auto slot = page % WIDTH;
-        if (it == chunks_.end() || !(it->second.present & (uint64_t{ 1 } << slot))) {
+        const Chunk *found = id < direct_.size() ? direct_[id] : nullptr;
+        if (!found) {
+            const auto it = chunks_.find(id);
+            if (it == chunks_.end()) {
+                return nullptr;
+            }
+            found = &it->second;
+        }
+        const auto &chunk = *found;
+        if (!(chunk.present & (uint64_t{ 1 } << slot))) {
             return nullptr;
         }
-        const auto &chunk = it->second;
         if (chunk.dense) {
             const auto &entry = (*chunk.dense)[slot];
             offset = entry.offset;
@@ -157,7 +216,7 @@ public:
     size_t StorageBytes() const
     {
         std::lock_guard<std::mutex> lock(domain->mutex);
-        size_t bytes = 0;
+        size_t bytes = direct_.capacity() * sizeof(const Chunk *);
         for (const auto &[id, chunk] : chunks_) {
             bytes += sizeof(Chunk) + (chunk.dense ? sizeof(*chunk.dense) : 0);
         }
@@ -220,7 +279,9 @@ private:
             return !present;
         }
     };
+    static constexpr size_t MAX_DIRECT = 4096;
     std::unordered_map<uint64_t, Chunk> chunks_;
+    std::vector<const Chunk *> direct_;
 };
 
 using Tables = std::vector<std::unordered_map<uint64_t, std::shared_ptr<Table>>>;
@@ -248,24 +309,73 @@ struct Indexed {
         }
     }
 
+    struct Resolved {
+        const Entry *entry = nullptr;
+        uint64_t offset = 0;
+    };
+
+    static bool Live(const Grant &grant, uint64_t bytes, uint64_t offset)
+    {
+        return grant.pageBytes == bytes && !grant.retired && !grant.scope->closed && grant.live.test(offset / bytes);
+    }
+
+    // The caller holds the domain mutex through the join. Helpers only read the tables
+    // and live bits. The caller alone updates ordinals and pins grants before unlocking.
+    void ReadPages(const Selection &sel, const Tables::value_type &tables, size_t first, size_t end,
+                   uint64_t bytes, std::vector<Resolved> &out) const
+    {
+        const Table *table = nullptr;
+        uint64_t owner = 0;
+        for (size_t i = first; i < end; ++i) {
+            const auto &[slot, page, mask, highest] = sel.pages[i];
+            if (!table || slot != owner) {
+                const auto it = tables.find(slot);
+                if (it == tables.end() || !it->second || it->second->domain != domain
+                    || it->second->pageRows != sel.pageRows) {
+                    return;
+                }
+                table = it->second.get();
+                owner = slot;
+            }
+            const auto *entry = table->FindLocked(page, out[i].offset);
+            if (!entry || !mask || (mask & ~entry->mask)
+                || (entry->grant && !Live(*entry->grant, bytes, out[i].offset))) {
+                return;
+            }
+            out[i].entry = entry;
+        }
+    }
+
     bool Snapshot(const Selection &sel, const Tables &layers, uint64_t bytes, std::vector<size_t> &local,
                   std::vector<Slice> &slices, RowPolicy &policy)
     {
         if (sel.pages.empty() || layers.size() > MAX_SPANS / sel.pages.size()) {
             return false;
         }
-        Ordinals unique(layers.size() * sel.pages.size());
+        const bool hinted = domain->clientIndex;
+        std::optional<Ordinals> unique;
+        if (!hinted) {
+            unique.emplace(layers.size() * sel.pages.size());
+        }
         grants.reserve(std::min<size_t>(64, layers.size() * sel.pages.size()));
+        const auto jobs = layers.size() == 1 ? domain->Jobs(sel.pages.size()) : 1;
+        std::vector<Resolved> resolved(jobs > 1 ? sel.pages.size() : 0);
         const auto start = policy.times.Now();
         std::lock_guard<std::mutex> lock(domain->mutex);
         policy.times.lockWait = policy.times.Now() - start;
+        if (jobs > 1 && domain->runJobs(jobs, [&](size_t part) {
+            ReadPages(sel, layers.front(), resolved.size() * part / jobs, resolved.size() * (part + 1) / jobs,
+                      bytes, resolved);
+        })) {
+            parallelShards = jobs;
+        }
         for (size_t layer = 0; layer < layers.size(); ++layer) {
             const Table *table = nullptr;
             uint64_t owner = 0;
             size_t next = 0;
             for (size_t i = 0; i < sel.pages.size(); ++i) {
                 const auto &[slot, page, mask, highest] = sel.pages[i];
-                if (!table || slot != owner) {
+                if (!parallelShards && (!table || slot != owner)) {
                     auto it = layers[layer].find(slot);
                     if (it == layers[layer].end() || !it->second || it->second->domain != domain
                         || it->second->pageRows != sel.pageRows) {
@@ -274,9 +384,9 @@ struct Indexed {
                     owner = slot;
                     table = it->second.get();
                 }
-                uint64_t offset = 0;
-                const auto *entry = table->FindLocked(page, offset);
-                if (!entry || !mask || (mask & ~entry->mask)) {
+                uint64_t offset = parallelShards ? resolved[i].offset : 0;
+                const auto *entry = parallelShards ? resolved[i].entry : table->FindLocked(page, offset);
+                if (!entry || (!parallelShards && (!mask || (mask & ~entry->mask)))) {
                     return false;
                 }
                 if (entry->mask != UINT64_MAX) {
@@ -293,14 +403,13 @@ struct Indexed {
                     ++next;
                     continue;
                 }
-                if (!g || g->pageBytes != bytes || g->retired || g->scope->closed
-                    || !g->live.test(offset / bytes)) {
+                if (!g || (!parallelShards && !Live(*g, bytes, offset))) {
                     return false;
                 }
-                auto &id = unique.Find(reinterpret_cast<uintptr_t>(g.get()), [&](size_t j) {
+                auto &id = hinted ? g->lastOrdinal : unique->Find(reinterpret_cast<uintptr_t>(g.get()), [&](size_t j) {
                     return grants[j] == g;
                 });
-                if (!id) {
+                if (!id || (hinted && (id > grants.size() || grants[id - 1] != g))) {
                     grants.push_back(g);
                     id = static_cast<uint16_t>(grants.size());
                 }
@@ -325,6 +434,7 @@ struct Indexed {
     size_t pages = 0;
     size_t count = 0;
     size_t scopes = 0;
+    size_t parallelShards = 0;
     bool pinned = false;
 };
 
@@ -356,7 +466,8 @@ inline size_t MapParents(const std::vector<std::shared_ptr<Grant>> &grants, std:
 }
 
 inline size_t FlatParents(const std::vector<std::shared_ptr<Grant>> &grants, std::vector<Slice> &slices,
-                          std::vector<std::string> &keys, std::vector<uint64_t> &lengths)
+                          std::vector<std::string> &keys, std::vector<uint64_t> &lengths,
+                          ParentNames *borrowed = nullptr)
 {
     Ordinals scopes(grants.size()), parents(grants.size());
     std::vector<uint16_t> ids;
@@ -370,11 +481,17 @@ inline size_t FlatParents(const std::vector<std::shared_ptr<Grant>> &grants, std
             scopeId = static_cast<uint16_t>(i + 1);
             ++scopeCount;
         }
-        auto &id = parents.Find(g->keyHash, [&](size_t j) { return keys[j] == g->key; });
+        auto &id = parents.Find(g->keyHash, [&](size_t j) {
+            return (borrowed ? (*borrowed)[j]->key : keys[j]) == g->key;
+        });
         if (!id) {
-            keys.push_back(g->key);
+            if (borrowed) {
+                borrowed->push_back(g);
+            } else {
+                keys.push_back(g->key);
+            }
             lengths.push_back(g->size);
-            id = static_cast<uint16_t>(keys.size());
+            id = static_cast<uint16_t>(lengths.size());
         } else if (lengths[id - 1] != g->size) {
             throw std::invalid_argument("Inconsistent native parent length");
         } else if (ids.empty()) {
@@ -427,9 +544,15 @@ inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, co
     std::vector<uint64_t> lengths;
     std::vector<std::string> keys;
     lengths.reserve(out->grants.size());
-    keys.reserve(out->grants.size());
     const bool fast = FastRowsEnabled();
-    out->scopes = fast ? FlatParents(out->grants, slices, keys, lengths)
+    const bool borrow = fast && domain->clientIndex && CompactPlanEnabled();
+    ParentNames parents;
+    if (borrow) {
+        parents.reserve(out->grants.size());
+    } else {
+        keys.reserve(out->grants.size());
+    }
+    out->scopes = fast ? FlatParents(out->grants, slices, keys, lengths, borrow ? &parents : nullptr)
                        : MapParents(out->grants, slices, keys, lengths);
     const auto &selected = remote ? *remote : sel;
     const auto deduped = times.Now();
@@ -439,9 +562,11 @@ inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, co
         return nullptr;
     }
     out->plan->times.build = times.Now() - deduped;
+    out->plan->parents = std::move(parents);
     out->plan->keys = std::move(keys);
     out->pages = slices.size();
     out->count = selected.items.size();
+    out->plan->parallelShards = out->parallelShards;
     out->plan->fastIndexed = fast;
     return out;
 }

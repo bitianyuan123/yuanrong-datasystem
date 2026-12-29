@@ -135,9 +135,14 @@ UrmaManager::UrmaManager()
     VLOG(RPC_LOG_LEVEL) << "UrmaManager::UrmaManager()";
     nativeEventMode_ = GetUint32FromEnv("DS_NATIVE_READ_EVENTS", 0);
     nativeChainRoutes_ = GetUint32FromEnv("DS_NATIVE_READ_CHAIN_ROUTES", 0);
+    nativeCqFold_ = GetUint32FromEnv("DS_NATIVE_READ_CQ_FOLD", 0);
+    nativeGroupBlock_ = GetUint32FromEnv("DS_NATIVE_READ_GROUP_BLOCK", 0);
     nativeWaitSpinUs_ = GetUint32FromEnv("DS_NATIVE_READ_WAIT_SPIN_US", 0);
     nativeWrMetrics_ = GetUint32FromEnv("DS_NATIVE_READ_WR_METRICS", 1);
     nativeBatchMetrics_ = GetUint32FromEnv("DS_NATIVE_READ_BATCH_METRICS", 0);
+    if (nativeCqFold_ || nativeGroupBlock_) {
+        LOG(INFO) << "[URMA_NATIVE_READ_GROUPS] cq_fold=" << nativeCqFold_ << " group_block=" << nativeGroupBlock_;
+    }
     if (nativeEventMode_ == 2) {
         nativeSlots_ = std::make_unique<urma_read::DirectEvents<UrmaEvent>>();
     } else if (nativeEventMode_ == 3) {
@@ -1023,6 +1028,8 @@ Status UrmaManager::ServerEventHandleThreadMain(size_t shard)
                   << " spins=" << s.spins << " rests=" << s.rests << " posted=" << s.kicks
                   << " rest_ns=" << s.restNs << " poll_errors=" << s.errors
                   << " run_cqes=" << s.runCqes << " active_poll_ns=" << s.activePollNs
+                  << " fold_cqes=" << s.foldCqes << " fold_locks=" << s.foldLocks
+                  << " fold_publishes=" << s.foldPublishes
                   << " dispatch_ns=" << s.dispatchNs;
     };
     uint64_t lastReport = 0;
@@ -1387,7 +1394,14 @@ Status UrmaManager::CheckCompletionRecordStatus(urma_cr_t completeRecords[], int
 
     // A later error for the same key in this poll must win before any success wakes a reader.
     if (candidateCount) {
-        if (source.config.runs && failedCompletedReqs.empty()
+        const auto locks = nativeCqFold_ == 1
+            ? nativeRoutes_->DispatchFolded(candidates.data(), candidateCount, source.timing, successCompletedReqs,
+                                            !failedCompletedReqs.empty(), source.stats.foldPublishes)
+            : 0;
+        if (locks) {
+            source.stats.foldCqes += candidateCount;
+            source.stats.foldLocks += locks;
+        } else if (source.config.runs && failedCompletedReqs.empty()
             && nativeRoutes_->DispatchRun(candidates.data(), candidateCount, source.timing, successCompletedReqs)) {
             source.stats.runCqes += candidateCount;
         } else {
@@ -1847,7 +1861,7 @@ namespace {
 struct ReadWork : urma_read::ReadDescriptors<urma_jfs_wr_t, urma_sge_t, urma_read::MAX_CHAIN> {
     Status Prepare(const urma_read::Piece *pieces, size_t count, const UrmaConnection &connection,
                    urma_target_seg_t *local, size_t dstSgeLimit, uint64_t maxBytes, uint32_t orderBits,
-                   urma_read::Submitted &out)
+                   urma_read::Submitted &out, const UrmaManager::NativeReadBatch *batch)
     {
         const bool planes = pieces[0].scaleDelta != 0;
         CHECK_FAIL_RETURN_STATUS(!planes || (dstSgeLimit >= 2 && maxBytes >= 584), K_INVALID, "Invalid C4 scatter");
@@ -1886,9 +1900,13 @@ struct ReadWork : urma_read::ReadDescriptors<urma_jfs_wr_t, urma_sge_t, urma_rea
             const auto &piece = pieces[i];
             if (remote == nullptr || remote->seg.ubva.va != piece.segment) {
                 current.release();
-                auto rc = connection.GetRemoteSeg(piece.segment, current);
-                CHECK_FAIL_RETURN_STATUS(rc.IsOk(), K_URMA_NEED_CONNECT, "Native READ requires an imported segment");
-                remote = current->second->Raw();
+                if (const auto *entry = batch ? batch->Source(piece.segment) : nullptr) {
+                    remote = (*entry)->second->Raw();
+                } else {
+                    auto rc = connection.GetRemoteSeg(piece.segment, current);
+                    CHECK_FAIL_RETURN_STATUS(rc.IsOk(), K_URMA_NEED_CONNECT, "Native READ requires an imported segment");
+                    remote = current->second->Raw();
+                }
             }
             CHECK_FAIL_RETURN_STATUS(remote && remote->seg.ubva.va == piece.segment && piece.source >= piece.segment
                                          && piece.source - piece.segment < remote->seg.len
@@ -1934,6 +1952,47 @@ struct ReadWork : urma_read::ReadDescriptors<urma_jfs_wr_t, urma_sge_t, urma_rea
     }
 };
 }  // namespace
+
+Status UrmaManager::BindReadDestination(const urma_read::Endpoint &peer,
+                                          UrmaLocalSegmentMap::const_accessor &destination)
+{
+    if (peer.requireRegistered) {
+        std::shared_lock<std::shared_timed_mutex> localLock(localMapMutex_);
+        CHECK_FAIL_RETURN_STATUS(localSegmentMap_->find(destination, peer.localBase), K_NOT_SUPPORTED,
+                                 "Native READ destination is not pre-registered on this rail");
+    } else {
+        RETURN_IF_NOT_OK(GetOrRegisterSegment(peer.localBase, peer.localSize, destination));
+    }
+    const auto &segment = destination->second;
+    CHECK_FAIL_RETURN_STATUS(segment && segment->Raw() && segment->Raw()->seg.ubva.va == peer.localBase,
+                             K_INVALID, "Missing native READ destination");
+    return Status::OK();
+}
+
+Status UrmaManager::PinNativeRead(const urma_read::Endpoint &peer, const std::vector<urma_read::Piece> &pieces,
+                                   bool uniform, NativeReadBatch &batch)
+{
+    CHECK_FAIL_RETURN_STATUS(!pieces.empty() && !batch.owner_, K_INVALID, "Invalid native READ batch");
+    {
+        std::shared_lock<std::shared_timed_mutex> lock(remoteMapMutex_);
+        CHECK_FAIL_RETURN_STATUS(urmaConnectionMap_.find(batch.connection_, peer.address) && batch.connection_->second
+                                     && batch.connection_->second->GetUrmaJfrInfo().uniqueInstanceId == peer.instanceId,
+                                 K_URMA_NEED_CONNECT, "Native READ requires a matching peer");
+    }
+    RETURN_IF_NOT_OK(BindReadDestination(peer, batch.local_));
+    const auto &connection = batch.connection_->second;
+    const auto bind = [&](uint64_t base, auto &entry) { return connection->GetRemoteSeg(base, entry).IsOk(); };
+    for (size_t i = 0; i < (uniform ? 1 : pieces.size()); ++i) {
+        if (!i || pieces[i].segment != pieces[i - 1].segment) {
+            CHECK_FAIL_RETURN_STATUS(batch.sources_.Bind(pieces[i].segment, bind), K_URMA_NEED_CONNECT,
+                                     "Native READ requires an imported segment");
+        }
+    }
+    RETURN_IF_NOT_OK(connection->PinNativeReadJettys(*urmaResource_, batch.jettys_));
+    batch.owner_ = this;
+    batch.endpoint_ = &peer;
+    return Status::OK();
+}
 
 Status UrmaManager::CheckNativeReadSegments(const urma_read::Endpoint &peer,
                                              const std::vector<urma_read::Piece> &pieces, size_t begin)
@@ -2006,10 +2065,11 @@ Status UrmaManager::RegisterReadBlock(const std::shared_ptr<NativeEventBlock> &b
 }
 
 Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_read::Piece *pieces, size_t count,
-                                    urma_read::Submitted &out, uint64_t &posts)
+                                    urma_read::Submitted &out, uint64_t &posts, const NativeReadBatch *batch)
 {
     const auto prepareStart = peer.trace ? urma_read::TraceNowNs() : 0;
     CHECK_FAIL_RETURN_STATUS(nativeChainRoutes_ <= 1 && nativeWaitSpinUs_ <= 1000
+                                 && nativeCqFold_ <= nativeChainRoutes_ && nativeGroupBlock_ <= peer.groupWait
                                  && (!nativeChainRoutes_ || (nativeRoutes_ && peer.groupWait))
                                  && (!nativeWaitSpinUs_ || peer.groupWait),
                              K_INVALID, "Invalid native READ chain routing or group wait spin");
@@ -2017,25 +2077,27 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
                              K_INVALID, "Invalid READ event mode or metric configuration");
     CHECK_FAIL_RETURN_STATUS(pieces && count && count <= urma_read::MAX_CHAIN && !out.count, K_INVALID,
                              "Invalid native READ chain");
-    std::shared_lock<std::shared_timed_mutex> lock(remoteMapMutex_);
+    std::shared_lock<std::shared_timed_mutex> lock(remoteMapMutex_, std::defer_lock);
     TbbUrmaConnectionMap::const_accessor found;
-    CHECK_FAIL_RETURN_STATUS(urmaConnectionMap_.find(found, peer.address) && found->second, K_URMA_NEED_CONNECT,
-                             "Native READ requires a connected peer");
-    auto connection = found->second;
-    CHECK_FAIL_RETURN_STATUS(connection->GetUrmaJfrInfo().uniqueInstanceId == peer.instanceId,
-                             K_URMA_NEED_CONNECT, "Stale native READ instance");
-    out.owner = connection;
     UrmaLocalSegmentMap::const_accessor segment;
-    if (peer.requireRegistered) {
-        std::shared_lock<std::shared_timed_mutex> localLock(localMapMutex_);
-        CHECK_FAIL_RETURN_STATUS(localSegmentMap_->find(segment, peer.localBase), K_NOT_SUPPORTED,
-                                 "Native READ destination is not pre-registered on this rail");
+    std::shared_ptr<UrmaConnection> connection;
+    urma_target_seg_t *local;
+    if (batch) {
+        CHECK_FAIL_RETURN_STATUS(batch->owner_ == this && batch->endpoint_ == &peer,
+                                 K_INVALID, "Mismatched native READ pin");
+        connection = batch->connection_->second;
+        local = batch->local_->second->Raw();
     } else {
-        RETURN_IF_NOT_OK(GetOrRegisterSegment(peer.localBase, peer.localSize, segment));
+        lock.lock();
+        CHECK_FAIL_RETURN_STATUS(urmaConnectionMap_.find(found, peer.address) && found->second, K_URMA_NEED_CONNECT,
+                                 "Native READ requires a connected peer");
+        connection = found->second;
+        CHECK_FAIL_RETURN_STATUS(connection->GetUrmaJfrInfo().uniqueInstanceId == peer.instanceId,
+                                 K_URMA_NEED_CONNECT, "Stale native READ instance");
+        RETURN_IF_NOT_OK(BindReadDestination(peer, segment));
+        local = segment->second->Raw();
     }
-    CHECK_FAIL_RETURN_STATUS(segment->second && segment->second->Raw()
-                                 && segment->second->Raw()->seg.ubva.va == peer.localBase,
-                             K_INVALID, "Missing native READ destination");
+    out.owner = connection;
     static const auto earlyCredit = GetUint32FromEnv("DS_NATIVE_READ_EARLY_CREDIT", 0);
     CHECK_FAIL_RETURN_STATUS(earlyCredit <= 1, K_INVALID, "Invalid DS_NATIVE_READ_EARLY_CREDIT");
     // With one destination SGE each piece costs exactly one credit. Reject before constructing a stalled chain.
@@ -2043,9 +2105,15 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     std::shared_ptr<UrmaJetty> jetty;
     auto reserve = [&]() -> Status {
         if (urmaResource_->NativeReadJettys() > 1) {
-            return connection->ReserveNativeReadJetty(*urmaResource_, count, out, jetty);
+            return connection->ReserveNativeReadJetty(*urmaResource_, count, out, jetty,
+                                                       batch ? &batch->jettys_ : nullptr);
         }
-        RETURN_IF_NOT_OK(GetJettyFromConnection(connection, jetty));
+        if (batch) {
+            jetty = batch->jettys_.lanes[0];
+            CHECK_FAIL_RETURN_STATUS(jetty->IsValid(), K_URMA_ERROR, "Connection Jetty was retired");
+        } else {
+            RETURN_IF_NOT_OK(GetJettyFromConnection(connection, jetty));
+        }
         out.credits = std::shared_ptr<urma_read::ReadCredits>(jetty, &jetty->nativeReadCredits_);
         if (!out.credits->TryTake(count, out.sqWrLimit, &out.sqGranted)) {
             out.blockedCredits = count;
@@ -2072,12 +2140,14 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     out.templatePost = peer.wrTemplate && ReadWork::FixedLayout(peer.dstSgeLimit, pieces[0].scaleDelta != 0);
     urma_read::ReadScratch<ReadWork> scratch(out.templatePost);
     auto &work = scratch.Get();
-    RETURN_IF_NOT_OK(work.Prepare(pieces, count, *connection, segment->second->Raw(), peer.dstSgeLimit,
-                                  std::min<uint64_t>(MaxNativeReadBytes(), UINT32_MAX), pollControl_.config.orderBits, out));
+    RETURN_IF_NOT_OK(work.Prepare(pieces, count, *connection, local, peer.dstSgeLimit,
+                                  std::min<uint64_t>(MaxNativeReadBytes(), UINT32_MAX), pollControl_.config.orderBits,
+                                  out, batch));
     count = work.numWr;
     if (peer.groupWait && count > 1) {
-        out.group = std::make_shared<urma_read::CompletionGroup<Event>>(count, peer.address, peer.instanceId,
-                                                                       peer.lazyWake);
+        using Group = urma_read::CompletionGroup<Event>;
+        out.group = nativeGroupBlock_ ? Group::NewInBlock(count, peer)
+                                      : std::make_shared<Group>(count, peer.address, peer.instanceId, peer.lazyWake);
     }
     if (peer.trace) {
         out.trace = std::make_shared<urma_read::ChainTrace>(count);

@@ -22,6 +22,45 @@
 #include <utility>
 
 namespace datasystem::urma_read {
+// Owned by one synchronous issuer call. Readers see a frozen table after preflight.
+template <class Accessor, size_t Capacity = 8>
+class SegmentPins {
+public:
+    template <class Import>
+    bool Bind(uint64_t base, Import resolve)
+    {
+        if (Find(base)) {
+            return true;
+        }
+        if (size_ == Capacity) {
+            Accessor temporary;
+            return resolve(base, temporary);
+        }
+        if (!resolve(base, entries_[size_])) {
+            return false;
+        }
+        keys_[size_++] = base;
+        return true;
+    }
+
+    const Accessor *Find(uint64_t base) const
+    {
+        for (size_t i = 0; i < size_; ++i) {
+            if (keys_[i] == base) {
+                return &entries_[i];
+            }
+        }
+        return nullptr;
+    }
+
+    size_t Size() const { return size_; }
+
+private:
+    std::array<uint64_t, Capacity> keys_;
+    std::array<Accessor, Capacity> entries_;
+    size_t size_ = 0;
+};
+
 // Checkout removes the only idle entry. Nested calls cannot overwrite the outer provider's input.
 template <class Work>
 class ReadScratch {

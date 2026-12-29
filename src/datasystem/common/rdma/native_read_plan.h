@@ -267,8 +267,33 @@ public:
         }
     }
 
-    const std::string &Address() const { return address_; }
-    const std::string &Instance() const { return instance_; }
+    static std::shared_ptr<CompletionGroup> NewInBlock(size_t count, const Endpoint &peer)
+    {
+        struct alignas(64) Slot {
+            std::optional<CompletionGroup> group;
+        };
+        struct Block {
+            size_t used = 0;
+            std::array<Slot, 8> slots;
+        };
+        static thread_local std::shared_ptr<Block> block;
+        if (!block || block->used == block->slots.size() || block->slots[0].group->Address() != peer.address
+            || block->slots[0].group->Instance() != peer.instanceId) {
+            auto fresh = std::make_shared<Block>();
+            fresh->slots[0].group.emplace(count, peer.address, peer.instanceId, peer.lazyWake);
+            fresh->used = 1;
+            block = std::move(fresh);
+            return std::shared_ptr<CompletionGroup>(block, &*block->slots[0].group);
+        }
+        auto &slot = block->slots[block->used].group.emplace(count, std::string{}, std::string{}, peer.lazyWake);
+        // Every alias owns the block. No slot is reset while late completion/error handlers retain it.
+        slot.identity_ = &*block->slots[0].group;
+        ++block->used;
+        return std::shared_ptr<CompletionGroup>(block, &slot);
+    }
+
+    const std::string &Address() const { return identity_->address_; }
+    const std::string &Instance() const { return identity_->instance_; }
     bool Armed() const { return (bits_.load(std::memory_order_acquire) & ARMED) != 0; }
     bool Ready() const { return (bits_.load(std::memory_order_acquire) & mask_) == mask_; }
 
@@ -330,6 +355,13 @@ public:
     }
 
 private:
+    template <typename, typename, typename, typename>
+    friend class ReadRoutes;
+
+    // The compact route holds its lock and has checked all IDs, ownership and failure bits.
+    bool CoversChain(size_t count) const { return count == count_; }
+    void PublishVerifiedChain() { Publish(mask_); }
+
     static uint64_t Mask(size_t count)
     {
         return (uint64_t{ 1 } << std::min(count, ROUTE_WIDTH)) - 1;
@@ -371,6 +403,7 @@ private:
     Signal signal_;
     const std::string address_;
     const std::string instance_;
+    const CompletionGroup *identity_ = this;
 };
 
 // Each SQ has a budget. Multiple SQs on one context share a completion budget.
@@ -1261,7 +1294,8 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         // With no admission the ordinary path handles blocking or draining an outstanding chain.
         const bool issuedRails = progress;
         pendingWork = issuedRails;
-        for (size_t rail = 0; !issuedRails && rail < plan.rails.size() && result.IsOk(); ++rail) {
+        const auto endRail = slice && slice->rail < plan.rails.size() ? slice->rail + 1 : plan.rails.size();
+        for (size_t rail = slice ? slice->rail : 0; !issuedRails && rail < endRail && result.IsOk(); ++rail) {
             const auto count = pieceCount(rail);
             const auto *pieces = slice ? slice->first : plan.rails[rail].data();
             auto &pos = next[rail];
