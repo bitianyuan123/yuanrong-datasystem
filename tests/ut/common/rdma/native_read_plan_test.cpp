@@ -58,6 +58,53 @@ struct Result {
     bool IsError() const { return !ok; }
 };
 
+TEST(NativeReadPlan, AutoFusionRequiresConsecutiveIdentityAndSamplesTheWholeBatch)
+{
+    struct Ref {
+        const Remote &remote;
+        const std::string &instanceId;
+    };
+    const Remote a, b;
+    const std::string epoch = "epoch";
+    const std::string copy = epoch;
+    std::vector<Ref> spans;
+    EXPECT_FALSE(PreferFusedPlan(spans));
+    spans.push_back({ a, epoch });
+    EXPECT_FALSE(PreferFusedPlan(spans));
+    spans.push_back({ a, copy });
+    spans.push_back({ b, copy });
+    EXPECT_FALSE(PreferFusedPlan(spans));
+    spans.push_back({ b, copy });
+    EXPECT_TRUE(PreferFusedPlan(spans));  // 1 of 3
+    spans.push_back({ a, epoch });
+    EXPECT_FALSE(PreferFusedPlan(spans));  // 1 of 4
+    for (const auto dense : { false, true }) {
+        spans.clear();
+        for (size_t i = 0; i < 5120; ++i) {
+            const bool repeat = dense || i < 64 || i >= 5056;
+            spans.push_back({ repeat || i % 2 ? a : b, epoch });
+        }
+        EXPECT_EQ(PreferFusedPlan(spans), dense);
+    }
+}
+
+TEST(NativeReadPlan, AutoFusionCannotBypassUnsampledRangeValidation)
+{
+    struct Ref {
+        const Remote &remote;
+        uint64_t offset;
+        uint64_t length;
+        const std::string &instanceId;
+    };
+    const Remote source;
+    const std::string epoch = "epoch";
+    std::vector<Ref> spans(1024, Ref{ source, 0, 584, epoch });
+    spans[29].offset = UINT64_MAX;
+    ASSERT_TRUE(PreferFusedPlan(spans));
+    Plan plan;
+    EXPECT_FALSE(Build(spans, 100, 1024 * 584, 4096, 1, 0, plan, 0, 0, false, false, PreferFusedPlan(spans)));
+}
+
 TEST(NativeReadPlan, FusedRowsMatchGenericPlanAcrossRailBoundaries)
 {
     for (size_t n : { 1u, 7u, 23u, 64u, 257u, 8192u }) {

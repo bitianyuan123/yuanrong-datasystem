@@ -658,6 +658,30 @@ inline ReadPartition Partition(size_t count, uint64_t bytes, size_t spans, uint3
     return { active, balance };
 }
 
+template <class Span>
+bool SameGrant(const Span &a, const Span &b)
+{
+    return &a.remote == &b.remote && &a.instanceId == &b.instanceId;
+}
+
+// Sampling only selects a planner. Both planners still validate the full batch before issuing any READ.
+template <class Span>
+bool PreferFusedPlan(const std::vector<Span> &spans)
+{
+    constexpr size_t maxPairs = 15;
+    if (spans.size() < 2) {
+        return false;
+    }
+    const auto pairs = std::min(spans.size() - 1, maxPairs);
+    const auto last = spans.size() - 2;
+    size_t reused = 0;
+    for (size_t i = 0; i < pairs; ++i) {
+        const auto index = pairs < maxPairs ? i : i * last / (maxPairs - 1);
+        reused += SameGrant(spans[index], spans[index + 1]);
+    }
+    return 3 * reused >= pairs;
+}
+
 // Grants remain immutable until drain. Only consecutive references to the same grant share peer validation.
 template <class Span>
 bool BuildFlatRows(const std::vector<Span> &spans, uint64_t destination, uint32_t limit, size_t start, Plan &plan)
@@ -676,7 +700,7 @@ bool BuildFlatRows(const std::vector<Span> &spans, uint64_t destination, uint32_
         for (; i < end; ++i) {
             const auto &span = spans[i];
             const auto &remote = span.remote;
-            if (!previous || &remote != &previous->remote || &span.instanceId != &previous->instanceId) {
+            if (!previous || !SameGrant(span, *previous)) {
                 segment = remote.seg_va();
                 if (!segment || remote.seg_data_offset() > UINT64_MAX - segment || !remote.client_id().empty()
                     || span.instanceId != first.instanceId || remote.request_address().host() != peer.host()
