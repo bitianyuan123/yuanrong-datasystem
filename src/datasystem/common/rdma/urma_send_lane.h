@@ -52,6 +52,9 @@ enum class UbNumaSrcChipPolicy : uint32_t {
 
 class UrmaSendLaneLease {
 public:
+    static constexpr uint64_t REQUEST_ID_MODULUS = uint64_t{ 1 } << 40;
+    static constexpr uint64_t REQUEST_ID_MASK = REQUEST_ID_MODULUS - 1;
+
     enum class SettleAction : uint8_t { NONE = 0, RELEASE = 1, RETIRE = 2 };
 
     struct TimeoutInfo {
@@ -65,7 +68,7 @@ public:
                                std::shared_ptr<UrmaConnection> connection = nullptr, uint32_t requestIdCount = 0)
         : jetty_(std::move(jetty)),
           connection_(std::move(connection)),
-          requestIdFloor_(requestIdFloor),
+          requestIdFloor_(requestIdFloor & REQUEST_ID_MASK),
           requestIdCount_(requestIdCount)
     {
     }
@@ -236,8 +239,17 @@ public:
 
     bool OwnsRequestId(uint64_t requestId) const
     {
-        return !requestIdGenerationCheckEnabled_.load(std::memory_order_acquire)
-               || (requestId >= requestIdFloor_ && (!requestIdCount_ || requestId - requestIdFloor_ < requestIdCount_));
+        if (!requestIdGenerationCheckEnabled_.load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (requestId > REQUEST_ID_MASK) {
+            return false;
+        }
+        if (requestIdCount_) {
+            return requestId >= requestIdFloor_ && requestId - requestIdFloor_ < requestIdCount_;
+        }
+        // Unbounded sends may straddle the 40-bit wrap. A live lane must span less than half a turn.
+        return ((requestId - requestIdFloor_) & REQUEST_ID_MASK) < REQUEST_ID_MODULUS / 2;
     }
 
     bool IsRequestIdGenerationCheckEnabled() const

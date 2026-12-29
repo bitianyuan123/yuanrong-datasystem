@@ -277,6 +277,7 @@ struct Plan {
     size_t savedIntervals = 0;
     RowTimings times;
     bool c4Planes = false;
+    uint16_t rowSortStride = 0;
 };
 
 inline bool CompactPlanEnabled()
@@ -385,18 +386,84 @@ inline bool RadixSortEnabled()
     return enabled;
 }
 
-inline void SortPacked(std::vector<PackedPiece> &pieces)
+inline bool RowSortEnabled()
+{
+    static const bool enabled = [] {
+        const char *setting = std::getenv("DS_NATIVE_READ_ROW_SORT");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return enabled;
+}
+
+inline PackedPiece *PackedScratch(size_t count)
+{
+    static thread_local std::vector<PackedPiece> scratch;
+    if (scratch.size() < count) {
+        const auto capacity = std::min(MAX_SPANS, std::max(count, scratch.size() * 2));
+        scratch = std::vector<PackedPiece>(capacity, PackedPiece{ 0, 0, 0 });
+    }
+    return scratch.data();
+}
+
+inline void PrefixOffsets(uint16_t *offsets, size_t buckets)
+{
+    uint16_t start = 0;
+    for (size_t i = 0; i < buckets; ++i) {
+        const auto count = offsets[i];
+        offsets[i] = start;
+        start += count;
+    }
+}
+
+template <uint64_t Stride>
+inline bool SortJoinedRows(std::vector<PackedPiece> &pieces, size_t keys)
+{
+    constexpr size_t extentRows = 64 * 64;
+    if (!keys || keys > extentRows || pieces.size() > MAX_SPANS) {
+        return false;
+    }
+    std::array<uint16_t, extentRows> rows{};
+    std::array<uint16_t, extentRows> parents;
+    std::fill_n(parents.begin(), keys, 0);
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        const auto p = pieces[i].Unpack();
+        if (p.source >= extentRows * Stride || p.key >= keys || p.source % Stride || p.index != i * 2) {
+            return false;
+        }
+        ++rows[p.source / Stride];
+        ++parents[p.key];
+    }
+    PrefixOffsets(rows.data(), rows.size());
+    PrefixOffsets(parents.data(), keys);
+    // Stable passes preserve both original destination spans of duplicate rows.
+    auto *scratch = PackedScratch(pieces.size());
+    for (const auto &item : pieces) {
+        scratch[rows[item.Unpack().source / Stride]++] = item;
+    }
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        pieces[parents[scratch[i].Unpack().key]++] = scratch[i];
+    }
+    return true;
+}
+
+inline bool SortPacked(std::vector<PackedPiece> &pieces, uint64_t joinedStride = 0, size_t keys = 0)
 {
     constexpr uint64_t indexMask = (uint64_t{ 1 } << PackedPiece::BITS) - 1;
     constexpr uint64_t digitMask = (1u << 10) - 1;
     static_assert(MAX_SPANS < UINT16_MAX);
     if (pieces.size() < 1024 || pieces.size() > MAX_SPANS) {
         std::sort(pieces.begin(), pieces.end());
-        return;
+        return false;
     }
     if (std::is_sorted(pieces.rbegin(), pieces.rend())) {
         std::reverse(pieces.begin(), pieces.end());
-        return;
+        return false;
+    }
+    if (joinedStride && RowSortEnabled()
+        && ((joinedStride == 584 && SortJoinedRows<584>(pieces, keys))
+            || (joinedStride == 640 && SortJoinedRows<640>(pieces, keys))
+            || (joinedStride == 1024 && SortJoinedRows<1024>(pieces, keys)))) {
+        return true;
     }
     // BuildSorted appends spans in ordinal order. Stable passes can then omit the low 14 bits.
     uint64_t varying = 0;
@@ -411,13 +478,8 @@ inline void SortPacked(std::vector<PackedPiece> &pieces)
     if (ordered) {
         varying &= ~indexMask;
     }
-    static thread_local std::vector<PackedPiece> scratch;
-    if (scratch.size() < pieces.size()) {
-        const auto capacity = std::min(MAX_SPANS, std::max(pieces.size(), scratch.size() * 2));
-        scratch = std::vector<PackedPiece>(capacity, PackedPiece{ 0, 0, 0 });
-    }
     auto *src = pieces.data();
-    auto *dst = scratch.data();
+    auto *dst = PackedScratch(pieces.size());
     std::array<uint16_t, digitMask + 1> offsets;
     while (varying) {
         const auto shift = __builtin_ctzll(varying);
@@ -428,12 +490,7 @@ inline void SortPacked(std::vector<PackedPiece> &pieces)
         for (size_t i = 0; i < pieces.size(); ++i) {
             ++offsets[(src[i].word >> shift) & mask];
         }
-        uint16_t start = 0;
-        for (size_t i = 0; i < buckets; ++i) {
-            const auto count = offsets[i];
-            offsets[i] = start;
-            start += count;
-        }
+        PrefixOffsets(offsets.data(), buckets);
         for (size_t i = 0; i < pieces.size(); ++i) {
             dst[offsets[(src[i].word >> shift) & mask]++] = src[i];
         }
@@ -442,18 +499,19 @@ inline void SortPacked(std::vector<PackedPiece> &pieces)
     if (src != pieces.data()) {
         std::copy_n(src, pieces.size(), pieces.data());
     }
+    return false;
 }
 
 template <typename T>
-inline void SortPieces(std::vector<T> &pieces)
+inline bool SortPieces(std::vector<T> &pieces, uint64_t joinedStride, size_t keys)
 {
     if constexpr (std::is_same_v<T, PackedPiece>) {
         if (RadixSortEnabled()) {
-            SortPacked(pieces);
-            return;
+            return SortPacked(pieces, joinedStride, keys);
         }
     }
     std::sort(pieces.begin(), pieces.end());
+    return false;
 }
 
 inline bool IsInterleavedC4(const Layout &src)
@@ -583,11 +641,12 @@ inline void ScatterC4(const std::vector<T> &pieces, Plan &out)
 }
 
 template <typename T>
-inline bool Compact(std::vector<T> &pieces, Plan &out, bool interleaved = false, const RowPolicy &policy = {})
+inline bool Compact(std::vector<T> &pieces, Plan &out, uint64_t joinedStride = 0, const RowPolicy &policy = {})
 {
+    const bool interleaved = joinedStride != 0;
     const auto begin = out.times.Now();
-    if (!std::is_sorted(pieces.begin(), pieces.end())) {
-        SortPieces(pieces);
+    if (!std::is_sorted(pieces.begin(), pieces.end()) && SortPieces(pieces, joinedStride, out.sizes.size())) {
+        out.rowSortStride = static_cast<uint16_t>(joinedStride);
     }
     const auto sorted = out.times.Now();
     out.times.sort = sorted - begin;
@@ -720,7 +779,7 @@ inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::
         }
     }
     const bool tight = joined && src.segments[0][1] == 584;
-    if (!Compact(pieces, *result, joined, tight ? policy : RowPolicy{})) {
+    if (!Compact(pieces, *result, joined ? src.segments[0][1] : 0, tight ? policy : RowPolicy{})) {
         return nullptr;
     }
     if (std::find(result->sizes.begin(), result->sizes.end(), 0) != result->sizes.end()) {

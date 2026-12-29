@@ -98,6 +98,52 @@ TEST(NativeRows, RadixMatchesFullPackedOrderAndResizesAcrossCalls)
     }
 }
 
+template <uint64_t Stride>
+void CheckJoinedSort()
+{
+    std::mt19937_64 random(815);
+    for (size_t keys : { 1, 32, 2048, 4096 }) {
+        std::vector<PackedPiece> pieces;
+        for (size_t i = 0; i < 8192; ++i) {
+            auto source = random() % 4096 * Stride;
+            auto key = random() % keys;
+            if (i % 32 == 0 || i % 32 == 1) {
+                source = 4095 * Stride;
+                key = keys - 1;
+            }
+            pieces.emplace_back(key, source, 2 * i);
+        }
+        auto expected = pieces;
+        std::sort(expected.begin(), expected.end());
+        ASSERT_TRUE(SortJoinedRows<Stride>(pieces, keys));
+        ASSERT_TRUE(std::equal(pieces.begin(), pieces.end(), expected.begin(),
+                               [](auto &a, auto &b) { return a.word == b.word; }));
+    }
+    for (const auto &bad : { PackedPiece{ 0, 4096 * Stride, 2046 }, PackedPiece{ 0, 1, 2046 },
+                             PackedPiece{ 0, 0, 2 }, PackedPiece{ 1, 0, 2046 } }) {
+        std::vector<PackedPiece> pieces;
+        for (size_t i = 0; i < 1023; ++i) {
+            pieces.emplace_back(0, (i * 67 % 128) * Stride, 2 * i);
+        }
+        pieces.push_back(bad);
+        auto expected = pieces;
+        ASSERT_FALSE(SortJoinedRows<Stride>(pieces, 1));
+        ASSERT_TRUE(std::equal(pieces.begin(), pieces.end(), expected.begin(),
+                               [](auto &a, auto &b) { return a.word == b.word; }));
+        std::sort(expected.begin(), expected.end());
+        EXPECT_FALSE(SortPacked(pieces, Stride, 1));
+        ASSERT_TRUE(std::equal(pieces.begin(), pieces.end(), expected.begin(),
+                               [](auto &a, auto &b) { return a.word == b.word; }));
+    }
+}
+
+TEST(NativeRows, JoinedSortPreservesFullOrderAndRejectsUnsupportedShapes)
+{
+    CheckJoinedSort<584>();
+    CheckJoinedSort<640>();
+    CheckJoinedSort<1024>();
+}
+
 TEST(NativeRows, LargePackedScatterMatchesWidePlanWithDuplicateSources)
 {
     constexpr size_t count = 8192;
@@ -119,6 +165,8 @@ TEST(NativeRows, LargePackedScatterMatchesWidePlanWithDuplicateSources)
     auto packed = Build(*selection, lengths, slices, interleaved, linear, bounds);
     auto wide = BuildSorted<Piece>(*selection, lengths, slices, interleaved, linear, bounds);
     ASSERT_TRUE(packed && wide);
+    EXPECT_EQ(packed->rowSortStride, RadixSortEnabled() && RowSortEnabled() ? 584 : 0);
+    EXPECT_EQ(wide->rowSortStride, 0);
     EXPECT_EQ(packed->size, wide->size);
     EXPECT_EQ(packed->copied, count * linear.bytes);
     EXPECT_EQ(packed->sizes, wide->sizes);

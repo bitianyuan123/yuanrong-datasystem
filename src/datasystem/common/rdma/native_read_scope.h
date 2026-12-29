@@ -19,6 +19,50 @@
 #include "datasystem/common/rdma/native_read_trace.h"
 
 namespace datasystem::urma_read {
+// Per-chain sums can overlap on different issuers. Spin time is nested in the wait.
+struct ReadSettle {
+    uint64_t chains = 0, spins = 0, spinHits = 0, waitCalls = 0;
+    uint64_t spinNs = 0, notifyReturn = 0, enter = 0, handoff = 0, erase = 0, after = 0;
+
+    bool Measure(const QueueCapture &capture, uint64_t expected)
+    {
+        if (chains || capture.samples.empty()) {
+            return false;
+        }
+        for (const auto &s : capture.samples) {
+            const auto &c = s.scope;
+            const auto ready = std::max(c.selected, c.notify);
+            const auto picked = std::max(c.waitBegin, ready);
+            const auto reap = c.reapBegin ? c.reapBegin : s.returned;
+            const auto done = c.reapBegin ? c.reapEnd : s.returned;
+            if (c.selected < s.end || c.selected > c.waitBegin || !c.notify || c.notify < s.poll ||
+                picked > reap || reap > done || done > s.returned || c.spinNs > reap - c.waitBegin ||
+                (!c.spun && (c.spinHit || c.spinNs))) {
+                return false;
+            }
+            ++chains;
+            spins += c.spun;
+            spinHits += c.spinHit;
+            waitCalls += c.waitCalled;
+            spinNs += c.spinNs;
+            notifyReturn += s.returned - ready;
+            enter += picked - ready;
+            handoff += reap - picked;
+            erase += done - reap;
+            after += s.returned - done;
+        }
+        return notifyReturn == expected;
+    }
+};
+
+inline std::ostream &operator<<(std::ostream &log, const ReadSettle &s)
+{
+    return log << " chains=" << s.chains << " spins=" << s.spins << " spin_hits=" << s.spinHits
+               << " wait_calls=" << s.waitCalls << " spin_ns=" << s.spinNs << " notify_return_ns=" << s.notifyReturn
+               << " enter_ns=" << s.enter << " handoff_ns=" << s.handoff << " erase_ns=" << s.erase
+               << " after_ns=" << s.after;
+}
+
 // Only used after all queues have drained. Provider time is nested in post time.
 struct ReadScope {
     enum Phase : size_t { PREPARE, EVENT, POST, PROVIDER, WAIT, REAP, PHASES };

@@ -286,7 +286,28 @@ public:
         }
     }
 
-    bool Success(size_t count, int64_t timeoutMs)
+    void SpinUntilReady(size_t count, uint32_t us) const
+    {
+        if (count != count_ || !us || Ready()) {
+            return;
+        }
+        using Clock = std::chrono::steady_clock;
+        const auto end = Clock::now() + std::chrono::microseconds(us);
+        do {
+            for (unsigned i = 0; i < 16; ++i) {
+                if (Ready()) {
+                    return;
+                }
+#if defined(__aarch64__)
+                asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+                __builtin_ia32_pause();
+#endif
+            }
+        } while (Clock::now() < end);
+    }
+
+    bool Success(size_t count, int64_t timeoutMs, bool *waitCalled = nullptr)
     {
         if (timeoutMs < 0 || count != count_ || !count || count > MAX_CHAIN) {
             return false;
@@ -297,8 +318,13 @@ public:
                 break;
             }
         }
-        if ((state & mask_) != mask_ && signal_.WaitFor(std::chrono::milliseconds(timeoutMs)).IsError()) {
-            return false;
+        if ((state & mask_) != mask_) {
+            if (waitCalled) {
+                *waitCalled = true;
+            }
+            if (signal_.WaitFor(std::chrono::milliseconds(timeoutMs)).IsError()) {
+                return false;
+            }
         }
         return (bits_.load(std::memory_order_acquire) & ~ARMED) == mask_;
     }

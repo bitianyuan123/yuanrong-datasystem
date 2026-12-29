@@ -587,6 +587,9 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         if (submitted.trace && rc.IsOk()) {
             if (queueStats) {
                 const auto returned = std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count();
+                submitted.trace->scope.selected =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count();
+                submitted.trace->scope.notify = submitted.trace->notify;
                 part.trace->queues.Record(*submitted.trace, returned, rail, submitted.jettyId, submitted.count);
             }
             part.trace->Observe(*submitted.trace,
@@ -706,6 +709,12 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                 if (scope->Measure(capture)) {
                     LOG(INFO) << "[URMA_NATIVE_READ_SCOPE] batch=" << batch << " wrs=" << stats.wrs
                               << " posts=" << stats.posts << *scope;
+                    urma_read::ReadSettle settles;
+                    if (settles.Measure(capture, stats.trace->notifyToReturnNs)) {
+                        LOG(INFO) << "[URMA_NATIVE_READ_SETTLE] batch=" << batch << settles;
+                    } else {
+                        LOG(WARNING) << "[URMA_NATIVE_READ_SETTLE_INCOMPLETE] batch=" << batch;
+                    }
                 } else {
                     LOG(WARNING) << "[URMA_NATIVE_READ_SCOPE_INCOMPLETE] batch=" << batch;
                 }
