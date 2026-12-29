@@ -328,11 +328,12 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         scope->plan = urma_read::TraceNowNs();
     }
     static const auto fused = GetUint32FromEnv("DS_NATIVE_READ_FUSED_PLAN", 0);
-    CHECK_FAIL_RETURN_STATUS(fused <= 1, K_INVALID, "Invalid DS_NATIVE_READ_FUSED_PLAN");
+    CHECK_FAIL_RETURN_STATUS(fused <= 2, K_INVALID, "Invalid DS_NATIVE_READ_FUSED_PLAN");
+    const bool useFused = fused == 1 || (fused == 2 && !c4Planes && urma_read::PreferFusedPlan(spans));
     urma_read::Plan plan;
     CHECK_FAIL_RETURN_STATUS(urma_read::Build(spans, destination, capacity, static_cast<uint32_t>(limit), count,
                                                nextRail.Next(count), plan, threshold, adaptive ? pressure.Active() : 0,
-                                               c4Planes, alignRows != 0, fused != 0),
+                                               c4Planes, alignRows != 0, useFused),
                              K_INVALID, "Invalid native READ ranges or mixed peer instances");
     size_t boundedDepth = plan.BoundedDepth(chain, depth, wrBudget);
     CHECK_FAIL_RETURN_STATUS(boundedDepth, K_INVALID, "WR budget must cover one chain per active rail");
@@ -596,6 +597,13 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
 #else
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #endif
+    if (fused == 2 && !plan.fusedChecks) {
+        static std::once_flag skipped;
+        std::call_once(skipped, [&] {
+            LOG(INFO) << "[URMA_NATIVE_READ_FUSED_SKIP] pid=" << getpid() << " rows=" << spans.size()
+                      << " selected=" << useFused << " c4=" << c4Planes;
+        });
+    }
     if (plan.fusedChecks) {
         static std::once_flag reported;
         std::call_once(reported, [&] {
