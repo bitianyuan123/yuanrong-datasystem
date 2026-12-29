@@ -60,6 +60,14 @@ private:
     bool reusable_ = true;
 };
 
+template <typename Flags>
+inline void SetReadOrder(Flags &flags, uint32_t bits, bool last, bool hasPrevious, uint32_t relax, uint32_t strong)
+{
+    flags.comp_order = bits & 1U;
+    flags.place_order = (bits & 2U) ? (last ? strong : relax) : 0U;
+    flags.fence = (bits & 4U) && last && hasPrevious;
+}
+
 template <class Wr, class Sge, size_t Capacity>
 struct ReadDescriptors {
     std::array<Sge, Capacity> sources;
@@ -74,16 +82,16 @@ struct ReadDescriptors {
     static bool FixedLayout(size_t dstLimit, bool planes) { return dstLimit == 1 || planes; }
 
     // The public post API consumes input descriptors synchronously. Never cache a lease or a registration.
-    bool PrepareFixed(size_t count, bool planes, bool ordered, decltype(Wr::opcode) opcode)
+    bool PrepareFixed(size_t count, bool planes, uint32_t orderBits, decltype(Wr::opcode) opcode)
     {
         bytes_ = 0;
         const size_t stride = planes ? 2 : 1;
-        if (numWr == count && fixedStride_ == stride && ordered_ == ordered) {
+        if (numWr == count && fixedStride_ == stride && orderBits_ == orderBits) {
             return true;
         }
         numWr = count;
         fixedStride_ = static_cast<uint8_t>(stride);
-        ordered_ = ordered;
+        orderBits_ = orderBits;
         std::fill_n(sources.begin(), count, Sge{});
         std::fill_n(destinations.begin(), count * stride, Sge{});
         std::fill_n(wrs.begin(), count, Wr{});
@@ -135,7 +143,7 @@ struct ReadDescriptors {
 private:
     uint64_t bytes_ = 0;
     uint8_t fixedStride_ = 0;
-    bool ordered_ = false;
+    uint32_t orderBits_ = 0;
 };
 }  // namespace datasystem::urma_read
 #endif

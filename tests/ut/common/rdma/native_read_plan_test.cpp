@@ -611,6 +611,28 @@ TEST(NativeReadPlan, ReadTemplateRefreshesSgesAndKeepsEveryCompletion)
     EXPECT_FALSE(chain.PrepareFixed(32, true, false, READ_CODE));
 }
 
+TEST(NativeReadPlan, CheckpointOrderingKeepsEveryCompletion)
+{
+    struct Flags {
+        uint32_t comp_order, place_order, fence, complete_enable;
+    };
+    TestDescriptors chain;
+    for (uint32_t mask = 0; mask < 8; ++mask) {
+        EXPECT_FALSE(chain.PrepareFixed(128, false, mask, READ_CODE));
+        EXPECT_TRUE(chain.PrepareFixed(128, false, mask, READ_CODE));
+        for (unsigned i : { 0U, 64U, 127U }) {
+            Flags flags{ 9, 9, 9, 1 };
+            SetReadOrder(flags, mask, i == 127, i != 0, 1, 2);
+            EXPECT_EQ(flags.comp_order, mask & 1U);
+            EXPECT_EQ(flags.place_order, (mask & 2U) ? (i == 127 ? 2U : 1U) : 0U);
+            EXPECT_EQ(flags.fence, (i == 127 && (mask & 4U)) ? 1U : 0U);
+            EXPECT_EQ(flags.complete_enable, 1U);
+            SetReadOrder(flags, mask, true, false, 1, 2);
+            EXPECT_EQ(flags.fence, 0U);
+        }
+    }
+}
+
 TEST(NativeReadPlan, VariableScatterAccountsOnlyAcceptedSourceRanges)
 {
     TestDescriptors chain;

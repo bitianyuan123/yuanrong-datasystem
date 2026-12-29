@@ -21,6 +21,7 @@
 #include "datasystem/common/rdma/native_read_wr.h"
 #include "datasystem/common/shared_memory/mmap/explicit_huge_page.h"
 #include "datasystem/common/shared_memory/mmap/transport_page_audit.h"
+#include "datasystem/common/shared_memory/mmap/transport_numa.h"
 #include "datasystem/common/rdma/client_port_health_admission_observer.h"
 
 #include <algorithm>
@@ -795,6 +796,9 @@ void UrmaManager::BuildTransportRegFunc(AllocatorFuncRegister &regFunc)
             CHECK_FAIL_RETURN_STATUS(
                 memory::TransparentPageAdvice::Parse(std::getenv("DS_URMA_CLIENT_THP"), page.bytes != 0, thp),
                 K_INVALID, "DS_URMA_CLIENT_THP requires on/off and a non-HugeTLB pool");
+            memory::TransportNuma placement;
+            CHECK_FAIL_RETURN_STATUS(placement.Parse(std::getenv("DS_URMA_CLIENT_NUMA_NODE")), K_INVALID,
+                                     "DS_URMA_CLIENT_NUMA_NODE must be a decimal node in [0, 254]");
             memoryBuffer_ = mmap(nullptr, poolSize, PROT_READ | PROT_WRITE,
                                  MAP_PRIVATE | MAP_ANONYMOUS | page.mapFlags, -1, 0);
             if (page.bytes && memoryBuffer_ != MAP_FAILED) {
@@ -805,12 +809,16 @@ void UrmaManager::BuildTransportRegFunc(AllocatorFuncRegister &regFunc)
                 RETURN_STATUS(K_OUT_OF_MEMORY, "Failed to allocate memory buffer pool for client");
             }
             int err = thp.Apply(memoryBuffer_, poolSize);
+            if (!err) {
+                err = placement.BindAndPopulate(memoryBuffer_, poolSize, page.bytes);
+            }
             if (err != 0) {
                 (void)munmap(memoryBuffer_, poolSize);
                 memoryBuffer_ = nullptr;
-                RETURN_STATUS(K_RUNTIME_ERROR, "Client THP advice failed, errno=" + std::to_string(err));
+                RETURN_STATUS(K_RUNTIME_ERROR, "Client page advice, NUMA binding or prefault failed, errno="
+                                                 + std::to_string(err));
             }
-            Status bindRc = BindClientTransportMemory(memoryBuffer_, poolSize);
+            Status bindRc = placement.Enabled() ? Status::OK() : BindClientTransportMemory(memoryBuffer_, poolSize);
             if (bindRc.IsError()) {
                 (void)munmap(memoryBuffer_, poolSize);
                 memoryBuffer_ = nullptr;
@@ -823,7 +831,11 @@ void UrmaManager::BuildTransportRegFunc(AllocatorFuncRegister &regFunc)
                 return rc;
             }
             if (memory::TransportPageAudit::Enabled()) {
+                if (placement.Enabled()) {
+                    LOG(INFO) << placement.RegistrationTiming("client", poolSize);
+                }
                 LOG(INFO) << memory::TransportPageAudit::Describe("client", memoryBuffer_, poolSize);
+                LOG(INFO) << placement.Describe("client", memoryBuffer_, poolSize, page.bytes, true);
             }
         }
         *ptr = reinterpret_cast<uint8_t *>(memoryBuffer_)
@@ -1213,10 +1225,37 @@ Status UrmaManager::AcquireRecvTarget(uint64_t segAddress, uint64_t segSize, con
 
 Status UrmaManager::RegisterSegment(const uint64_t &segAddress, const uint64_t &segSize)
 {
-    UrmaLocalSegmentMap::const_accessor constAccessor;
-    RETURN_IF_NOT_OK(GetOrRegisterSegment(segAddress, segSize, constAccessor));
-    for (auto &rail : packedRails_) {
-        RETURN_IF_NOT_OK(rail->RegisterSegment(segAddress, segSize));
+    if (packedRails_.empty()) {
+        UrmaLocalSegmentMap::const_accessor segment;
+        return GetOrRegisterSegment(segAddress, segSize, segment);
+    }
+    // Keep newly inserted entries private until every rail has registered this pool.
+    const auto count = PackedRailCount();
+    std::vector<std::shared_lock<std::shared_timed_mutex>> locks;
+    locks.reserve(count);
+    std::vector<UrmaLocalSegmentMap::accessor> created(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        auto &rail = PackedRail(i);
+        locks.emplace_back(rail.localMapMutex_);
+        UrmaLocalSegmentMap::const_accessor existing;
+        if (rail.localSegmentMap_->find(existing, segAddress)) {
+            continue;
+        }
+        if (!rail.localSegmentMap_->insert(created[i], segAddress)) {
+            created[i].release();
+            continue;
+        }
+        auto &resource = *rail.urmaResource_;
+        auto rc = UrmaLocalSegment::Register(resource.GetContext(), segAddress, segSize, resource.GetUrmaToken(),
+                                             rail.registerSegmentFlag_, created[i]->second);
+        if (rc.IsError()) {
+            for (uint32_t j = 0; j <= i; ++j) {
+                if (!created[j].empty()) {
+                    PackedRail(j).localSegmentMap_->erase(created[j]);
+                }
+            }
+            return rc;
+        }
     }
     return Status::OK();
 }
@@ -1483,7 +1522,8 @@ Status UrmaManager::ServerEventHandleThreadMain(size_t shard)
     LOG(INFO) << "[URMA_POLL_CONFIG] rail=" << poll.index << " shard=" << shard
               << " shards=" << urmaResource_->CompletionShards() << " cpu=" << config.cpu << " pin_ok=" << pinned
               << " spin=" << config.spin << " spin_us=" << config.spinUs << " batch_override=" << config.batch
-              << " ordered=" << config.ordered << " stats=" << config.stats << " cqe_runs=" << config.runs
+              << " ordered=" << config.ordered << " order_bits=" << config.orderBits
+              << " stats=" << config.stats << " cqe_runs=" << config.runs
               << " chain_routes=" << nativeChainRoutes_ << " wait_spin_us=" << nativeWaitSpinUs_
               << " pid=" << getpid();
     auto report = [&] {
@@ -3528,14 +3568,22 @@ Status UrmaManager::UrmaWritePayloadImpl(const UrmaRemoteAddrPb &urmaInfo, const
 namespace {
 struct ReadWork : urma_read::ReadDescriptors<urma_jfs_wr_t, urma_sge_t, urma_read::MAX_CHAIN> {
     Status Prepare(const urma_read::Piece *pieces, size_t count, const UrmaConnection &connection,
-                   urma_target_seg_t *local, size_t dstSgeLimit, uint64_t maxBytes, bool ordered,
+                   urma_target_seg_t *local, size_t dstSgeLimit, uint64_t maxBytes, uint32_t orderBits,
                    urma_read::Submitted &out)
     {
         const bool planes = pieces[0].scaleDelta != 0;
         CHECK_FAIL_RETURN_STATUS(!planes || (dstSgeLimit >= 2 && maxBytes >= 584), K_INVALID, "Invalid C4 scatter");
         const bool fixed = FixedLayout(dstSgeLimit, planes);
         if (fixed) {
-            const bool reused = PrepareFixed(count, planes, ordered, URMA_OPC_READ);
+            const bool reused = PrepareFixed(count, planes, orderBits, URMA_OPC_READ);
+#ifndef USE_URMA_MOCK
+            if (orderBits && !reused) {
+                for (size_t i = 0; i < count; ++i) {
+                    urma_read::SetReadOrder(wrs[i].flag.bs, orderBits, i + 1 == count, i != 0, URMA_RELAX_ORDER,
+                                            URMA_STRONG_ORDER);
+                }
+            }
+#endif
             out.templateReuse = out.templatePost && reused;
         } else {
             std::fill_n(sources.begin(), count, urma_sge_t{});
@@ -3597,6 +3645,12 @@ struct ReadWork : urma_read::ReadDescriptors<urma_jfs_wr_t, urma_sge_t, urma_rea
             wr.rw.dst = { .sge = &destinations[i], .num_sge = static_cast<uint32_t>(n) };
             i += n;
             wr.next = i == count ? nullptr : &wrs[numWr];
+#ifndef USE_URMA_MOCK
+            if (orderBits) {
+                urma_read::SetReadOrder(wr.flag.bs, orderBits, i == count, numWr > 1, URMA_RELAX_ORDER,
+                                        URMA_STRONG_ORDER);
+            }
+#endif
         }
         return Status::OK();
     }
@@ -3706,7 +3760,7 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     urma_read::ReadScratch<ReadWork> scratch(out.templatePost);
     auto &work = scratch.Get();
     RETURN_IF_NOT_OK(work.Prepare(pieces, count, *connection, segment->second->Raw(), peer.dstSgeLimit,
-                                  std::min<uint64_t>(MaxNativeReadBytes(), UINT32_MAX), pollControl_.config.ordered, out));
+                                  std::min<uint64_t>(MaxNativeReadBytes(), UINT32_MAX), pollControl_.config.orderBits, out));
     count = work.numWr;
     WrToken reservation;
     const bool useTokens = urmaResource_->WrTokenCapacity() != 0;
@@ -3846,16 +3900,6 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     if (out.trace) {
         out.trace->postBegin = urma_read::TraceNowNs();
     }
-#ifndef USE_URMA_MOCK
-    if (pollControl_.config.ordered) {
-        for (size_t i = 0; i < count; ++i) {
-            auto &flags = work.wrs[i].flag.bs;
-            flags.comp_order = 1;
-            flags.place_order = i + 1 == count ? URMA_STRONG_ORDER : URMA_RELAX_ORDER;
-            flags.fence = count > 1 && i + 1 == count;
-        }
-    }
-#endif
     scratch.BeforePost();
     auto *provider = peer.scope && out.trace ? &out.trace->scope.provider : nullptr;
     UrmaPostResult post;
