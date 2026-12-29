@@ -39,6 +39,7 @@ __all__ = [
     "CoordinatorServiceDiscovery",
     "CoordinatorServiceDiscoveryOptions",
     "ServiceAffinityPolicy",
+    "ClientTransportProtocol"
 ] + list(_STREAM_EXPORTS)
 
 
@@ -63,6 +64,7 @@ _LAZY_EXPORTS = {
     "Future": ("yr.datasystem.hetero_client", "Future"),
     "Status": ("yr.datasystem.util", "Status"),
     "Context": ("yr.datasystem.util", "Context"),
+    "ClientTransportProtocol": ("yr.datasystem.object_client", "ClientTransportProtocol"),
     "CoordinatorServiceDiscovery": ("yr.datasystem.service_discovery", "CoordinatorServiceDiscovery"),
     "CoordinatorServiceDiscoveryOptions": ("yr.datasystem.service_discovery", "CoordinatorServiceDiscoveryOptions"),
     "ServiceAffinityPolicy": ("yr.datasystem.service_discovery", "ServiceAffinityPolicy"),
