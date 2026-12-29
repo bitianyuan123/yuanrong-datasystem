@@ -492,7 +492,38 @@ std::pair<Status, std::shared_ptr<NativeReadPage>> ReadNativeRows(
     return { rc, std::make_shared<NativeReadPage>(NativeReadPage{ window, window->data, plan.size }) };
 }
 
-template <bool exact>
+template <typename T>
+void ExpandRowPairs(const py::buffer_info &info, std::vector<native_rows::Row> &rows)
+{
+    const auto *src = static_cast<const char *>(info.ptr);
+    for (auto &row : rows) {
+        T pair[2];
+        std::memcpy(pair, src, sizeof(pair));
+        row = { 0, pair[0], pair[1] };
+        src += sizeof(pair);
+    }
+}
+
+std::vector<native_rows::Row> CopyNativePairs(const py::buffer &input)
+{
+    const auto info = input.request();
+    const bool narrow = info.itemsize == 4 && info.format == "i";
+    const bool wide = info.itemsize == 8 && (info.format == "l" || info.format == "q");
+    if ((!narrow && !wide) || info.ndim != 2 || info.shape[0] < 1
+        || info.shape[0] > static_cast<py::ssize_t>(native_rows::MAX_SPANS) || info.shape[1] != 2
+        || info.strides[0] != 2 * info.itemsize || info.strides[1] != info.itemsize) {
+        throw py::value_error("Expected contiguous signed int32/int64 pairs [n, 2]");
+    }
+    std::vector<native_rows::Row> rows(info.shape[0]);
+    if (narrow) {
+        ExpandRowPairs<int32_t>(info, rows);
+    } else {
+        ExpandRowPairs<int64_t>(info, rows);
+    }
+    return rows;
+}
+
+template <bool exact, bool pairs = false>
 std::shared_ptr<native_rows::Indexed> PlanIndexedRows(
     ObjectClientImpl &, const std::shared_ptr<native_rows::Domain> &domain, const py::buffer &input,
     const native_rows::Tables &layers, const NativeLayout &source, const NativeLayout &target,
@@ -504,7 +535,7 @@ std::shared_ptr<native_rows::Indexed> PlanIndexedRows(
     }
     auto &times = policy.times;
     const auto start = times.Now();
-    auto rows = CopyNativeRows(input);
+    auto rows = pairs ? CopyNativePairs(input) : CopyNativeRows(input);
     const auto copied = times.Now();
     py::gil_scoped_release release;
     auto selected = native_rows::Select(rows, std::get<0>(source), capacity);
@@ -897,6 +928,8 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
         .def("NewRowDomain", [](ObjectClientImpl &) { return std::make_shared<native_rows::Domain>(); })
         .def("PlanIndexedRows", &PlanIndexedRows<false>)
         .def("PlanIndexedRowsExact", &PlanIndexedRows<true>)
+        .def("PlanIndexedPairs", &PlanIndexedRows<false, true>)
+        .def("PlanIndexedPairsExact", &PlanIndexedRows<true, true>)
         .def("ReadIndexedRows", &ReadIndexedRows, py::call_guard<py::gil_scoped_release>())
         .def("ReadNativeRows", &ReadNativeRows, py::call_guard<py::gil_scoped_release>())
         .def("ReadNativeGroups", &NativeGroups)

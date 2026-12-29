@@ -2891,6 +2891,13 @@ class HiSparseStore:
         return (self.supports_native_rows()
                 and getattr(self._native_reader, "native_row_backend", lambda: None)() is not None)
 
+    def supports_indexed_pairs(self):
+        if not self.supports_native_index():
+            return False
+        backend = self._native_reader.native_row_backend()
+        return all(callable(getattr(type(backend), name, None))
+                   for name in ("PlanIndexedPairs", "PlanIndexedPairsExact"))
+
     def new_row_index(self, page_rows):
         if not self.supports_native_index():
             raise RuntimeError("Native row index unavailable")
@@ -2909,7 +2916,10 @@ class HiSparseStore:
         started = perf_counter_ns() if profile else 0
         backend = self._native_reader.native_row_backend()
         layers = [{slot: table._table for slot, table in layer.items()} for layer in indexes]
-        batch = backend.PlanIndexedRows(domain, rows, layers, source, target, bounds, capacity)
+        shape = getattr(rows, "shape", ())
+        pairs = len(shape) == 2 and shape[1] == 2
+        plan_rows = backend.PlanIndexedPairs if pairs else backend.PlanIndexedRows
+        batch = plan_rows(domain, rows, layers, source, target, bounds, capacity)
         if batch is None:
             if profile:
                 profile.add(read_index_declines=1)
@@ -2928,7 +2938,8 @@ class HiSparseStore:
                     return None
                 batch.release()
                 batch = None
-                batch = backend.PlanIndexedRowsExact(domain, rows, layers, source, target, bounds, capacity)
+                retry = backend.PlanIndexedPairsExact if pairs else backend.PlanIndexedRowsExact
+                batch = retry(domain, rows, layers, source, target, bounds, capacity)
                 if batch is None or batch.tails:
                     return None
                 plan = batch.plan
@@ -4564,6 +4575,9 @@ class _Adoption(_SnapshotReader):
 
     def supports_native_index(self):
         return self._store.supports_native_index()
+
+    def supports_indexed_pairs(self):
+        return self._store.supports_indexed_pairs()
 
     def new_row_index(self, page_rows):
         return self._store.new_row_index(page_rows)

@@ -157,13 +157,19 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     `DS_NATIVE_READ_TRACE=1` reports every successful batch and counts 584-byte plan pieces,
     absolute source alignment (64 and 1024 bytes) and 64 KiB boundary crossings. Compacted or
     longer runs are excluded. Scatter packing may reduce hardware WR count further.
-  - `DS_NATIVE_READ_SQ_PIPELINE=1` gives each parallel submitter an independent send and drain
-    window on one active rail. Use fixed Jetty allocation with at least two submitters, grouped waits,
-    ready-first refill and unit post/reap bursts. Disable AUTO, JETTY_AUTO, FAIR_SHARE and RAIL_PARALLEL.
-    `DS_NATIVE_READ_SQ_MIN_PIECES` keeps short plans on the existing path. Both options default to 0.
-    Each WR still has its own CQE. A partial post cancels further scheduling and drains accepted work.
-    `DS_NATIVE_READ_QUEUE_STATS=1` needs `DS_NATIVE_READ_TRACE=1` and logs per-SQ software occupancy
-    and refill delays. Use it in diagnostic runs only. See native_read_pipeline.h and native_read_trace.h.
+  - DS_NATIVE_READ_SQ_PIPELINE=1 supports independent send, drain and ready-first refill
+    on a single rail or with DS_NATIVE_READ_RAIL_PARALLEL=1 across all active contexts.
+    Use fixed JETTIES per rail, at least one SUBMITTER per participating rail (two in total),
+    at most min(8, rails * jetties), GROUP_WAIT=READY_FIRST=REFILL=1, unit bursts.
+    Disable AUTO, JETTY_AUTO and FAIR_SHARE. Rank order takes one queue group per rail,
+    then visits rails again. Small or inactive plans can keep the original scheduler.
+    Per-rail lane/depth peaks differ from batch-wide concurrent WR and poster peaks.
+    DS_NATIVE_READ_PIPELINE_CPUS optionally supplies one distinct allowed CPU per rank,
+    separate from poll CPUs. A pinned team is used only for a full, stable mapping.
+    Busy teams use TBB. DS_NATIVE_READ_PIPELINE_SPIN_US=0..1000 bounds spin before sleep.
+    No thread pool is created by default. Every WR retains its own completion. Stop and
+    drain accepted work on error. Use TRACE and QUEUE_STATS together to inspect
+    URMA_NATIVE_READ_ROUTES and URMA_NATIVE_READ_QUEUE. Disable both for scoring.
   - Optional packed RPC WRITE supports `--hisparse_packed_pipeline=1..8` outstanding chains per rail
     for native compact windows. The default is 1. The limits for `--hisparse_packed_chain` and
     `--hisparse_packed_post_sge` are 64 and 832. The default limits remain 20 and 256. Each WR

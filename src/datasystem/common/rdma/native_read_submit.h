@@ -18,11 +18,12 @@
 #include "tbb/parallel_for.h"
 #include "tbb/task_arena.h"
 #include "datasystem/common/rdma/native_read_pipeline.h"
+#include "datasystem/common/rdma/native_read_executor.h"
 #include "datasystem/common/rpc/api_deadline.h"
 
 namespace datasystem::urma_read {
 template <class Work>
-void LaunchPipelines(size_t n, size_t submitters, int64_t budgetMs, Work work)
+bool LaunchPipelines(size_t n, size_t submitters, int64_t budgetMs, Work work, PipelineWorkers *workers = nullptr)
 {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
@@ -30,14 +31,19 @@ void LaunchPipelines(size_t n, size_t submitters, int64_t budgetMs, Work work)
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
         return std::max<int64_t>(0, budgetMs - elapsed);
     };
+    auto invoke = [&](size_t rank) {
+        ApiDeadlineGuard guard(std::max<int64_t>(1, remaining()));
+        work(rank, remaining);
+    };
+    if (workers && workers->TryRun(n, invoke)) {
+        return true;
+    }
     static tbb::task_arena arena(static_cast<int>(submitters));
     arena.execute([&] {
         tbb::task_group_context isolated(tbb::task_group_context::isolated);
-        tbb::parallel_for(size_t{ 0 }, n, [&](size_t rank) {
-            ApiDeadlineGuard guard(std::max<int64_t>(1, remaining()));
-            work(rank, remaining);
-        }, tbb::simple_partitioner{}, isolated);
+        tbb::parallel_for(size_t{ 0 }, n, invoke, tbb::simple_partitioner{}, isolated);
     });
+    return false;
 }
 
 template <typename Post>

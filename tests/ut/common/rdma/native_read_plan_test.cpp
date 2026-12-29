@@ -237,6 +237,138 @@ TEST(NativeReadPlan, PerSqLimitAccountsForActiveLanesAndIndependentRefill)
     EXPECT_EQ(busy.load(), 0u);
 }
 
+TEST(NativeReadPlan, RailPipelineUsesPhysicalOrderAcrossRotatingStripes)
+{
+    constexpr size_t count = 8195;
+    std::vector<Span> spans;
+    for (size_t i = 0; i < count; ++i) {
+        spans.push_back({ {}, 640 * i, 584 });
+    }
+    for (size_t start : { 0u, 1u, 2u, 3u }) {
+        Plan plan;
+        ASSERT_TRUE(Build(spans, 32, count * 584, UINT32_MAX, 4, start, plan, STRIPE_THRESHOLD, 0, false, true));
+        plan.parallelRails = true;
+        plan.submitters = 8;
+        const auto depth = plan.BoundedDepth(128, 16, 4096);
+        ASSERT_EQ(depth, 8u);
+        plan.Schedule(2, 128, depth, 1, 0, 0, 1);
+        EXPECT_FALSE((QueuePolicy{ 256, 0 }.Apply(plan)));
+        auto cfg = PipelineConfig::Select(plan, depth);
+        EXPECT_EQ(cfg.posters, 8u);
+        EXPECT_EQ(cfg.rails, 4u);
+        EXPECT_EQ(cfg.Routes(), "0,1,2,3,0,1,2,3");
+        EXPECT_EQ(cfg.windows[start].posters, 2u);
+        EXPECT_EQ(plan.rails[start].size(), 2049u);
+        EXPECT_EQ(cfg.depth, 4u);
+        EXPECT_EQ(cfg.windows[start].depth, 4u);
+        EXPECT_EQ(PipelineConfig::Select(plan, depth, count + 1).posters, 0u);
+        plan.submitters = 4;
+        EXPECT_EQ(PipelineConfig::Select(plan, depth).Routes(), "0,1,2,3");
+        plan.submitters = 3;
+        EXPECT_EQ(PipelineConfig::Select(plan, depth).posters, 0u);
+        plan.submitters = 8;
+        plan.parallelRails = false;
+        EXPECT_EQ(PipelineConfig::Select(plan, depth).posters, 0u);
+    }
+}
+
+TEST(NativeReadPlan, RailProgressKeepsPerRailJettyPeaksAndFullBatchChainCount)
+{
+    PipelineProgress progress;
+    std::array<QueueWindow, MAX_PACKED_RAILS> held{};
+    NativeReadStats record;
+    Submitted work;
+    work.count = MAX_CHAIN;
+    for (size_t r = 0; r < MAX_PACKED_RAILS; ++r) {
+        for (size_t i = 0; i < MAX_PIPELINE; ++i) {
+            progress.Enter(record);
+            work.jettyId = i % MAX_READ_JETTIES;
+            progress.Leave(record, held[r], work, r);
+        }
+    }
+    EXPECT_EQ(record.peakJetties, MAX_READ_JETTIES);
+    EXPECT_EQ(record.peakChains, MAX_PIPELINE * MAX_PACKED_RAILS);
+    EXPECT_EQ(record.peakOutstandingWrs, MAX_PIPELINE * MAX_PACKED_RAILS * MAX_CHAIN);
+    EXPECT_EQ(record.peakPosters, 1u);
+    for (size_t r = 0; r < MAX_PACKED_RAILS; ++r) {
+        for (size_t i = 0; i < MAX_PIPELINE; ++i) {
+            work.jettyId = i % MAX_READ_JETTIES;
+            progress.Retire(held[r], work, r);
+        }
+    }
+    NativeReadStats next;
+    progress.Enter(next);
+    progress.Leave(next, held[0], work, 0);
+    EXPECT_EQ(next.peakJetties, 1u);
+    EXPECT_EQ(next.peakChains, 1u);
+    EXPECT_EQ(next.peakOutstandingWrs, MAX_CHAIN);
+    progress.Retire(held[0], work, 0);
+}
+
+TEST(NativeReadPlan, RailPipelineCanRefillWhileAnotherRailWaitsAndCancelsOnError)
+{
+    Plan plan;
+    plan.parallelRails = true;
+    plan.submitters = plan.fanout = plan.ports = 2;
+    for (size_t r = 0; r < 2; ++r) {
+        plan.rails[r].resize(513);
+    }
+    plan.Schedule(1, 32, 4, 1, 0, 0, 0);
+    const auto cfg = PipelineConfig::Select(plan, 4);
+    ASSERT_EQ(cfg.Routes(), "0,1");
+    for (bool failWait : { false, true }) {
+        NativeReadStats stats;
+        std::promise<void> slowPending, advanced;
+        auto slow = slowPending.get_future();
+        auto fast = advanced.get_future();
+        auto launch = [](size_t n, auto task) {
+            ASSERT_EQ(n, 2u);
+            auto first = std::async(std::launch::async, [&] { task(0, 0); });
+            task(1, 1);
+            first.get();
+        };
+        auto post = [&](NativeReadStats &part, size_t rank, size_t rail, const Piece *, size_t size, Submitted &out) {
+            EXPECT_EQ(rank, rail);
+            EXPECT_EQ(out.laneCount, 1u);
+            if (rank == 1 && !part.posts) {
+                EXPECT_EQ(slow.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+            }
+            out.jettyId = 0;
+            out.firstId = ++part.posts;
+            out.count = size;
+            out.bytes = 584 * size;
+            return Result{};
+        };
+        auto wait = [&](NativeReadStats &, size_t, size_t rail, const Submitted &out, uint64_t &done) {
+            if (rail == 0 && out.firstId == 1) {
+                slowPending.set_value();
+                EXPECT_EQ(fast.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+                if (failWait) {
+                    return Result{ false };
+                }
+            }
+            if (rail == 1 && out.firstId == 8) {
+                advanced.set_value();
+            }
+            done += out.count;
+            return Result{};
+        };
+        EXPECT_EQ(RunPipelines<Result>(plan, cfg, stats, launch, post, wait, nullptr).IsError(), failWait);
+        EXPECT_EQ(stats.drained, !failWait);
+        EXPECT_EQ(stats.rails, 2u);
+        EXPECT_EQ(stats.wrs, stats.completed + (failWait ? 32u : 0u));
+        EXPECT_EQ(stats.bytes, stats.railBytes[0] + stats.railBytes[1]);
+        EXPECT_EQ(stats.peakJetties, 1u);
+        EXPECT_LE(stats.peakChains, 8u);
+        if (failWait) {
+            EXPECT_LE(stats.railBytes[0], 4 * 32 * 584u);
+        } else {
+            EXPECT_EQ(stats.railBytes[0], 513 * 584u);
+            EXPECT_EQ(stats.railBytes[1], 513 * 584u);
+        }
+    }
+}
+
 TEST(NativeReadPlan, SqPipelineUsesImmutablePartitionsAndIndependentRefill)
 {
     constexpr size_t count = 4097;

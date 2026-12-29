@@ -49,6 +49,119 @@ TEST(NativeGrantSets, CommitRollbackRemovesOnlyNewReservations)
     EXPECT_TRUE(grants.Contains("handoff", "shared"));
 }
 
+TEST(NativeReadPostGroup, SingleBatchUsesAllRailAndQueuePartitions)
+{
+    using namespace urma_read;
+    Plan plan;
+    plan.submitters = 8;
+    plan.parallelRails = true;
+    plan.fanout = plan.ports = 4;
+    constexpr size_t rows = 2051;
+    for (size_t r = 0; r < plan.fanout; ++r) {
+        plan.rails[r].resize(rows - r);
+    }
+    plan.Schedule(2, 128, 8, 1, 0, 0, 1);
+    const auto cfg = PipelineConfig::Select(plan, 8);
+    ASSERT_EQ(cfg.posters, 8u);
+    NativeReadStats stats;
+    std::vector<uint8_t> coverage(rows * plan.fanout);
+    auto launch = [&](size_t n, auto task) { LaunchPipelines(n, 8, 10000, task); };
+    auto post = [&](NativeReadStats &part, const auto &left, size_t rail, const Piece *data, size_t n, Submitted &out) {
+        EXPECT_GT(left(), 0);
+        EXPECT_TRUE(ApiDeadline::Instance().IsInitialized());
+        const size_t offset = data - plan.rails[rail].data();
+        EXPECT_LT(offset, rows - rail);
+        EXPECT_TRUE(out.strictWindow);
+        EXPECT_EQ(out.laneCount, 1u);
+        EXPECT_EQ(out.laneBase, offset < (rail == 3 ? 8 : 9) * 128u ? 1u : 0u);
+        for (size_t i = 0; i < n; ++i) {
+            ++coverage.at(rail * rows + offset + i);
+        }
+        out.firstId = ++part.posts;
+        out.jettyId = out.laneBase;
+        out.count = n;
+        out.bytes = n * 584;
+        return Status::OK();
+    };
+    auto wait = [](NativeReadStats &, const auto &, size_t, const Submitted &out, uint64_t &done) {
+        done += out.count;
+        return Status::OK();
+    };
+    auto ready = [](const Submitted &out) { return out.firstId % 2 == 0; };
+    EXPECT_TRUE(RunPipelines<Status>(plan, cfg, stats, launch, post, wait, +ready).IsOk());
+    EXPECT_TRUE(stats.drained);
+    EXPECT_EQ(stats.wrs, rows * 4 - 6);
+    EXPECT_EQ(stats.completed, stats.wrs);
+    EXPECT_EQ(stats.parallelPosts, 67u);
+    EXPECT_EQ(stats.rails, 4u);
+    EXPECT_LE(stats.peakOutstandingWrs, 4096u);
+    EXPECT_LE(stats.peakJetties, 2u);
+    for (size_t r = 0; r < plan.fanout; ++r) {
+        EXPECT_EQ(stats.railBytes[r], (rows - r) * 584);
+        for (size_t i = 0; i < rows; ++i) {
+            EXPECT_EQ(coverage[r * rows + i], i < rows - r ? 1u : 0u);
+        }
+    }
+}
+
+#ifdef __linux__
+TEST(NativeReadPostGroup, PinnedRailsKeepTheirCpuAndDrainBeforeReusingThePool)
+{
+    using namespace urma_read;
+    cpu_set_t allowed;
+    ASSERT_EQ(sched_getaffinity(0, sizeof(allowed), &allowed), 0);
+    std::vector<int> cpus;
+    for (int i = 0; i < CPU_SETSIZE && cpus.size() < 2; ++i) {
+        if (CPU_ISSET(i, &allowed)) {
+            cpus.push_back(i);
+        }
+    }
+    if (cpus.size() != 2) {
+        GTEST_SKIP();
+    }
+    const auto cpuList = std::to_string(cpus[0]) + "," + std::to_string(cpus[1]);
+    PipelineWorkers pool(cpuList.c_str(), 2, "0", nullptr);
+    ASSERT_TRUE(pool.Valid());
+    Plan plan;
+    plan.parallelRails = true;
+    plan.ports = plan.fanout = plan.submitters = 2;
+    for (size_t r = 0; r < 2; ++r) {
+        plan.rails[r].resize(2048);
+    }
+    plan.Schedule(2, 128, 4, 1, 0, 0, 1);
+    const auto cfg = PipelineConfig::Select(plan, 4);
+    ASSERT_EQ(cfg.Routes(), "0,1");
+    for (bool fail : { false, true, false }) {
+        NativeReadStats stats;
+        bool used = false;
+        auto launch = [&](size_t n, auto task) { used = LaunchPipelines(n, 2, 10000, task, &pool); };
+        auto post = [&](NativeReadStats &part, const auto &left, size_t r, const Piece *, size_t n, Submitted &out) {
+            EXPECT_EQ(sched_getcpu(), cpus.at(r));
+            EXPECT_TRUE(ApiDeadline::Instance().IsInitialized());
+            EXPECT_GT(left(), 0);
+            out.count = fail && r == 1 && part.posts == 2 ? 13 : n;
+            ++part.posts;
+            out.bytes = out.count * 584;
+            out.jettyId = out.lane;
+            return out.count == n ? Status::OK() : Status(K_URMA_ERROR, "partial post");
+        };
+        auto wait = [&](NativeReadStats &, const auto &, size_t r, const Submitted &out, uint64_t &done) {
+            EXPECT_EQ(sched_getcpu(), cpus.at(r));
+            done += out.count;
+            return Status::OK();
+        };
+        EXPECT_EQ(RunPipelines<Status>(plan, cfg, stats, launch, post, wait, nullptr).IsError(), fail);
+        EXPECT_TRUE(used);
+        EXPECT_TRUE(stats.drained);
+        EXPECT_EQ(stats.wrs, stats.completed);
+        EXPECT_EQ(stats.railBytes[1], (fail ? 269 : 2048) * 584u);
+        if (!fail) {
+            EXPECT_EQ(stats.railBytes[0], 2048 * 584u);
+        }
+    }
+}
+#endif
+
 class NativeReadSessionTest : public testing::Test {
 protected:
     void SetUp() override
