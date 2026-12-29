@@ -57,6 +57,104 @@ struct Result {
     bool IsError() const { return !ok; }
 };
 
+TEST(NativeReadPlan, FusedRowsMatchGenericPlanAcrossRailBoundaries)
+{
+    for (size_t n : { 1u, 7u, 23u, 64u, 257u, 8192u }) {
+        std::vector<Span> spans;
+        for (size_t i = 0; i < n; ++i) {
+            Remote remote;
+            remote.base += (i / 11) % 3 * 1024 * 1024;
+            spans.push_back({ remote, (i * 584 + (i / 5) * 16) % 65536, 584 });
+        }
+        for (size_t ports = 1; ports <= MAX_PACKED_RAILS; ++ports) {
+            for (bool align : { false, true }) {
+                for (size_t pressure : { 0u, 2u }) {
+                    Plan generic, packed;
+                    const auto start = ports - 1;
+                    const auto bytes = n * 584;
+                    ASSERT_TRUE(Build(spans, 8000, bytes, 2048, ports, start, generic, 4096, pressure, false, align));
+                    ASSERT_TRUE(Build(spans, 8000, bytes, 2048, ports, start, packed, 4096, pressure, false, align, true));
+                    EXPECT_EQ(packed.fusedChecks, align || n % generic.fanout == 0 ? n : 0);
+                    EXPECT_EQ(packed.longest, generic.longest);
+                    EXPECT_EQ(packed.multipleSegments, generic.multipleSegments);
+                    EXPECT_EQ(packed.activeReads, generic.activeReads);
+                    EXPECT_EQ(packed.ports, generic.ports);
+                    EXPECT_EQ(packed.fanout, generic.fanout);
+                    for (size_t r = 0; r < ports; ++r) {
+                        ASSERT_EQ(packed.rails[r].size(), generic.rails[r].size());
+                        for (size_t i = 0; i < generic.rails[r].size(); ++i) {
+                            const auto &a = packed.rails[r][i];
+                            const auto &b = generic.rails[r][i];
+                            ASSERT_EQ(a.source, b.source);
+                            ASSERT_EQ(a.destination, b.destination);
+                            ASSERT_EQ(a.size, b.size);
+                            ASSERT_EQ(a.segment, b.segment);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(NativeReadPlan, FusedRowsValidateGrantIdentityAndEveryOffset)
+{
+    struct Ref {
+        const Remote &remote;
+        uint64_t offset;
+        uint64_t length;
+        const std::string &instanceId;
+    };
+    Remote source, next;
+    const std::string peer = "peer";
+    const std::string stale = "stale";
+    next.base += 1000;
+    std::vector<Ref> spans{ { source, 0, 8, peer }, { source, 8, 8, peer }, { source, 24, 8, peer },
+                            { next, 0, 8, peer } };
+    auto build = [&](Plan &plan) { return Build(spans, 100, 32, 128, 2, 1, plan, 1, 0, false, true, true); };
+    Plan plan;
+    ASSERT_TRUE(build(plan));
+    EXPECT_EQ(plan.fusedChecks, 2u);
+    EXPECT_TRUE(plan.multipleSegments);
+    EXPECT_EQ(plan.rails[1].size(), 1u);
+    EXPECT_EQ(plan.rails[0].size(), 2u);
+    spans[1].offset = UINT64_MAX;
+    Plan overflow;
+    EXPECT_FALSE(build(overflow));
+    spans[1].offset = UINT64_MAX - source.base - source.data - 7;
+    Plan overrun;
+    EXPECT_FALSE(build(overrun));
+    spans[1].offset = 8;
+    next.peer.hostname = "other";
+    Plan wrongPeer;
+    EXPECT_FALSE(build(wrongPeer));
+    spans.pop_back();
+    spans.push_back({ source, 0, 8, stale });
+    Plan wrongEpoch;
+    EXPECT_FALSE(build(wrongEpoch));
+}
+
+TEST(NativeReadPlan, FusedRowsFallbackPreservesSplitRangesAndC4Scatter)
+{
+    std::vector<Span> spans{ { {}, 0, 8 }, { {}, 8, 4 }, { {}, 20, 12 } };
+    Plan mixed;
+    ASSERT_TRUE(Build(spans, 100, 24, 64, 1, 0, mixed, 0, 0, false, true, true));
+    ASSERT_EQ(mixed.fusedChecks, 0u);
+    ASSERT_EQ(mixed.rails[0].size(), 2u);
+    EXPECT_EQ(mixed.rails[0][0].size, 12u);
+    EXPECT_EQ(mixed.rails[0][1].destination, 112u);
+    std::vector<Span> pair{ { {}, 0, 584 }, { {}, 584, 584 } };
+    Plan split, spare, scatter;
+    ASSERT_TRUE(Build(pair, 100, 1168, 256, 1, 0, split, 0, 0, false, true, true));
+    EXPECT_EQ(split.fusedChecks, 0u);
+    EXPECT_EQ(split.PieceCount(), 5u);
+    ASSERT_TRUE(Build(pair, 100, 1200, 2048, 1, 0, spare, 0, 0, false, true, true));
+    EXPECT_EQ(spare.fusedChecks, 0u);
+    ASSERT_TRUE(Build(pair, 100, 1168, 2048, 2, 1, scatter, 0, 0, true, true, true));
+    EXPECT_EQ(scatter.fusedChecks, 0u);
+    EXPECT_EQ(scatter.rails[1].at(0).scaleDelta, 576u);
+}
+
 TEST(NativeReadPlan, SqPolicyRejectsMalformedValuesAndCapsChainBeforeAdmission)
 {
     QueuePolicy policy;
@@ -114,6 +212,34 @@ TEST(NativeReadPlan, SerialThresholdTestsCompactedPiecesAndDoesNotDisableMultiQu
         EXPECT_EQ(plan.submitters, rows <= 256 ? 1u : 2u);
         EXPECT_EQ(plan.lanes[0], 4u);
         EXPECT_EQ(PipelineConfig::Select(plan, 16).posters, plan.submitters);
+    }
+}
+
+TEST(NativeReadPlan, LocalityCountsRunsNotDistinctPagesAndRestartsOnEachRail)
+{
+    Plan plan;
+    plan.rails[0] = { { 1, 4090, 64, 6 }, { 1, 4090, 70, 7 }, { 1, 4096, 77, 16 },
+                      { 1, 1, 93, 1 }, { 1, 65536, 94, 8193 } };
+    plan.rails[2] = { { 1, 65536, 8287, 1 } };
+    SourceLocality counts;
+    counts.Observe(plan);
+    std::ostringstream out;
+    out << counts;
+    EXPECT_EQ(out.str(), " runs4k=7 split4k=2 runs64k=3 split64k=0 runs2m=2 split2m=0"
+                         " runs512m=2 split512m=0 runs1g=2 split1g=0");
+}
+
+TEST(NativeReadPlan, LocalityCountsMergedAndCrossingLargePieces)
+{
+    Plan plan;
+    const auto gib = uint64_t{ 1 } << 30;
+    plan.rails[1] = { { 1, gib - 576, 1, 584 }, { 1, gib + 8, 585, 584 },
+                      { 1, UINT64_MAX - 584, 1169, 584 } };
+    SourceLocality counts;
+    counts.Observe(plan);
+    for (const auto &p : counts.pages) {
+        EXPECT_EQ(p.runs, 3u);
+        EXPECT_EQ(p.split, 1u);
     }
 }
 
