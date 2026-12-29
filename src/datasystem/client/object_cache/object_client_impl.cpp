@@ -3829,7 +3829,8 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
                                          const std::vector<ReadRangeParam> &ranges, uint64_t total,
                                          native_read::Window &window, NativeReadReplyPb &summary,
                                          native_read::SessionAccess &access,
-                                         native_read::ClientReadProfile::Sample *sample, const native_rows::Plan *plan)
+                                         native_read::ClientReadProfile::Sample *sample, const native_rows::Plan *plan,
+                                         std::vector<const NativeReadGrantPb *> bound)
 {
 #ifndef USE_URMA
     (void)keys;
@@ -3840,6 +3841,7 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
     (void)access;
     (void)sample;
     (void)plan;
+    (void)bound;
     RETURN_STATUS(K_NOT_SUPPORTED, "Native client READ requires URMA");
 #else
     auto &state = nativeReader_;
@@ -3854,8 +3856,7 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
     std::vector<std::string> cold;
     std::vector<ReadRangeParam> probes;
     static const bool boundPlan = GetUint64FromEnv("DS_NATIVE_READ_BOUND_PLAN", 0) == 1;
-    std::vector<const NativeReadGrantPb *> bound;
-    if (!access.Concurrent()) {
+    if (!access.Concurrent() && bound.empty()) {
         if (boundPlan && plan) {
             bound = native_rows::ResolvePlanBindings(keys, state.bindings, cold);
         } else {
@@ -3869,7 +3870,7 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
             probes.push_back({ key, 0, 1 });
         }
     }
-    summary.set_hits(keys.size() - cold.size());
+    summary.set_hits((plan ? plan->KeyCount() : keys.size()) - cold.size());
     summary.set_binds(cold.size());
     if (!cold.empty()) {
         auto start = native_read::Clock::now();
@@ -3929,7 +3930,7 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
         rc = spans.Read(state, total, window.owner, summary, submit, &access);
         if (rc.IsOk()) {
             [[maybe_unused]] static const bool reported = [plan] {
-                LOG(INFO) << "[URMA_NATIVE_BOUND_PLAN] keys=" << plan->keys.size()
+                LOG(INFO) << "[URMA_NATIVE_BOUND_PLAN] keys=" << plan->KeyCount()
                           << " ranges=" << plan->ranges.size() << " pid=" << getpid();
                 return true;
             }();
@@ -3962,6 +3963,18 @@ Status ObjectClientImpl::ReadNativeIntervals(const std::string &mode, const std:
     return ReadNativeImpl(mode, ranges, window, nullptr);
 }
 
+bool ObjectClientImpl::RunRowJobs(size_t count, const std::function<void(size_t)> &run)
+{
+    if (count < 2 || count > 8) {
+        return false;
+    }
+    return Parallel::ParallelFor<size_t>(0, count, [&](size_t start, size_t end) {
+        for (size_t i = start; i < end; ++i) {
+            run(i);
+        }
+    }, 1, static_cast<int>(count)).IsOk();
+}
+
 Status ObjectClientImpl::ReadNativePlan(const std::string &mode, const native_rows::Plan &plan,
                                         native_read::Window &window)
 {
@@ -3983,13 +3996,13 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
     window = {};
     uint64_t total = 0;
     if (plan) {
-        CHECK_FAIL_RETURN_STATUS(native_rows::ValidReadPlan(*plan)
+        CHECK_FAIL_RETURN_STATUS(native_rows::ValidReadPlan(*plan, MAX_KEY_LENGTH)
                                      && Validator::IsBatchSizeUnderLimit(plan->ranges.size()),
                                  K_INVALID, "Invalid native row plan");
         if (plan->fastIndexed || plan->fastJoined) {
             [[maybe_unused]] static const bool fastReported = [plan] {
                 LOG(INFO) << "[URMA_NATIVE_FAST_ROWS] indexed=" << static_cast<int>(plan->fastIndexed)
-                          << " joined=" << static_cast<int>(plan->fastJoined) << " keys=" << plan->keys.size()
+                          << " joined=" << static_cast<int>(plan->fastJoined) << " keys=" << plan->KeyCount()
                           << " ranges=" << plan->ranges.size() << " pid=" << getpid()
                           << " ordered=" << static_cast<int>(plan->directJoined);
                 return true;
@@ -3997,8 +4010,9 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
         }
         if (plan->maskedJoined) {
             [[maybe_unused]] static const bool reported = [plan] {
-                LOG(INFO) << "[URMA_NATIVE_ROW_MASK] stride=584 pieces=" << plan->spans.size() / 2
-                          << " keys=" << plan->keys.size() << " ranges=" << plan->ranges.size()
+                const size_t pieces = plan->linearPlan ? plan->spans.size() : plan->spans.size() / 2;
+                LOG(INFO) << "[URMA_NATIVE_ROW_MASK] stride=" << (pieces ? plan->copied / pieces : 0) << " pieces=" << pieces
+                          << " keys=" << plan->KeyCount() << " ranges=" << plan->ranges.size()
                           << " pid=" << getpid();
                 return true;
             }();
@@ -4006,7 +4020,7 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
         if (plan->rowSortStride) {
             [[maybe_unused]] static const bool reported = [plan] {
                 LOG(INFO) << "[URMA_NATIVE_ROW_SORT] stride=" << plan->rowSortStride
-                          << " pieces=" << plan->spans.size() / 2 << " keys=" << plan->keys.size()
+                          << " pieces=" << plan->spans.size() / 2 << " keys=" << plan->KeyCount()
                           << " pid=" << getpid();
                 return true;
             }();
@@ -4016,14 +4030,20 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
     } else {
         RETURN_IF_NOT_OK(BuildPackedRead(ranges, expanded, window.sizes, &total));
     }
-    const auto &keys = plan ? plan->keys : expanded;
-    RETURN_IF_NOT_OK(CheckValidObjectKeyVector(keys));
+    const bool physical = plan && !plan->parents.empty();
+    const auto &keys = plan && !physical ? plan->keys : expanded;
+    if (physical) {
+        CHECK_FAIL_RETURN_STATUS(mode == "client", K_INVALID, "Direct row index requires Client READ");
+        RETURN_IF_NOT_OK(CheckValidObjectKey(plan->Key(0)));
+    } else {
+        RETURN_IF_NOT_OK(CheckValidObjectKeyVector(keys));
+    }
     if (sample) {
         sample->Mark(Profile::BUILD);
     }
     auto &state = nativeReader_;
     static const auto concurrency = GetUint64FromEnv("DS_NATIVE_READ_CONCURRENCY", 1);
-    native_read::SessionAccess guard(state, &keys, concurrency);
+    native_read::SessionAccess guard(state, &keys, physical ? 1 : concurrency);
     if (sample) {
         sample->Mark(Profile::ADMIT);
     }
@@ -4034,7 +4054,28 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
         state.residentKeys = state.bindings.size();
     }
     ApiDeadlineGuard deadline(requestTimeoutMs_);
-    RETURN_IF_NOT_OK(CheckNativeCapacity(keys));
+    std::vector<const NativeReadGrantPb *> bound;
+    if (physical) {
+        if (!state.id.empty()) {
+            size_t hits = 0;
+            bound = state.physical.Resolve(state.bindings, plan->parents, hits);
+            if (!bound.empty()) {
+                ++state.counters["physical_index_batches"];
+                state.counters["physical_index_keys"] += bound.size();
+                state.counters["physical_index_hits"] += hits;
+            }
+        }
+        if (bound.empty()) {
+            ++state.counters["physical_index_fallbacks"];
+            expanded.reserve(plan->KeyCount());
+            for (const auto &parent : plan->parents) {
+                expanded.emplace_back(parent->key);
+            }
+        }
+    }
+    if (bound.empty()) {
+        RETURN_IF_NOT_OK(CheckNativeCapacity(keys));
+    }
     if (state.id.empty()) {
         state.id = GetBytesUuid();
         state.mode = mode;
@@ -4082,7 +4123,8 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
         window.mapping = mapping;
         summary.Swap(result.mutable_native_read());
     } else {
-        RETURN_IF_NOT_OK(PullNativeRanges(keys, ranges, total, window, summary, guard, sample ? &*sample : nullptr, plan));
+        RETURN_IF_NOT_OK(PullNativeRanges(keys, ranges, total, window, summary, guard,
+                                           sample ? &*sample : nullptr, plan, std::move(bound)));
         summary.set_c4_planes(plan && plan->c4Planes);
     }
     if (sample) {
@@ -4100,8 +4142,15 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
         ++state.counters["c4_plane_batches"];
     }
     if (plan) {
+        if (plan->linearPlan) {
+            ++state.counters["linear_plan_batches"];
+        }
+        if (plan->parallelShards) {
+            ++state.counters["parallel_plan_batches"];
+            state.counters["parallel_plan_shards"] += plan->parallelShards;
+        }
         ++state.counters["compact_plan_batches"];
-        state.counters["compact_plan_keys"] += plan->keys.size();
+        state.counters["compact_plan_keys"] += plan->KeyCount();
         state.counters["compact_plan_ranges"] += plan->ranges.size();
     }
     if (summary.binds()) {

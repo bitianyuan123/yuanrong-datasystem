@@ -149,6 +149,73 @@ public:
         return true;
     }
 
+    // Failed polls and overflow are replayed by the caller. No partial publication before grouping succeeds.
+    template <typename Timing, typename Set>
+    size_t DispatchFolded(const uint64_t *keys, size_t count, const Timing &timing, Set &legacy, bool failed,
+                          uint64_t &published)
+    {
+        if (failed || count < 8 || offsetMask_ != MAX_CHAIN - 1) {
+            return 0;
+        }
+        struct Chain {
+            uint64_t base;
+            std::array<uint32_t, MAX_CHAIN_PARTS> masks;
+        };
+        std::array<Chain, 8> groups;
+        size_t used = 0;
+        const auto first = keys[0] & ~offsetMask_;
+        if ((keys[count - 1] & ~offsetMask_) == first && keys[count - 1] - keys[0] == count - 1) {
+            size_t verified = 1;
+            while (verified < count && keys[verified] == keys[0] + verified) {
+                ++verified;
+            }
+            if (verified == count) {
+                groups[used++] = Chain{ first, {} };
+                for (size_t pos = 0; pos < count;) {
+                    const auto offset = keys[pos] & ROUTE_OFFSET;
+                    const auto n = std::min<size_t>(ROUTE_WIDTH - offset, count - pos);
+                    groups[0].masks[(keys[pos] & offsetMask_) / ROUTE_WIDTH] = Mask(n) << offset;
+                    pos += n;
+                }
+            }
+        }
+        for (size_t i = used ? count : 0; i < count; ++i) {
+            const auto base = keys[i] & ~offsetMask_;
+            size_t index = 0;
+            while (index < used && groups[index].base != base) {
+                ++index;
+            }
+            if (index == used) {
+                if (used == groups.size()) {
+                    return 0;
+                }
+                groups[used++] = Chain{ base, {} };
+            }
+            groups[index].masks[(keys[i] & offsetMask_) / ROUTE_WIDTH] |= uint32_t{ 1 } << (keys[i] & ROUTE_OFFSET);
+        }
+        for (size_t i = 0; i < used; ++i) {
+            const auto &group = groups[i];
+            auto &slot = Lookup(group.base);
+            std::lock_guard<std::mutex> guard(slot.mutex);
+            if (PublishChainLocked(slot, group.base, group.masks, timing)) {
+                ++published;
+                continue;
+            }
+            for (size_t j = 0; j < MAX_CHAIN_PARTS; ++j) {
+                const auto start = group.base + j * ROUTE_WIDTH;
+                const auto mask = group.masks[j];
+                if (mask) {
+                    auto pending = mask & ~PublishLocked(slot, start, mask, timing);
+                    while (pending) {
+                        legacy.insert(start + __builtin_ctz(pending));
+                        pending &= pending - 1;
+                    }
+                }
+            }
+        }
+        return used;
+    }
+
     // Verify every returned ID before publishing any bit. A tail alone never completes a prefix.
     template <typename Timing, typename Set>
     bool DispatchRun(const uint64_t *keys, size_t count, const Timing &timing, Set &legacy)
@@ -444,6 +511,44 @@ private:
                 pending &= pending - 1;
             }
         }
+        return true;
+    }
+
+    template <typename Timing>
+    bool PublishChainLocked(Slot &slot, uint64_t base, const std::array<uint32_t, MAX_CHAIN_PARTS> &masks,
+                            const Timing &timing)
+    {
+        if (slot.base != base || !slot.live || slot.live != slot.prefix || slot.events || slot.offset
+            || !slot.group->CoversChain(slot.live)) {
+            return false;
+        }
+        bool fresh = false;
+        for (size_t i = 0; i < MAX_CHAIN_PARTS; ++i) {
+            const auto &part = slot.parts[i];
+            if (!part.live) {
+                if (masks[i]) {
+                    return false;
+                }
+                continue;
+            }
+            if (part.dispatched != part.completed || (part.completed | masks[i]) != part.live) {
+                return false;
+            }
+            fresh |= part.completed != part.live;
+        }
+        if (!fresh) {
+            return false;
+        }
+        for (size_t i = 0; i < MAX_CHAIN_PARTS; ++i) {
+            auto &part = slot.parts[i];
+            if (part.live) {
+                if (slot.trace) {
+                    slot.trace->CompleteMask(part.live & ~part.completed, timing, i * ROUTE_WIDTH);
+                }
+                part.completed = part.dispatched = part.live;
+            }
+        }
+        slot.group->PublishVerifiedChain();
         return true;
     }
 

@@ -1099,12 +1099,15 @@ class _ReadPool:
         self._mapping_cache = None
         self.row_domain = None
 
-    def index_domain(self, backend):
+    def index_domain(self, backend, *, direct=False):
         with self._lock:
             if self._draining:
                 raise BufferError("read session is draining")
             if self.row_domain is None:
-                self.row_domain = backend.NewRowDomain()
+                if direct and callable(getattr(type(backend), "NewClientRowDomain", None)):
+                    self.row_domain = backend.NewClientRowDomain()
+                else:
+                    self.row_domain = backend.NewRowDomain()
             return self.row_domain
 
     def mapping_cache(self, factory):
@@ -2891,7 +2894,8 @@ class HiSparseStore:
     def new_row_index(self, page_rows):
         if not self.supports_native_index():
             raise RuntimeError("Native row index unavailable")
-        domain = self._reads.index_domain(self._native_reader.native_row_backend())
+        domain = self._reads.index_domain(self._native_reader.native_row_backend(),
+                                          direct=self.native_read_mode == "client")
         return _RowIndex(self, domain, page_rows)
 
     def acquire_indexed_rows(self, rows, indexes, source, target, bounds, capacity, *, prepare_local=None):

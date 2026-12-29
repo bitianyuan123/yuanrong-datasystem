@@ -336,6 +336,8 @@ public:
 
     Status Read(const std::vector<ReadRangeParam> &readParams, std::vector<Optional<Buffer>> &buffers);
 
+    static bool RunRowJobs(size_t count, const std::function<void(size_t)> &run);
+
     Status ReadNativePlan(const std::string &mode, const native_rows::Plan &plan, native_read::Window &window);
     Status ReadNativeIntervals(const std::string &mode, const std::vector<ReadRangeParam> &intervals,
                                native_read::Window &window);
@@ -774,7 +776,7 @@ private:
     Status PullNativeRanges(const std::vector<std::string> &keys, const std::vector<ReadRangeParam> &ranges,
                             uint64_t total, native_read::Window &window, NativeReadReplyPb &summary,
                             native_read::SessionAccess &access, native_read::ClientReadProfile::Sample *sample,
-                            const native_rows::Plan *plan);
+                            const native_rows::Plan *plan, std::vector<const NativeReadGrantPb *> bound);
     Status BuildSetRouteContext(const HostPort &worker, SetRouteContext &routeContext);
     std::vector<HostPort> MergeWriteTargetExclusions(const std::vector<HostPort> &excludedWorkers) const;
 

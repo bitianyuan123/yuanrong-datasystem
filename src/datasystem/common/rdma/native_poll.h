@@ -217,6 +217,9 @@ struct PollStats {
     uint64_t restNs = 0;
     uint64_t errors = 0;
     uint64_t runCqes = 0;
+    uint64_t foldCqes = 0;
+    uint64_t foldLocks = 0;
+    uint64_t foldPublishes = 0;
     uint64_t activePollNs = 0;
     uint64_t dispatchNs = 0;
 };

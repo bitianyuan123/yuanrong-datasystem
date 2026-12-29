@@ -478,7 +478,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     CHECK_FAIL_RETURN_STATUS(pipeline <= 1 && (!pipeline || (minPieces <= urma_read::MAX_WR
                                  && submitters > 1 && (!crossRail || submitters >= count)
                                  && !adaptive && !jettyAuto && !fairShare && readyFirst && refill && groupWait
-                                 && postBurst == 1 && reapBurst == 1)),
+                                 && postBurst == 1)),
                              K_INVALID, "READ SQ pipeline requires fixed multi-SQ posters and ready-first refill");
     if (endpoint.trace) {
         stats.trace = std::make_shared<urma_read::BatchTrace>();
@@ -538,7 +538,22 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         CHECK_FAIL_RETURN_STATUS(permit->Admitted(), K_URMA_WAIT_TIMEOUT, "Native READ issuer admission timed out");
     }
     // A missing import must be detected before posting any other chain. Only zero-WR failures can refresh.
-    if ((plan.multipleSegments && (plan.longest > chain || jetties > 1)) || plan.fanout > 1 || submitters > 1) {
+    static const auto batchPin = GetUint32FromEnv("DS_NATIVE_READ_BATCH_PIN", 0);
+    static const auto pinMinimum = GetUint32FromEnv("DS_NATIVE_READ_BATCH_PIN_MIN", 256);
+    CHECK_FAIL_RETURN_STATUS(batchPin <= 1 && pinMinimum <= urma_read::MAX_WR, K_INVALID, "Invalid READ pin policy");
+    std::optional<std::array<UrmaManager::NativeReadBatch, MAX_PACKED_RAILS>> pins;
+    size_t pinnedSources = 0;
+    if (batchPin && plan.PieceCount() >= pinMinimum) {
+        pins.emplace();
+        for (size_t rail = 0; rail < count; ++rail) {
+            const auto &list = plan.rails[rail];
+            if (!list.empty()) {
+                auto &pin = (*pins)[rail];
+                RETURN_IF_NOT_OK(manager.PackedRail(rail).PinNativeRead(endpoint, list, !plan.multipleSegments, pin));
+                pinnedSources += pin.PinnedSources();
+            }
+        }
+    } else if ((plan.multipleSegments && (plan.longest > chain || jetties > 1)) || plan.fanout > 1 || submitters > 1) {
         bool first = submitters == 1;
         for (size_t rail = 0; rail < count; ++rail) {
             const auto &list = plan.rails[rail];
@@ -564,7 +579,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         const auto cpuStart = part.trace ? urma_read::ThreadTimeNs() : 0;
         auto &issuer = manager.PackedRail(rail);
         part.eventModeMask |= issuer.NativeEventModeMask();
-        auto rc = issuer.PostNativeReads(endpoint, pieces, size, submitted, part.posts);
+        auto rc = issuer.PostNativeReads(endpoint, pieces, size, submitted, part.posts, pins ? &(*pins)[rail] : nullptr);
         if (part.trace && submitted.blockedCredits && !submitted.count) {
             part.trace->creditRetryNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start).count();
@@ -617,7 +632,8 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
             stats.eventModeMask |= manager.PackedRail(tasks[i].rail).NativeEventModeMask();
         }
         urma_read::SubmitParallel(tasks, n, submitters, remainingMs(), stats, [&](auto &task) {
-            return manager.PackedRail(task.rail).PostNativeReads(endpoint, task.pieces, task.count, *task.out, task.posts);
+            return manager.PackedRail(task.rail).PostNativeReads(endpoint, task.pieces, task.count, *task.out,
+                                                                task.posts, pins ? &(*pins)[task.rail] : nullptr);
         });
     };
     urma_read::ReadShares::Limits capacities{};
@@ -669,8 +685,15 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     auto rc = independent ? urma_read::RunPipelines<Status>(plan, cfg, stats, launch, postOne, waitOne, +ready)
                           : urma_read::Execute<Status>(plan, stats, post, wait, chain, boundedDepth, refill != 0,
                                                        readyFirst ? +ready : nullptr, parallel);
+    // Release the per-key reader pins before diagnostics or a possible retry.
+    pins.reset();
     if (scope) {
         scope->report = urma_read::TraceNowNs();
+    }
+    if (batchPin && (endpoint.trace || pinnedSources)) {
+        LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_BATCH_PIN] active=" << (pinnedSources != 0)
+                               << " rails=" << plan.fanout << " sources=" << pinnedSources
+                               << " pieces=" << plan.PieceCount() << " posts=" << stats.posts;
     }
     if (pinned && !dedicated) {
         LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_TEAM] dedicated=0 eligible=" << (team != nullptr)

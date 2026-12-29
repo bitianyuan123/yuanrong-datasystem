@@ -1519,3 +1519,26 @@ vector+set per failover call.
   row-aligned compact requests. The issuer must allow DS_NATIVE_READ_DST_SGE=2. Check c4_planes
   acknowledgement and the actual destination count before returning the lease. Mixed versions
   without acknowledgement fail closed. Default receives contiguous rows. Run NativeRows tests.
+
+### Client indexed READ planning
+
+- Opt-in `DS_NATIVE_READ_PHYSICAL_INDEX=1` requires compact plans, `DS_NATIVE_READ_FAST_ROWS=1`,
+  a direct Client and `DS_NATIVE_READ_CONCURRENCY=1`. `NewClientRowDomain` borrows immutable parent
+  names. A 64-page chunk may have a direct lookup hint (at most 4096 pointers per table). Sparse
+  identifiers fall back to the ordinary map. A cached ordinal must still match the exact grant.
+- `BindingIndex` lives in the session. Under exclusive admission the direct lookup compares the
+  full key and borrows a node in `bindings`. Bucket collisions go through the map. Invalidate
+  before erase, clear before reset, and discard all borrowed pointers before a cold BIND.
+  `physical_index_hits` counts accelerated parent lookups out of `physical_index_keys`.
+  `physical_index_fallbacks` counts batches requiring the normal path. A hit does not skip
+  registration, slice permissions, range bounds, DMA completion or quarantine.
+- `DS_NATIVE_READ_PLAN_THREADS=1..8` (default 1) permits the DS client parallel pool to snapshot
+  disjoint ranges of a single layer with at least 2048 selected pages. A shard needs at least
+  1024 pages. The caller holds the domain mutex through join and pins each grant once. The
+  `parallel_plan_shards` counter measures submitted partitions, not active CPU cores. Compare
+  `read_index_snapshot_ns`, lock wait, process CPU and wall time with one thread.
+- `DS_NATIVE_READ_LINEAR_PLAN=1` with fast rows and dense plans handles tightly packed 64-row
+  single-segment sources, including 656-byte rows. Destination block stride is independent.
+  `linear_plan_batches` records this path. The C4 dual-segment contract stays unchanged.
+  Run the NativeRows and NativeRowIndex tests with and without these options. Drain, unset and
+  restart the client to roll back. No changes to stored metadata or RPC schemas are required.

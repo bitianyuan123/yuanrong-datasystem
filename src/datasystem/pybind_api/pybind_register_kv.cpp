@@ -704,7 +704,7 @@ PybindDefineRegisterer g_pybind_define_f_ReadOnlyMemoryViewBuffer(
             .def_readonly("count", &Indexed::count)
             .def_readonly("scopes", &Indexed::scopes)
             .def_readonly("pages", &Indexed::pages)
-            .def_property_readonly("keys", [](const Indexed &index) { return index.plan->keys.size(); })
+            .def_property_readonly("keys", [](const Indexed &index) { return index.plan->KeyCount(); })
             .def("release", &Indexed::Release);
         (void)py::class_<NativeReadPage, std::shared_ptr<NativeReadPage>>(*m, "NativeReadPage", py::buffer_protocol())
             .def("_ShmRegion", &NativeReadPage::Region)
@@ -1006,7 +1006,12 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
         .def("ReadNativeIntervals", &NativeIntervals, py::call_guard<py::gil_scoped_release>())
         .def("SelectNativeRows", &SelectNativeRows)
         .def("PlanNativeRows", &PlanNativeRows, py::call_guard<py::gil_scoped_release>())
-        .def("NewRowDomain", [](ObjectClientImpl &) { return std::make_shared<native_rows::Domain>(); })
+        .def("NewRowDomain", [](ObjectClientImpl &) {
+            return std::make_shared<native_rows::Domain>(false, &ObjectClientImpl::RunRowJobs);
+        })
+        .def("NewClientRowDomain", [](ObjectClientImpl &) {
+            return std::make_shared<native_rows::Domain>(native_rows::PhysicalIndexEnabled(), &ObjectClientImpl::RunRowJobs);
+        })
         .def("PlanIndexedRows", &PlanIndexedRows<false>)
         .def("PlanIndexedRowsExact", &PlanIndexedRows<true>)
         .def("PlanIndexedPairs", &PlanIndexedRows<false, true>)
