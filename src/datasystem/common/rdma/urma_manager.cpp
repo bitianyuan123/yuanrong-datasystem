@@ -3813,7 +3813,10 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
         }
     }
     if (out.trace) {
-        out.trace->eventBuildNs = urma_read::TraceNowNs() - buildStart;
+        out.trace->scope.prepareBegin = prepareStart;
+        out.trace->scope.eventBegin = buildStart;
+        out.trace->scope.eventEnd = urma_read::TraceNowNs();
+        out.trace->eventBuildNs = out.trace->scope.eventEnd - buildStart;
         out.trace->eventBlocks = grouped;
         out.trace->eventEntries = (out.directEvents || out.compactEvents) ? 0 : created;
         out.trace->wrMetricSamples = nativeWrMetrics_ ? created : 0;
@@ -3832,17 +3835,24 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     }
 #endif
     scratch.BeforePost();
+    auto *provider = peer.scope && out.trace ? &out.trace->scope.provider : nullptr;
     UrmaPostResult post;
     if (useTokens) {
         post = urmaResource_->PostReservedWr(jetty, work.wrs.data(), static_cast<uint32_t>(count),
-                                             std::move(reservation));
+                                             std::move(reservation), nullptr, provider);
         if (!post.providerAttempted && post.submittedCount == 0) {
             lease->MarkLocalRejection();
         }
     } else {
         urma_jfs_wr_t *bad = nullptr;
         post.providerAttempted = true;
+        if (provider) {
+            provider->begin = urma_read::TraceNowNs();
+        }
         const auto code = ds_urma_post_jetty_send_wr(raw, work.wrs.data(), &bad);
+        if (provider) {
+            provider->end = urma_read::TraceNowNs();
+        }
         post.submittedCount = urma_read::Accepted(work.wrs.data(), count, bad, code == URMA_SUCCESS);
         if (code != URMA_SUCCESS || bad != nullptr) {
             post.status = Status(K_URMA_ERROR, "Native READ chain post failed");
@@ -3867,6 +3877,9 @@ Status UrmaManager::WaitNativeReads(const urma_read::Submitted &submitted, const
     const auto start = submitted.trace ? urma_read::TraceNowNs() : 0;
     const bool drained = submitted.group && submitted.group->Success(submitted.count, remainingMs());
     const auto reap = submitted.trace ? urma_read::TraceNowNs() : 0;
+    if (submitted.trace) {
+        submitted.trace->scope.waitBegin = start;
+    }
     if (submitted.trace && submitted.group) {
         submitted.trace->groupWaitNs = reap - start;
     }
@@ -3881,7 +3894,9 @@ Status UrmaManager::WaitNativeReads(const urma_read::Submitted &submitted, const
             }
         }
         if (submitted.trace) {
-            submitted.trace->eventReapNs = urma_read::TraceNowNs() - reap;
+            submitted.trace->scope.reapBegin = reap;
+            submitted.trace->scope.reapEnd = urma_read::TraceNowNs();
+            submitted.trace->eventReapNs = submitted.trace->scope.reapEnd - reap;
         }
         completed += submitted.count;
         return Status::OK();

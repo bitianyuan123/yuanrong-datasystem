@@ -241,6 +241,7 @@ struct Endpoint {
     bool trace = false;
     bool lazyWake = false;
     bool wrTemplate = false;
+    bool scope = false;
 };
 
 struct Piece {

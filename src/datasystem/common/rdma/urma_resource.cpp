@@ -507,6 +507,22 @@ Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::share
 #endif
         LOG(INFO) << "[URMA_SEND_JFC] jetty=" << jetty->GetJettyId() << " shard=" << shard;
     }
+#ifndef USE_URMA_MOCK
+    static const bool auditJfs = urma_read::PollOptions::Enabled("DS_NATIVE_READ_JFS_AUDIT");
+    if (isSendJetty && auditJfs) {
+        const auto &actual = raw->jetty_cfg.jfs_cfg;
+        LOG(INFO) << "[URMA_NATIVE_READ_JFS] shard=" << shard << " jfs=" << actual.depth
+                  << " jfc=" << (actual.jfc ? actual.jfc->jfc_cfg.depth : 0)
+                  << " priority=" << static_cast<uint32_t>(actual.priority)
+                  << " max_sge=" << static_cast<uint32_t>(actual.max_sge)
+                  << " multi_path=" << static_cast<uint32_t>(actual.flag.bs.multi_path)
+                  << " lock_free=" << static_cast<uint32_t>(actual.flag.bs.lock_free)
+                  << " rm=" << static_cast<uint32_t>(actual.trans_mode == URMA_TM_RM)
+                  << " err_timeout=" << static_cast<uint32_t>(actual.err_timeout)
+                  << " ordered=" << static_cast<uint32_t>(actual.flag.bs.order_type)
+                  << " bound=" << static_cast<uint32_t>(actual.jfc && actual.jfc == jfsConfig.jfc);
+    }
+#endif
     VLOG(1) << "urma create jetty id " << jetty->GetJettyId() << " success. jetty count: " << counter_.load();
     return Status::OK();
 }
@@ -2220,7 +2236,8 @@ Status AcquireWrTokens(WrTokenBucket &bucket, uint64_t requestId, uint64_t count
 }  // namespace
 
 UrmaPostResult UrmaResource::PostReservedWr(const std::shared_ptr<UrmaJetty> &jetty, urma_jfs_wr_t *first,
-                                            uint32_t count, WrToken reservation, std::shared_ptr<void> localBufferOwner)
+                                            uint32_t count, WrToken reservation, std::shared_ptr<void> localBufferOwner,
+                                            urma_read::PollTiming *provider)
 {
     UrmaPostResult result;
     if (jetty == nullptr || !ValidWrChain(first, count)) {
@@ -2262,7 +2279,13 @@ UrmaPostResult UrmaResource::PostReservedWr(const std::shared_ptr<UrmaJetty> &je
             result.providerStatus = forced;
         } else {
             result.providerAttempted = true;
+            if (provider) {
+                provider->begin = urma_read::TraceNowNs();
+            }
             result.providerStatus = ds_urma_post_jetty_send_wr(permit.Raw(), first, &badWr);
+            if (provider) {
+                provider->end = urma_read::TraceNowNs();
+            }
         }
     }
     INJECT_POINT_NO_RETURN("UrmaResource.PostSendWr.DropBadWr", [&badWr] {

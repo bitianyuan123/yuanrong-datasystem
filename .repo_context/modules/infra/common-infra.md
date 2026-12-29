@@ -201,7 +201,7 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     Preserve per-WR lane/credit accounting. Compare `trace_event_routes` against `trace_event_blocks` for
     actual route usage. The wire `event_mode_mask` and session `event_mode_3_batches` identify the configured
     issuer. A single WR or disabled grouped waits use normal events even with mode 3 configured.
-  - Native READ uses one CQ poller per rail. In event mode the poller rearms before draining and dispatches each
+  - Native READ defaults to one CQ poller per rail. In event mode the poller rearms before draining and dispatches each
     batch immediately. `common/rdma/native_read_plan.h` limits each rail to `DS_NATIVE_READ_PIPELINE` chains (1 through 64).
     With depth above one, `DS_NATIVE_READ_REFILL=1` (default) replenishes a free slot without a whole-wave
     barrier. Set it to `0` before process start for comparison. Errors stop new posts and drain accepted prefixes.
@@ -244,6 +244,17 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     No thread pool is created by default. Every WR retains its own completion. Stop and
     drain accepted work on error. Use TRACE and QUEUE_STATS together to inspect
     URMA_NATIVE_READ_ROUTES and URMA_NATIVE_READ_QUEUE. Disable both for scoring.
+  - DS_NATIVE_READ_JFS_AUDIT=1 logs URMA_NATIVE_READ_JFS once per created real send Jetty,
+    using the provider's returned JFS and JFC config. ordered is JFS order_type, not the WR fence.
+    bound=1 confirms the requested send completion queue. These flags cannot identify a physical route.
+  - Optional DS_NATIVE_READ_SCOPE=1 requires both DS_NATIVE_READ_TRACE=1 and DS_NATIVE_READ_QUEUE_STATS=1
+    on the issuer before startup. Match URMA_NATIVE_READ_SCOPE and QUEUE on batch in an isolated process.
+    One line per fully captured batch reports monotonic wall intervals. The run covers execution including
+    worker launch and drain. Its queue interval runs from the first post to the last wait return. Each phase
+    union counts simultaneous issuers once. Provider time is nested in post time. Exclude provider when
+    interpreting busy and overlapping time. These intervals are neither additive CPU costs nor NIC timings.
+    report_ns includes queue diagnostics and interval aggregation, excluding formatting this final line.
+    Scope timing reads no keys, addresses or payloads. Disable all three flags and restart before scoring.
   - Optional packed RPC WRITE supports `--hisparse_packed_pipeline=1..8` outstanding chains per rail
     for native compact windows. The default is 1. The limits for `--hisparse_packed_chain` and
     `--hisparse_packed_post_sge` are 64 and 832. The default limits remain 20 and 256. Each WR

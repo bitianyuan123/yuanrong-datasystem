@@ -1438,7 +1438,8 @@ public:
     void RecoverStalledWr(std::chrono::steady_clock::time_point now);
     Status ReserveWrTokens(uint64_t requestId, uint64_t count, WrToken &reservation);
     UrmaPostResult PostReservedWr(const std::shared_ptr<UrmaJetty> &jetty, urma_jfs_wr_t *first, uint32_t count,
-                                  WrToken reservation, std::shared_ptr<void> localBufferOwner = nullptr);
+                                  WrToken reservation, std::shared_ptr<void> localBufferOwner = nullptr,
+                                  urma_read::PollTiming *provider = nullptr);
     UrmaPostResult PostSendWrWithAdmissionRetry(const std::shared_ptr<UrmaJetty> &jetty, urma_jfs_wr_t *first,
                                                 uint32_t count, const std::shared_ptr<void> &localBufferOwner);
     size_t NativeReadChains(size_t width) const;
