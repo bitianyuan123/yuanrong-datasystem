@@ -1467,6 +1467,14 @@ vector+set per failover call.
 - Run NativeRowIndex GTests and tests/python/test_hisparse_row_scope.py. Set HISPARSE_NATIVE_INDEX=0
   to return to the original native row planner. No wire or persistent format changes.
 
+- DS_NATIVE_READ_FAST_ROWS=1 uses batch-local ordinal tables for parent, scope and admission
+  deduplication. Immutable grants cache the key hash. Equality still compares full keys and
+  distinct grants remain pinned until release. Exact packed C4 plans can merge non-overlapping
+  rows after sorting. Monotone physical slices and ordered rows allow a single-layer dense
+  linear target to skip the temporary piece vector unless C4 planes or gap reads are active.
+  Gap reads retain the original merge. Verify the URMA_NATIVE_FAST_ROWS marker and run the
+  NativeRows and NativeRowIndex tests on both settings.
+  Unset the flag and restart the client to restore the original path. No wire layout changes.
 - Select resolves page and sparse destination collisions by comparing the original full keys.
   Ordinals are local to one selection of at most 10,000 entries. Snapshot borrows entries only
   under the domain lock, then retains each grant independently even for a shared parent.

@@ -18,6 +18,7 @@
 #define DATASYSTEM_NATIVE_ROW_INDEX_H
 
 #include <bitset>
+#include <functional>
 #include <mutex>
 #include <string_view>
 #include <unordered_set>
@@ -82,6 +83,7 @@ struct Grant {
 
     const std::shared_ptr<Scope> scope;
     const std::string key;
+    const size_t keyHash = FastRowsEnabled() ? std::hash<std::string_view>{}(key) : 0;
     const uint64_t size;
     const uint64_t pageBytes;
     std::bitset<1024> live;
@@ -326,6 +328,73 @@ struct Indexed {
     bool pinned = false;
 };
 
+inline size_t MapParents(const std::vector<std::shared_ptr<Grant>> &grants, std::vector<Slice> &slices,
+                         std::vector<std::string> &keys, std::vector<uint64_t> &lengths)
+{
+    std::unordered_set<Scope *> scopes;
+    std::unordered_map<std::string_view, size_t> parents;
+    parents.reserve(grants.size());
+    std::vector<size_t> ids;
+    ids.reserve(grants.size());
+    for (const auto &g : grants) {
+        scopes.insert(g->scope.get());
+        auto [it, fresh] = parents.emplace(g->key, parents.size());
+        if (fresh) {
+            keys.push_back(g->key);
+            lengths.push_back(g->size);
+        } else if (lengths[it->second] != g->size) {
+            throw std::invalid_argument("Inconsistent native parent length");
+        }
+        ids.push_back(it->second);
+    }
+    if (keys.size() != ids.size()) {
+        for (auto &slice : slices) {
+            slice[0] = ids[slice[0]];
+        }
+    }
+    return scopes.size();
+}
+
+inline size_t FlatParents(const std::vector<std::shared_ptr<Grant>> &grants, std::vector<Slice> &slices,
+                          std::vector<std::string> &keys, std::vector<uint64_t> &lengths)
+{
+    Ordinals scopes(grants.size()), parents(grants.size());
+    std::vector<uint16_t> ids;
+    size_t scopeCount = 0;
+    for (size_t i = 0; i < grants.size(); ++i) {
+        const auto &g = grants[i];
+        auto &scopeId = scopes.Find(reinterpret_cast<uintptr_t>(g->scope.get()), [&](size_t j) {
+            return grants[j]->scope == g->scope;
+        });
+        if (!scopeId) {
+            scopeId = static_cast<uint16_t>(i + 1);
+            ++scopeCount;
+        }
+        auto &id = parents.Find(g->keyHash, [&](size_t j) { return keys[j] == g->key; });
+        if (!id) {
+            keys.push_back(g->key);
+            lengths.push_back(g->size);
+            id = static_cast<uint16_t>(keys.size());
+        } else if (lengths[id - 1] != g->size) {
+            throw std::invalid_argument("Inconsistent native parent length");
+        } else if (ids.empty()) {
+            ids.resize(grants.size());
+            for (size_t k = 0; k < i; ++k) {
+                ids[k] = static_cast<uint16_t>(k);
+            }
+        }
+        if (!ids.empty()) {
+            ids[i] = id - 1;
+        }
+    }
+    if (!ids.empty()) {
+        for (auto &slice : slices) {
+            slice[0] = ids[slice[0]];
+        }
+    }
+    return scopeCount;
+}
+
 inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, const Selection &sel,
                                        const Tables &layers, const Layout &src, const Layout &dst,
                                        const std::vector<uint64_t> &bounds, RowPolicy policy = {})
@@ -355,31 +424,13 @@ inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, co
             out->tails.emplace_back(std::get<0>(p), std::get<1>(p), std::move(split.second[i]));
         }
     }
-    std::unordered_set<Scope *> scopes;
-    std::unordered_map<std::string_view, size_t> parents;
-    parents.reserve(out->grants.size());
-    std::vector<size_t> ids;
-    ids.reserve(out->grants.size());
     std::vector<uint64_t> lengths;
     std::vector<std::string> keys;
     lengths.reserve(out->grants.size());
     keys.reserve(out->grants.size());
-    for (const auto &g : out->grants) {
-        scopes.insert(g->scope.get());
-        auto [it, fresh] = parents.emplace(g->key, parents.size());
-        if (fresh) {
-            keys.push_back(g->key);
-            lengths.push_back(g->size);
-        } else if (lengths[it->second] != g->size) {
-            throw std::invalid_argument("Inconsistent native parent length");
-        }
-        ids.push_back(it->second);
-    }
-    if (keys.size() != ids.size()) {
-        for (auto &slice : slices) {
-            slice[0] = ids[slice[0]];
-        }
-    }
+    const bool fast = FastRowsEnabled();
+    out->scopes = fast ? FlatParents(out->grants, slices, keys, lengths)
+                       : MapParents(out->grants, slices, keys, lengths);
     const auto &selected = remote ? *remote : sel;
     const auto deduped = times.Now();
     times.dedup = deduped - snapped;
@@ -391,7 +442,7 @@ inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, co
     out->plan->keys = std::move(keys);
     out->pages = slices.size();
     out->count = selected.items.size();
-    out->scopes = scopes.size();
+    out->plan->fastIndexed = fast;
     return out;
 }
 }  // namespace datasystem::native_rows

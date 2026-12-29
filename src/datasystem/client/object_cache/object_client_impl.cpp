@@ -3965,6 +3965,15 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
         CHECK_FAIL_RETURN_STATUS(native_rows::ValidReadPlan(*plan)
                                      && Validator::IsBatchSizeUnderLimit(plan->ranges.size()),
                                  K_INVALID, "Invalid native row plan");
+        if (plan->fastIndexed || plan->fastJoined) {
+            [[maybe_unused]] static const bool fastReported = [plan] {
+                LOG(INFO) << "[URMA_NATIVE_FAST_ROWS] indexed=" << static_cast<int>(plan->fastIndexed)
+                          << " joined=" << static_cast<int>(plan->fastJoined) << " keys=" << plan->keys.size()
+                          << " ranges=" << plan->ranges.size() << " pid=" << getpid()
+                          << " ordered=" << static_cast<int>(plan->directJoined);
+                return true;
+            }();
+        }
         if (plan->rowSortStride) {
             [[maybe_unused]] static const bool reported = [plan] {
                 LOG(INFO) << "[URMA_NATIVE_ROW_SORT] stride=" << plan->rowSortStride
