@@ -77,6 +77,7 @@ struct NativeReadStats {
     uint32_t jettyLimit = 0;
     uint32_t selectedJetties = 0;
     uint32_t peakJetties = 0;
+    uint32_t peakSqWrs = 0;
     uint32_t minChain = 0;
     uint64_t parallelGroups = 0;
     uint64_t parallelPosts = 0;
@@ -815,6 +816,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         ++active[rail];
         ++size;
         outstanding += out.count;
+        stats.peakSqWrs = std::max<uint32_t>(stats.peakSqWrs, out.count);
         stats.peakOutstandingWrs = std::max<uint64_t>(stats.peakOutstandingWrs, outstanding);
         stats.peakChains = std::max<uint64_t>(stats.peakChains, size);
         if (pos == 0) {

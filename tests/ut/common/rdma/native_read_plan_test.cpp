@@ -56,6 +56,82 @@ struct Result {
     bool IsError() const { return !ok; }
 };
 
+TEST(NativeReadPlan, SqPolicyRejectsMalformedValuesAndCapsChainBeforeAdmission)
+{
+    QueuePolicy policy;
+    ASSERT_TRUE(policy.Parse(nullptr, nullptr));
+    EXPECT_EQ(policy.Chain(128), 128u);
+    EXPECT_FALSE(policy.Parse("128x", nullptr));
+    EXPECT_FALSE(policy.Parse("65537", nullptr));
+    EXPECT_FALSE(policy.Parse(nullptr, "-1"));
+    EXPECT_FALSE(policy.Parse("128", "65537"));
+    ASSERT_TRUE(policy.Parse("7", "512"));
+    EXPECT_EQ(policy.Chain(128), 7u);
+    EXPECT_EQ(policy.Chain(4), 4u);
+    Plan plan;
+    plan.rails[0].resize(256);
+    plan.submitters = 2;
+    plan.postBurst = 2;
+    plan.parallelRails = true;
+    plan.Schedule(4, policy.Chain(128), 16, 1, 0, 0, 0);
+    ASSERT_TRUE(policy.Apply(plan));
+    EXPECT_EQ(plan.submitters, 1u);
+    EXPECT_EQ(plan.postBurst, 1u);
+    EXPECT_FALSE(plan.parallelRails);
+    EXPECT_EQ(plan.lanes[0], 4u);
+    EXPECT_EQ(PipelineConfig::Select(plan, 16).posters, 1u);
+    size_t calls = 0;
+    auto post = [&](size_t, const Piece *, size_t count, Submitted &out) {
+        EXPECT_LE(count, 7u);
+        out.count = count;
+        out.jettyId = out.lane;
+        ++calls;
+        return Result{};
+    };
+    auto wait = [](size_t, const Submitted &out, uint64_t &done) {
+        done += out.count;
+        return Result{};
+    };
+    NativeReadStats stats;
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, policy.Chain(128), 16).IsOk());
+    EXPECT_TRUE(stats.drained);
+    EXPECT_EQ(calls, 37u);
+    EXPECT_EQ(stats.completed, 256u);
+    EXPECT_LE(stats.peakOutstandingWrs, 28u);
+    EXPECT_LE(stats.peakSqWrs, 7u);
+}
+
+TEST(NativeReadPlan, SerialThresholdTestsCompactedPiecesAndDoesNotDisableMultiQueue)
+{
+    for (size_t rows : { 255, 256, 257 }) {
+        Plan plan;
+        plan.rails[0].resize(rows);
+        plan.submitters = 2;
+        plan.Schedule(4, 32, 16, 1, 0, 0, 0);
+        QueuePolicy policy{ 0, 256 };
+        EXPECT_EQ(policy.Apply(plan), rows <= 256);
+        EXPECT_EQ(plan.submitters, rows <= 256 ? 1u : 2u);
+        EXPECT_EQ(plan.lanes[0], 4u);
+        EXPECT_EQ(PipelineConfig::Select(plan, 16).posters, plan.submitters);
+    }
+}
+
+TEST(NativeReadPlan, ObserveAbsoluteSourceRowAlignmentAcrossRails)
+{
+    Plan plan;
+    for (uint64_t source : { 65536u, 65536u + 640u, 65536u + 584u, 65536u - 584u, 65536u - 583u }) {
+        plan.rails[0].push_back({ 4096, source, 64, 584 });
+    }
+    plan.rails[2].push_back({ 65536, 131072, 7, 584 });
+    plan.rails[2].push_back({ 65536, 131072, 7, 1168 });
+    RowAlignment alignment;
+    alignment.Observe(plan);
+    EXPECT_EQ(alignment.rows, 6u);
+    EXPECT_EQ(alignment.aligned64, 3u);
+    EXPECT_EQ(alignment.aligned1024, 2u);
+    EXPECT_EQ(alignment.cross64k, 1u);
+}
+
 TEST(NativeReadPlan, SqPipelineUsesImmutablePartitionsAndIndependentRefill)
 {
     constexpr size_t count = 4097;

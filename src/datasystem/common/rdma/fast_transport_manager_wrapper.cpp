@@ -27,6 +27,7 @@
 #include "datasystem/common/util/rpc_util.h"
 
 #ifdef USE_URMA
+#include <sstream>
 #include "datasystem/common/rdma/native_read_submit.h"
 #endif
 
@@ -400,7 +401,18 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     CHECK_FAIL_RETURN_STATUS(!peer.host().empty() && peer.port() && limit, K_INVALID, "Invalid native READ peer");
     urma_read::Endpoint endpoint{ HostPort(peer.host(), peer.port()).ToString(), spans.front().instanceId,
                                     localBase, localSize };
-    static const auto chain = GetUint32FromEnv("DS_NATIVE_READ_CHAIN", urma_read::CHAIN);
+    static const auto chainLimit = GetUint32FromEnv("DS_NATIVE_READ_CHAIN", urma_read::CHAIN);
+    static const auto policy = [] {
+        urma_read::QueuePolicy result;
+        if (!result.Parse(std::getenv("DS_NATIVE_READ_SQ_WR_LIMIT"),
+                          std::getenv("DS_NATIVE_READ_SERIAL_MAX_PIECES"))) {
+            result.limit = UINT32_MAX;
+        }
+        return result;
+    }();
+    CHECK_FAIL_RETURN_STATUS(policy.limit <= urma_read::MAX_WR, K_INVALID,
+                             "Invalid DS_NATIVE_READ_SQ_WR_LIMIT or DS_NATIVE_READ_SERIAL_MAX_PIECES");
+    const auto chain = policy.Chain(chainLimit);
     static const auto adaptive = GetUint32FromEnv("DS_NATIVE_READ_AUTO", 0);
     static const auto depth = GetUint32FromEnv("DS_NATIVE_READ_PIPELINE", adaptive ? urma_read::DEFAULT_PIPELINE : 1);
     static const auto jetties = GetUint32FromEnv("DS_NATIVE_READ_JETTIES", 0);
@@ -466,7 +478,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     CHECK_FAIL_RETURN_STATUS(!c4Planes || dstSge >= 2, K_NOT_SUPPORTED, "C4 planes require two destination SGEs");
     endpoint.dstSgeLimit = dstSge;
     static const auto threshold = GetUint64FromEnv("DS_NATIVE_READ_STRIPE_BYTES", urma_read::STRIPE_THRESHOLD);
-    CHECK_FAIL_RETURN_STATUS(chain && chain <= urma_read::MAX_CHAIN, K_INVALID,
+    CHECK_FAIL_RETURN_STATUS(chainLimit && chainLimit <= urma_read::MAX_CHAIN, K_INVALID,
                              "DS_NATIVE_READ_CHAIN must be in [1,128]");
     static urma_read::RailCursor nextRail;
     urma_read::ReadPressure pressure(adaptive || (jetties > 1 && jettyAuto));
@@ -475,7 +487,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                                                nextRail.Next(count), plan, threshold, adaptive ? pressure.Active() : 0,
                                                c4Planes, alignRows != 0),
                              K_INVALID, "Invalid native READ ranges or mixed peer instances");
-    const size_t boundedDepth = plan.BoundedDepth(chain, depth, wrBudget);
+    size_t boundedDepth = plan.BoundedDepth(chain, depth, wrBudget);
     CHECK_FAIL_RETURN_STATUS(boundedDepth, K_INVALID, "WR budget must cover one chain per active rail");
     stats.issuerWrBudget = wrBudget;
     stats.issuerSubmitters = submitters;
@@ -489,6 +501,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         plan.Schedule(jetties, chain, boundedDepth, jettyAuto ? pressure.Active() : 1, jettyAuto ? runTarget : 0,
                       jettyAuto ? byteTarget : 0, nextQueue.Next(jetties));
     }
+    const bool serial = policy.Apply(plan);
     if (fairShare) {
         for (size_t rail = 0; rail < count; ++rail) {
             if (!plan.rails[rail].empty()) {
@@ -604,7 +617,25 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     auto rc = independent ? urma_read::RunPipelines<Status>(plan, cfg, stats, launch, postOne, waitOne, +ready)
                           : urma_read::Execute<Status>(plan, stats, post, wait, chain, boundedDepth, refill != 0,
                                                        readyFirst ? +ready : nullptr, parallel);
-    stats.chainLimit = chain;
+    stats.chainLimit = chainLimit;
+    if (rc.IsOk() && (endpoint.trace || policy.limit || policy.serialMax)) {
+        static thread_local uint32_t sampled = 0;
+        constexpr size_t interval = 128;
+        if (endpoint.trace || sampled++ % interval == 0) {
+            std::ostringstream msg;
+            msg << "[URMA_NATIVE_READ_SQ_LIMIT] limit=" << policy.limit << " serial_max=" << policy.serialMax
+                << " serial=" << serial << " pieces=" << plan.PieceCount() << " width=" << stats.minChain
+                << " depth=" << stats.selectedDepth << " lanes=" << stats.selectedJetties
+                << " peak=" << stats.peakSqWrs;
+            if (endpoint.trace) {
+                urma_read::RowAlignment alignment;
+                alignment.Observe(plan);
+                msg << " row_wrs=" << alignment.rows << " aligned64=" << alignment.aligned64
+                    << " aligned1024=" << alignment.aligned1024 << " cross64k=" << alignment.cross64k;
+            }
+            LOG(INFO) << msg.str();
+        }
+    }
     if (queueStats && rc.IsOk()) {
         static std::atomic<uint64_t> nextBatch{ 0 };
         const auto batch = nextBatch.fetch_add(1, std::memory_order_relaxed);

@@ -14,9 +14,64 @@
 #ifndef DATASYSTEM_COMMON_RDMA_NATIVE_READ_PIPELINE_H
 #define DATASYSTEM_COMMON_RDMA_NATIVE_READ_PIPELINE_H
 
+#include "datasystem/common/rdma/native_poll.h"
 #include "datasystem/common/rdma/native_read_plan.h"
 
 namespace datasystem::urma_read {
+struct QueuePolicy {
+    uint32_t limit = 0;
+    uint32_t serialMax = 0;
+
+    bool Parse(const char *wrLimit, const char *maxPieces)
+    {
+        return Option(wrLimit, MAX_WR, limit) && Option(maxPieces, MAX_WR, serialMax);
+    }
+
+    size_t Chain(size_t width) const
+    {
+        return limit ? std::min<size_t>(limit, width) : width;
+    }
+
+    bool Apply(Plan &plan) const
+    {
+        if (limit) {
+            for (auto &width : plan.widths) {
+                width = Chain(width);
+            }
+        }
+        if (!serialMax || plan.submitters <= 1 || plan.PieceCount() > serialMax) {
+            return false;
+        }
+        plan.submitters = 1;
+        plan.postBurst = 1;
+        plan.parallelRails = false;
+        return true;
+    }
+};
+
+struct RowAlignment {
+    uint64_t rows = 0;
+    uint64_t aligned64 = 0;
+    uint64_t aligned1024 = 0;
+    uint64_t cross64k = 0;
+
+    void Observe(const Plan &plan)
+    {
+        constexpr size_t row = 584;
+        constexpr size_t page = 64 * 1024;
+        for (const auto &rail : plan.rails) {
+            for (const auto &piece : rail) {
+                if (piece.size == row) {
+                    ++rows;
+                    aligned64 += piece.source % 64 == 0;
+                    aligned1024 += piece.source % 1024 == 0;
+                    cross64k += piece.source % page > page - row;
+                }
+            }
+        }
+    }
+};
+
 struct PipelineSplit {
     size_t first, count;
 
@@ -91,6 +146,7 @@ inline void MergePipeline(NativeReadStats &stats, const NativeReadStats &part)
     stats.peakChains = std::max(stats.peakChains, part.peakChains);
     stats.peakOutstandingWrs = std::max(stats.peakOutstandingWrs, part.peakOutstandingWrs);
     stats.peakJetties = std::max(stats.peakJetties, part.peakJetties);
+    stats.peakSqWrs = std::max(stats.peakSqWrs, part.peakSqWrs);
     stats.peakPosters = std::max(stats.peakPosters, part.peakPosters);
     stats.parallelPosts += part.posts;
     stats.posts += part.posts;
