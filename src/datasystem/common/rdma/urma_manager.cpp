@@ -29,6 +29,7 @@
 #include <limits>
 #include <unordered_map>
 #include <vector>
+#include <unistd.h>
 
 #include "datasystem/common/constants.h"
 #include "datasystem/common/flags/flags.h"
@@ -131,12 +132,14 @@ UrmaManager::UrmaManager()
 {
     VLOG(RPC_LOG_LEVEL) << "UrmaManager::UrmaManager()";
     nativeEventMode_ = GetUint32FromEnv("DS_NATIVE_READ_EVENTS", 0);
+    nativeChainRoutes_ = GetUint32FromEnv("DS_NATIVE_READ_CHAIN_ROUTES", 0);
+    nativeWaitSpinUs_ = GetUint32FromEnv("DS_NATIVE_READ_WAIT_SPIN_US", 0);
     nativeWrMetrics_ = GetUint32FromEnv("DS_NATIVE_READ_WR_METRICS", 1);
     nativeBatchMetrics_ = GetUint32FromEnv("DS_NATIVE_READ_BATCH_METRICS", 0);
     if (nativeEventMode_ == 2) {
         nativeSlots_ = std::make_unique<urma_read::DirectEvents<UrmaEvent>>();
     } else if (nativeEventMode_ == 3) {
-        nativeRoutes_ = std::make_unique<NativeRoutes>();
+        nativeRoutes_ = std::make_unique<NativeRoutes>(nativeChainRoutes_ == 1);
     }
     // Zero the whole flag word before setting individual bitfields.
     // Setting only .bs.xxx members leaves uninitialized bits in the rest of the
@@ -949,7 +952,9 @@ Status UrmaManager::ServerEventHandleThreadMain(size_t shard)
     LOG(INFO) << "[URMA_POLL_CONFIG] rail=" << poll.index << " shard=" << shard
               << " shards=" << urmaResource_->CompletionShards() << " cpu=" << config.cpu << " pin_ok=" << pinned
               << " spin=" << config.spin << " spin_us=" << config.spinUs << " batch_override=" << config.batch
-              << " ordered=" << config.ordered << " stats=" << config.stats << " cqe_runs=" << config.runs;
+              << " ordered=" << config.ordered << " stats=" << config.stats << " cqe_runs=" << config.runs
+              << " chain_routes=" << nativeChainRoutes_ << " wait_spin_us=" << nativeWaitSpinUs_
+              << " pid=" << getpid();
     auto report = [&] {
         const auto &s = poll.stats;
         LOG(INFO) << "[URMA_POLL_TOTAL] rail=" << poll.index << " shard=" << shard
@@ -1930,6 +1935,10 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
                                     urma_read::Submitted &out, uint64_t &posts)
 {
     const auto prepareStart = peer.trace ? urma_read::TraceNowNs() : 0;
+    CHECK_FAIL_RETURN_STATUS(nativeChainRoutes_ <= 1 && nativeWaitSpinUs_ <= 1000
+                                 && (!nativeChainRoutes_ || (nativeRoutes_ && peer.groupWait))
+                                 && (!nativeWaitSpinUs_ || peer.groupWait),
+                             K_INVALID, "Invalid native READ chain routing or group wait spin");
     CHECK_FAIL_RETURN_STATUS(nativeEventMode_ <= 3 && nativeWrMetrics_ <= 1 && nativeBatchMetrics_ <= nativeWrMetrics_,
                              K_INVALID, "Invalid READ event mode or metric configuration");
     CHECK_FAIL_RETURN_STATUS(pieces && count && count <= urma_read::MAX_CHAIN && !out.count, K_INVALID,
@@ -2022,7 +2031,8 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
     }
     const auto buildStart = out.trace ? urma_read::TraceNowNs() : 0;
     const bool compact = nativeRoutes_ && out.group;
-    const auto routeBase = compact ? urma_read::ReserveRouteIds(requestId_, count) : 0;
+    const auto routeBase = compact ? urma_read::ReserveRouteIds(requestId_, count, UINT64_MAX, true,
+                                                                  nativeChainRoutes_ != 0) : 0;
     const auto firstId = compact ? routeBase : requestId_.fetch_add(count, std::memory_order_relaxed);
     out.firstId = firstId;
     const bool grouped = nativeEventMode_ && out.group;
@@ -2136,7 +2146,18 @@ Status UrmaManager::WaitNativeReads(const urma_read::Submitted &submitted, const
                                     uint64_t &completed)
 {
     const auto start = submitted.trace ? urma_read::TraceNowNs() : 0;
-    const bool drained = submitted.group && submitted.group->Success(submitted.count, remainingMs());
+    auto *scope = submitted.trace ? &submitted.trace->scope : nullptr;
+    if (nativeWaitSpinUs_ && submitted.group && !submitted.group->Ready() && remainingMs() > 0) {
+        const auto spinBegin = scope ? urma_read::TraceNowNs() : 0;
+        submitted.group->SpinUntilReady(submitted.count, nativeWaitSpinUs_);
+        if (scope) {
+            scope->spun = true;
+            scope->spinHit = submitted.group->Ready();
+            scope->spinNs = urma_read::TraceNowNs() - spinBegin;
+        }
+    }
+    const bool drained = submitted.group && submitted.group->Success(submitted.count, remainingMs(),
+                                                                      scope ? &scope->waitCalled : nullptr);
     const auto reap = submitted.trace ? urma_read::TraceNowNs() : 0;
     if (submitted.trace) {
         submitted.trace->scope.waitBegin = start;

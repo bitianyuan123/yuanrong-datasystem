@@ -60,6 +60,12 @@ struct ChainScope {
     uint64_t waitBegin = 0;
     uint64_t reapBegin = 0;
     uint64_t reapEnd = 0;
+    uint64_t selected = 0;
+    uint64_t notify = 0;
+    uint64_t spinNs = 0;
+    bool spun = false;
+    bool spinHit = false;
+    bool waitCalled = false;
 };
 
 // The one poller for this chain's send JFC writes completion fields before publishing the final event.

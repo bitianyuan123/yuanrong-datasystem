@@ -3673,6 +3673,14 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
         CHECK_FAIL_RETURN_STATUS(native_rows::ValidReadPlan(*plan)
                                      && Validator::IsBatchSizeUnderLimit(plan->ranges.size()),
                                  K_INVALID, "Invalid native row plan");
+        if (plan->rowSortStride) {
+            [[maybe_unused]] static const bool reported = [plan] {
+                LOG(INFO) << "[URMA_NATIVE_ROW_SORT] stride=" << plan->rowSortStride
+                          << " pieces=" << plan->spans.size() / 2 << " keys=" << plan->keys.size()
+                          << " pid=" << getpid();
+                return true;
+            }();
+        }
         total = plan->size;
         window.sizes = plan->sizes;
     } else {

@@ -743,6 +743,8 @@ private:
     std::unique_ptr<NativeRoutes> nativeRoutes_;
     bool MaterializeRead(uint64_t requestId, std::shared_ptr<UrmaEvent> &event);
     uint32_t nativeEventMode_ = 0;
+    uint32_t nativeChainRoutes_ = 0;
+    uint32_t nativeWaitSpinUs_ = 0;
     uint32_t nativeWrMetrics_ = 1;
     uint32_t nativeBatchMetrics_ = 0;
     std::unique_ptr<urma_read::DirectEvents<UrmaEvent>> nativeSlots_;
