@@ -879,9 +879,11 @@ TEST(NativeReadPlan, ReadTemplateRefreshesSgesAndKeepsEveryCompletion)
     TestDescriptors chain;
     TestSegment remote[2]{}, local[2]{};
     for (bool planes : { false, true }) {
-        for (auto count : { 32U, 1U, 7U, 33U, 64U, 96U, 128U, 32U }) {
+        unsigned high = 0;
+        for (auto count : { 32U, 1U, 7U, 33U, 64U, 96U, 128U, 32U, 8U, 100U, 128U }) {
             for (uint32_t generation : { 0, 1 }) {
-                EXPECT_EQ(chain.PrepareFixed(count, planes, false, READ_CODE), generation != 0);
+                EXPECT_EQ(chain.PrepareFixed(count, planes, false, READ_CODE), count <= high);
+                high = std::max(high, count);
                 uint64_t bytes = 0;
                 for (size_t i = 0; i < count; ++i) {
                     const uint32_t size = planes ? 584 : static_cast<uint32_t>(i + 1 + generation * 512);
@@ -925,6 +927,30 @@ TEST(NativeReadPlan, ReadTemplateRefreshesSgesAndKeepsEveryCompletion)
     }
     EXPECT_FALSE(chain.PrepareFixed(32, true, true, READ_CODE));
     EXPECT_FALSE(chain.PrepareFixed(32, true, false, READ_CODE));
+}
+
+TEST(NativeReadPlan, ReadTemplateRepairsTruncatedChainsAndResetsOrderedTails)
+{
+    TestDescriptors chain;
+    for (bool planes : { true, false }) {
+        for (auto bits : { 0U, 7U, 0U }) {
+            unsigned high = 0;
+            for (unsigned n : { 64U, 48U, 9U, 63U, 1U, 65U, 128U, 1U, 128U }) {
+                EXPECT_EQ(chain.PrepareFixed(n, planes, bits, READ_CODE), bits == 0 && n <= high);
+                high = std::max(high, n);
+                auto *wr = chain.wrs.data();
+                for (size_t i = 0; i < n; ++i) {
+                    ASSERT_EQ(wr, &chain.wrs[i]);
+                    EXPECT_EQ(wr->rw.src.sge, &chain.sources[i]);
+                    EXPECT_EQ(wr->rw.dst.sge, &chain.destinations[i * (planes ? 2 : 1)]);
+                    EXPECT_TRUE(wr->flag.bs.complete_enable);
+                    wr = wr->next;
+                }
+                EXPECT_EQ(wr, nullptr);
+                EXPECT_TRUE(chain.PrepareFixed(n, planes, bits, READ_CODE));
+            }
+        }
+    }
 }
 
 TEST(NativeReadPlan, CheckpointOrderingKeepsEveryCompletion)

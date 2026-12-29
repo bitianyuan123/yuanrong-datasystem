@@ -3728,7 +3728,8 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
         if (plan->rowSortStride) {
             [[maybe_unused]] static const bool reported = [plan] {
                 LOG(INFO) << "[URMA_NATIVE_ROW_SORT] stride=" << plan->rowSortStride
-                          << " pieces=" << plan->spans.size() / 2 << " keys=" << plan->KeyCount()
+                          << " pieces=" << plan->spans.size() / (plan->linearPlan ? 1 : 2)
+                          << " keys=" << plan->KeyCount()
                           << " pid=" << getpid();
                 return true;
             }();
