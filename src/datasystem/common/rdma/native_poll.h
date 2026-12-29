@@ -88,11 +88,11 @@ struct PollOptions {
         return v && std::string_view(v) == "1";
     }
 
-    bool ChooseCpu(std::string_view cpus, size_t rail, size_t rails)
+    bool ChooseCpu(std::string_view cpus, size_t rail, size_t rails, bool checkAffinity = true)
     {
 #ifdef __linux__
         cpu_set_t allowed;
-        if (sched_getaffinity(0, sizeof(allowed), &allowed) || rail >= rails) {
+        if ((checkAffinity && sched_getaffinity(0, sizeof(allowed), &allowed)) || rail >= rails) {
             return false;
         }
         cpu_set_t used;
@@ -109,8 +109,8 @@ struct PollOptions {
             uint32_t n;
             auto last = token.data() + token.size();
             auto rc = std::from_chars(token.data(), last, n);
-            if (rc.ec != std::errc{} || rc.ptr != last || n >= CPU_SETSIZE || !CPU_ISSET(n, &allowed)
-                || CPU_ISSET(n, &used)) {
+            if (rc.ec != std::errc{} || rc.ptr != last || n >= CPU_SETSIZE
+                || (checkAffinity && !CPU_ISSET(n, &allowed)) || CPU_ISSET(n, &used)) {
                 return false;
             }
             CPU_SET(n, &used);

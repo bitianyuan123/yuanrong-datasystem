@@ -83,19 +83,75 @@ struct PipelineSplit {
 };
 
 struct PipelineConfig {
-    size_t rail, posters, width, depth, lanes;
+    struct Route {
+        size_t rail;
+        size_t local;
+    };
+    struct Window {
+        size_t width;
+        size_t depth;
+        size_t lanes;
+        size_t posters;
+    };
+    size_t rail = 0;
+    size_t posters = 0;
+    size_t width = 0;
+    size_t depth = 0;
+    size_t lanes = 0;
+    size_t rails = 0;
+    std::array<Route, MAX_READ_JETTIES> routes{};
+    std::array<Window, MAX_PACKED_RAILS> windows{};
 
-    static PipelineConfig Select(const Plan &plan, size_t depth, size_t minimum = 0)
+    std::string Routes() const
     {
-        if (plan.fanout == 1 && plan.PieceCount() >= minimum) {
-            for (size_t r = 0; r < plan.rails.size(); ++r) {
-                if (plan.lanes[r] > 1 && plan.widths[r]) {
-                    const auto lanes = std::min(plan.lanes[r], depth);
-                    return { r, std::min(lanes, plan.submitters), plan.widths[r], depth, lanes };
+        std::string result;
+        for (size_t i = 0; i < posters; ++i) {
+            if (i) {
+                result += ',';
+            }
+            result += std::to_string(routes[i].rail);
+        }
+        return result;
+    }
+
+    static PipelineConfig Select(const Plan &plan, size_t depth, size_t minimum = 0,
+                                 const ReadShares::Limits *capacities = nullptr)
+    {
+        if (plan.PieceCount() < minimum || plan.fanout > plan.submitters
+            || (plan.parallelRails ? (plan.fanout < 2 || plan.fanout != plan.ports) : plan.fanout != 1)) {
+            return {};
+        }
+        PipelineConfig cfg;
+        for (size_t r = 0; r < plan.rails.size(); ++r) {
+            if (plan.rails[r].empty()) {
+                continue;
+            }
+            const auto width = plan.widths[r];
+            const auto limit = capacities ? std::min({ depth, (*capacities)[r], plan.lanes[r] }) : depth;
+            const auto lanes = std::min(plan.lanes[r], limit);
+            if (!width || !lanes || (plan.fanout == 1 && lanes < 2)) {
+                return {};
+            }
+            cfg.windows[r] = { width, limit, lanes, 0 };
+            cfg.width = cfg.rails ? std::min(cfg.width, width) : width;
+            cfg.depth = std::max(cfg.depth, limit);
+            cfg.lanes = std::max(cfg.lanes, lanes);
+            ++cfg.rails;
+        }
+        if (cfg.rails != plan.fanout) {
+            return {};
+        }
+        const auto target = std::min(plan.submitters, cfg.routes.size());
+        for (size_t i = 0; i < cfg.lanes && cfg.posters < target; ++i) {
+            for (size_t r = 0; r < cfg.windows.size() && cfg.posters < target; ++r) {
+                auto &window = cfg.windows[r];
+                if (i < window.lanes) {
+                    cfg.routes[cfg.posters++] = { r, window.posters++ };
                 }
             }
         }
-        return {};
+        cfg.rail = cfg.routes[0].rail;
+        return cfg;
     }
 };
 
@@ -108,34 +164,40 @@ public:
         local.peakPosters = std::max<uint32_t>(local.peakPosters, 1 + old / POSTER);
     }
 
-    void Leave(NativeReadStats &local, QueueWindow &held, const Submitted &out)
+    void Leave(NativeReadStats &local, QueueWindow &held, const Submitted &out, size_t rail)
     {
         const auto before = held.size;
         if (out.count) {
             held.Add(out.jettyId);
         }
-        const uint64_t delta = out.count + (out.count ? CHAIN_UNIT : 0) + (held.size - before) * JETTY;
+        const auto shift = JETTY_SHIFT + rail * RAIL_BITS;
+        const uint64_t delta = out.count + (out.count ? CHAIN_UNIT : 0) + ((held.size - before) << shift);
         const auto active = current_.fetch_add(delta - POSTER, std::memory_order_relaxed) + delta - POSTER;
         local.peakOutstandingWrs = std::max(local.peakOutstandingWrs, active % CHAIN_UNIT);
         local.peakChains = std::max(local.peakChains, active % JETTY / CHAIN_UNIT);
-        local.peakJetties = std::max<uint32_t>(local.peakJetties, active % POSTER / JETTY);
+        local.peakJetties = std::max<uint32_t>(local.peakJetties, (active >> shift) & JETTY_MASK);
     }
 
-    void Retire(QueueWindow &held, const Submitted &out)
+    void Retire(QueueWindow &held, const Submitted &out, size_t rail)
     {
         const auto before = held.size;
         held.Remove(out.jettyId);
-        current_.fetch_sub(out.count + CHAIN_UNIT + (before - held.size) * JETTY, std::memory_order_relaxed);
+        const auto shift = JETTY_SHIFT + rail * RAIL_BITS;
+        current_.fetch_sub(out.count + CHAIN_UNIT + ((before - held.size) << shift), std::memory_order_relaxed);
     }
 
     std::atomic<bool> cancel{ false };
 
 private:
     static constexpr uint64_t CHAIN_UNIT = 1ULL << 16;
-    static constexpr uint64_t JETTY = 1ULL << 24;
-    static constexpr uint64_t POSTER = 1ULL << 32;
-    static_assert(MAX_PIPELINE * MAX_CHAIN < CHAIN_UNIT && MAX_PIPELINE < JETTY / CHAIN_UNIT
-                  && MAX_READ_JETTIES < POSTER / JETTY);
+    static constexpr size_t JETTY_SHIFT = 25;
+    static constexpr size_t RAIL_BITS = 4;
+    static constexpr uint64_t JETTY = 1ULL << JETTY_SHIFT;
+    static constexpr uint64_t JETTY_MASK = (1ULL << RAIL_BITS) - 1;
+    static constexpr uint64_t POSTER = JETTY << (RAIL_BITS * MAX_PACKED_RAILS);
+    static_assert(MAX_PACKED_RAILS * MAX_PIPELINE * MAX_CHAIN < CHAIN_UNIT
+                  && MAX_PACKED_RAILS * MAX_PIPELINE < JETTY / CHAIN_UNIT
+                  && MAX_READ_JETTIES <= JETTY_MASK && MAX_READ_JETTIES <= UINT64_MAX / POSTER);
     alignas(128) std::atomic<uint64_t> current_{ 0 };
 };
 
@@ -179,8 +241,6 @@ Result RunPipelines(const Plan &plan, const PipelineConfig &cfg, NativeReadStats
         Result result;
         uint64_t done = 0;
     };
-    const auto &pieces = plan.rails[cfg.rail];
-    const auto chains = (pieces.size() + cfg.width - 1) / cfg.width;
     auto parts = std::make_unique<Task[]>(cfg.posters);
     PipelineProgress progress;
     stats.drained = false;
@@ -190,21 +250,27 @@ Result RunPipelines(const Plan &plan, const PipelineConfig &cfg, NativeReadStats
         if (stats.trace) {
             part.trace = std::make_shared<BatchTrace>();
         }
-        auto split = [&](size_t total) { return PipelineSplit::At(total, cfg.posters, rank); };
+        const auto route = cfg.routes[rank];
+        const auto &window = cfg.windows[route.rail];
+        const auto &pieces = plan.rails[route.rail];
+        const auto chains = (pieces.size() + window.width - 1) / window.width;
+        auto split = [&](size_t total) { return PipelineSplit::At(total, window.posters, route.local); };
         const auto slice = split(chains);
-        const auto start = slice.first * cfg.width;
-        const auto length = std::min(pieces.size() - start, slice.count * cfg.width);
-        QueueSlice source{ pieces.data() + start, length, cfg.rail, &progress.cancel };
+        const auto start = slice.first * window.width;
+        const auto length = std::min(pieces.size() - start, slice.count * window.width);
+        QueueSlice source{ pieces.data() + start, length, route.rail, &progress.cancel };
         Plan local;
         local.jettyLimit = plan.jettyLimit;
-        local.laneBase = (plan.laneBase + split(cfg.lanes).first) % plan.jettyLimit;
-        local.lanes[cfg.rail] = split(cfg.lanes).count;
-        local.widths[cfg.rail] = cfg.width;
+        const auto lanes = split(window.lanes);
+        local.laneBase = (plan.laneBase + lanes.first) % plan.jettyLimit;
+        local.lanes[route.rail] = lanes.count;
+        local.widths[route.rail] = window.width;
+        const auto depth = split(window.depth).count;
         QueueWindow held;
         auto submit = [&](size_t rail, const Piece *data, size_t count, Submitted &out) {
             progress.Enter(part);
             auto rc = post(part, remaining, rail, data, count, out);
-            progress.Leave(part, held, out);
+            progress.Leave(part, held, out, rail);
             if (rc.IsError() && (!out.blockedCredits || out.count)) {
                 progress.cancel.store(true, std::memory_order_relaxed);
             }
@@ -212,13 +278,13 @@ Result RunPipelines(const Plan &plan, const PipelineConfig &cfg, NativeReadStats
         };
         auto reap = [&](size_t rail, const Submitted &work, uint64_t &done) {
             auto rc = wait(part, remaining, rail, work, done);
-            progress.Retire(held, work);
+            progress.Retire(held, work, rail);
             if (rc.IsError()) {
                 progress.cancel.store(true, std::memory_order_relaxed);
             }
             return rc;
         };
-        task.result = Execute<Result>(local, part, submit, reap, cfg.width, split(cfg.depth).count,
+        task.result = Execute<Result>(local, part, submit, reap, window.width, depth,
                                       true, ready, nullptr, &source);
         task.done = TraceNowNs();
     });
@@ -231,12 +297,16 @@ Result RunPipelines(const Plan &plan, const PipelineConfig &cfg, NativeReadStats
     stats.selectedDepth = cfg.depth;
     stats.parallelGroups = 1;
     uint64_t last = 0;
+    std::array<bool, MAX_PACKED_RAILS> used{};
     for (size_t i = 0; i < cfg.posters; ++i) {
         auto &task = parts[i];
         if (task.result.IsError() && result.IsOk()) {
             result = task.result;
         }
         MergePipeline(stats, task.stats);
+        const auto r = cfg.routes[i].rail;
+        stats.railBytes[r] += task.stats.bytes;
+        used[r] |= task.stats.wrs != 0;
         // Parallel tasks overlap. Report post/wait wall time from the last finisher, CPU from all tasks.
         if (task.done > last) {
             last = task.done;
@@ -244,8 +314,7 @@ Result RunPipelines(const Plan &plan, const PipelineConfig &cfg, NativeReadStats
             stats.waitNs = task.stats.waitNs;
         }
     }
-    stats.rails = stats.wrs != 0;
-    stats.railBytes[cfg.rail] = stats.bytes;
+    stats.rails = std::count(used.begin(), used.end(), true);
     return result;
 }
 }  // namespace datasystem::urma_read
