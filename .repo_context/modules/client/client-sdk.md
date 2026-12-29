@@ -388,9 +388,11 @@
 
 ### C4 READ windows
 
-- Native rows distinguish two 64-row layouts by the full segment contract. Interleaved storage has
-  value and scale at offsets 0 and 576 with stride 584. The planner sorts one piece per row and
-  preserves both copy spans, including duplicate selections. Dense adjacent rows use one range.
+- Native rows recognize 64-row C4 by the full segment contract. Source value and scale use offsets
+  0 and 576 with equal strides of 584, 640 or 1024 bytes and a page of 64 strides. Each selected
+  row takes 584 bytes with two copy spans. Only tightly packed rows permit adjacent-row merging,
+  optional gap reads or split-plane destinations. Padded sources keep exact READs and compact
+  destinations. Distinguish layout identities in the producer and consumer before binding pages.
 - DS_NATIVE_READ_C4_PLANES=1 in the client enables per-parent plane destinations for sparse,
   row-aligned compact requests. The issuer must allow DS_NATIVE_READ_DST_SGE=2. Check c4_planes
   acknowledgement and the actual destination count before returning the lease. Mixed versions

@@ -143,6 +143,20 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     Every WR still requires its own completion. `peak_outstanding_wrs` includes completed but unreaped WRs.
     Explicit rails use `DS_HISPARSE_UDMA_RAILS` for Workers and `DS_HISPARSE_CLIENT_UDMA_RAILS` for Clients.
     Leave both unset for the native bonding device. Logical rail bytes do not prove physical port distribution.
+  - `DS_NATIVE_READ_SQ_WR_LIMIT` and `DS_NATIVE_READ_SERIAL_MAX_PIECES` accept 0 (disabled)
+    through 65536 on the issuing client or proxy. Set before first use. A positive WR limit shrinks
+    the chain before scheduling. The configured chain ceiling in the response stays unchanged.
+    Each rail bounds planned chains by selected SQs times floor(limit / chain width). Independent
+    submitters divide that depth by their assigned SQ count. Actual READ admission applies the limit
+    to each SQ under the shared JFC credit lock, including WRs held by other issuers. Packed WRITE
+    keeps its own admission policy. Provider SQ and shared CQ capacity still apply.
+    A positive serial threshold keeps plans at or below that many pieces on the caller thread,
+    preserving SQ selection and refill. With either option, `[URMA_NATIVE_READ_SQ_LIMIT]` reports
+    the first and every 128th subsequent successful batch per thread. `peak` is the largest software
+    reservation on one SQ at READ admission, including other users. This is not device occupancy.
+    `DS_NATIVE_READ_TRACE=1` reports every successful batch and counts 584-byte plan pieces,
+    absolute source alignment (64 and 1024 bytes) and 64 KiB boundary crossings. Compacted or
+    longer runs are excluded. Scatter packing may reduce hardware WR count further.
   - `DS_NATIVE_READ_SQ_PIPELINE=1` gives each parallel submitter an independent send and drain
     window on one active rail. Use fixed Jetty allocation with at least two submitters, grouped waits,
     ready-first refill and unit post/reap bursts. Disable AUTO, JETTY_AUTO, FAIR_SHARE and RAIL_PARALLEL.

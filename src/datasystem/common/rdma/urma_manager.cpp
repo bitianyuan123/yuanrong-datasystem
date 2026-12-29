@@ -1905,7 +1905,7 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
         }
         RETURN_IF_NOT_OK(GetJettyFromConnection(connection, jetty));
         out.credits = std::shared_ptr<urma_read::ReadCredits>(jetty, &jetty->nativeReadCredits_);
-        if (!out.credits->TryTake(count)) {
+        if (!out.credits->TryTake(count, out.sqWrLimit, &out.sqGranted)) {
             out.blockedCredits = count;
             return Status(K_TRY_AGAIN, "Native READ send queue full");
         }

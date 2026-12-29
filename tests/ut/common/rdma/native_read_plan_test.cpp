@@ -55,6 +55,188 @@ struct Result {
     bool IsError() const { return !ok; }
 };
 
+TEST(NativeReadPlan, SqPolicyRejectsMalformedValuesAndCapsChainBeforeAdmission)
+{
+    QueuePolicy policy;
+    ASSERT_TRUE(policy.Parse(nullptr, nullptr));
+    EXPECT_EQ(policy.Chain(128), 128u);
+    EXPECT_FALSE(policy.Parse("128x", nullptr));
+    EXPECT_FALSE(policy.Parse("65537", nullptr));
+    EXPECT_FALSE(policy.Parse(nullptr, "-1"));
+    EXPECT_FALSE(policy.Parse("128", "65537"));
+    ASSERT_TRUE(policy.Parse("7", "512"));
+    EXPECT_EQ(policy.Chain(128), 7u);
+    EXPECT_EQ(policy.Chain(4), 4u);
+    Plan plan;
+    plan.rails[0].resize(256);
+    plan.submitters = 2;
+    plan.postBurst = 2;
+    plan.parallelRails = true;
+    plan.Schedule(4, policy.Chain(128), 16, 1, 0, 0, 0);
+    ASSERT_TRUE(policy.Apply(plan));
+    EXPECT_EQ(plan.submitters, 1u);
+    EXPECT_EQ(plan.postBurst, 1u);
+    EXPECT_FALSE(plan.parallelRails);
+    EXPECT_EQ(plan.lanes[0], 4u);
+    EXPECT_EQ(PipelineConfig::Select(plan, 16).posters, 1u);
+    size_t calls = 0;
+    auto post = [&](size_t, const Piece *, size_t count, Submitted &out) {
+        EXPECT_LE(count, 7u);
+        out.count = count;
+        out.jettyId = out.lane;
+        ++calls;
+        return Result{};
+    };
+    auto wait = [](size_t, const Submitted &out, uint64_t &done) {
+        done += out.count;
+        return Result{};
+    };
+    NativeReadStats stats;
+    EXPECT_TRUE(Execute<Result>(plan, stats, post, wait, policy.Chain(128), 16).IsOk());
+    EXPECT_TRUE(stats.drained);
+    EXPECT_EQ(calls, 37u);
+    EXPECT_EQ(stats.completed, 256u);
+    EXPECT_LE(stats.peakOutstandingWrs, 28u);
+    EXPECT_LE(stats.peakSqWrs, 7u);
+}
+
+TEST(NativeReadPlan, SerialThresholdTestsCompactedPiecesAndDoesNotDisableMultiQueue)
+{
+    for (size_t rows : { 255, 256, 257 }) {
+        Plan plan;
+        plan.rails[0].resize(rows);
+        plan.submitters = 2;
+        plan.Schedule(4, 32, 16, 1, 0, 0, 0);
+        QueuePolicy policy{ 0, 256 };
+        EXPECT_EQ(policy.Apply(plan), rows <= 256);
+        EXPECT_EQ(plan.submitters, rows <= 256 ? 1u : 2u);
+        EXPECT_EQ(plan.lanes[0], 4u);
+        EXPECT_EQ(PipelineConfig::Select(plan, 16).posters, plan.submitters);
+    }
+}
+
+TEST(NativeReadPlan, ObserveAbsoluteSourceRowAlignmentAcrossRails)
+{
+    Plan plan;
+    for (uint64_t source : { 65536u, 65536u + 640u, 65536u + 584u, 65536u - 584u, 65536u - 583u }) {
+        plan.rails[0].push_back({ 4096, source, 64, 584 });
+    }
+    plan.rails[2].push_back({ 65536, 131072, 7, 584 });
+    plan.rails[2].push_back({ 65536, 131072, 7, 1168 });
+    RowAlignment alignment;
+    alignment.Observe(plan);
+    EXPECT_EQ(alignment.rows, 6u);
+    EXPECT_EQ(alignment.aligned64, 3u);
+    EXPECT_EQ(alignment.aligned1024, 2u);
+    EXPECT_EQ(alignment.cross64k, 1u);
+}
+
+TEST(NativeReadPlan, PerSqLimitChecksTheActualJettyAndLeavesPackedWriteAdmissionAlone)
+{
+    ReadCredits a, b;
+    auto pool = std::make_shared<ReadCredits::Pool>(192);
+    a.Configure(160, pool);
+    b.Configure(160, pool);
+    ReadCredits::Queues queues{ &a, &b };
+    auto take = [&](size_t count, uint64_t &epoch, uint32_t &high) {
+        return ReadCredits::TryTakeLeast(queues, 2, { 0, 2, 0, false, 64 }, count, epoch, &high);
+    };
+    uint64_t epoch = 0;
+    uint32_t high = 0;
+    ASSERT_EQ(take(64, epoch, high), 0u);
+    EXPECT_EQ(high, 64u);
+    ASSERT_EQ(take(64, epoch, high), 1u);
+    ASSERT_EQ(take(1, epoch, high), 0u);
+    EXPECT_NE(epoch, 0u);
+    EXPECT_FALSE(a.WaitForRetry(1, 1, epoch, 64));
+    EXPECT_FALSE(a.TryTake(1, 64));
+    ASSERT_TRUE(a.TryTake(40));
+    EXPECT_FALSE(a.TryTake(1, 64));
+    EXPECT_FALSE(a.WaitForRetry(1, 1, epoch, 64));
+    b.Release(8);
+    EXPECT_TRUE(a.WaitForRetry(1, 50, epoch, 64));
+    EXPECT_EQ(take(8, epoch, high), 1u);
+    EXPECT_EQ(high, 64u);
+    EXPECT_EQ(epoch, 0u);
+    EXPECT_EQ(take(65, epoch, high), 2u);
+    EXPECT_EQ(epoch, 0u);
+    EXPECT_FALSE(a.WaitForRetry(65, 1000, 0, 64));
+    a.Release(104);
+    b.Release(64);
+    EXPECT_EQ(pool->used, 0u);
+}
+
+TEST(NativeReadPlan, UnevenQueuePartitionsUseTheWholeBoundedDepth)
+{
+    for (size_t lanes = 2; lanes <= MAX_READ_JETTIES; ++lanes) {
+        for (size_t posters = 2; posters <= lanes; ++posters) {
+            for (size_t depth = lanes; depth <= lanes * 3; ++depth) {
+                size_t total = 0;
+                for (size_t i = 0; i < posters; ++i) {
+                    auto window = PipelineSplit::At(lanes, posters, i);
+                    const auto share = window.Share(depth, lanes);
+                    ASSERT_GE(share, window.count);
+                    ASSERT_LE(share, 3 * window.count);
+                    total += share;
+                }
+                ASSERT_EQ(total, depth);
+            }
+        }
+    }
+}
+
+TEST(NativeReadPlan, PerSqLimitAccountsForActiveLanesAndIndependentRefill)
+{
+    Plan plan;
+    plan.submitters = 2;
+    plan.rails[0].resize(8192);
+    plan.Schedule(8, 128, 64, 2, 0, 0, 1);
+    QueuePolicy policy{ 256, 512 };
+    EXPECT_FALSE(policy.Apply(plan));
+    EXPECT_EQ(plan.lanes[0], 4u);
+    EXPECT_EQ(plan.RailDepth(0, 64), 8u);
+    auto cfg = PipelineConfig::Select(plan, 64);
+    EXPECT_EQ(cfg.depth, 8u);
+    EXPECT_EQ(cfg.posters, 2u);
+    ReadCredits credits[8];
+    std::atomic<size_t> busy{ 0 };
+    auto launch = [](size_t n, auto task) {
+        ASSERT_EQ(n, 2u);
+        auto first = std::async(std::launch::async, [&] { task(0, 0); });
+        task(1, 1);
+        first.get();
+    };
+    auto post = [&](NativeReadStats &part, int, size_t, const Piece *, size_t size, Submitted &out) {
+        EXPECT_EQ(out.sqWrLimit, 256u);
+        out.jettyId = (out.laneBase + out.lane) % 8;
+        if (!credits[out.jettyId].TryTake(size, out.sqWrLimit, &out.sqGranted)) {
+            out.blockedCredits = size;
+            return Result{ false };
+        }
+        EXPECT_LE(busy.fetch_add(size) + size, 1024u);
+        ++part.posts;
+        out.count = size;
+        return Result{};
+    };
+    auto wait = [&](NativeReadStats &, int, size_t, const Submitted &out, uint64_t &done) {
+        credits[out.jettyId].Release(out.count);
+        busy.fetch_sub(out.count);
+        done += out.count;
+        return Result{};
+    };
+    for (auto &q : credits) {
+        q.Configure(768, std::make_shared<ReadCredits::Pool>(768));
+    }
+    NativeReadStats stats;
+    EXPECT_TRUE(RunPipelines<Result>(plan, cfg, stats, launch, post, wait, nullptr).IsOk());
+    EXPECT_EQ(stats.peakSqWrs, 256u);
+    EXPECT_LE(stats.peakOutstandingWrs, 1024u);
+    EXPECT_EQ(stats.completed, 8192u);
+    EXPECT_EQ(stats.posts, 64u);
+    EXPECT_EQ(stats.creditStalls, 0u);
+    EXPECT_EQ(busy.load(), 0u);
+}
+
 TEST(NativeReadPlan, SqPipelineUsesImmutablePartitionsAndIndependentRefill)
 {
     constexpr size_t count = 4097;

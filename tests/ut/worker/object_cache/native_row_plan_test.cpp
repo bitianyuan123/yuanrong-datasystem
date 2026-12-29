@@ -206,6 +206,41 @@ TEST(NativeRows, InterleavedKeepsTwoTargetSpansAndMergesOnlyAdjacentRows)
     EXPECT_FALSE(IsInterleavedC4(linear));
 }
 
+TEST(NativeRows, StridedC4SkipsPaddingAndKeepsDuplicateDestinations)
+{
+    for (uint64_t stride : { 640U, 1024U }) {
+        const uint64_t page = 64 * stride;
+        const Layout src{ 64, page, { { 0, stride, 576 }, { 576, stride, 8 } } };
+        ASSERT_TRUE(IsInterleavedC4(src));
+        auto selected = Select({ { 0, 63, 2 }, { 0, 62, 0 }, { 0, 63, 1 }, { 0, 64, 3 } }, 64, 64);
+        const std::vector<Slice> slices{ { 0, page }, { 0, 2 * page } };
+        for (const auto &dst : { linear, c4 }) {
+            auto plan = Build(*selected, { page * 3 }, slices, src, dst, { dst.bytes * 4 }, RowPolicy{ 1168, 50, {} });
+            ASSERT_TRUE(plan);
+            EXPECT_FALSE(plan->c4Planes);
+            EXPECT_EQ(plan->copied, 4 * 584U);
+            EXPECT_EQ(plan->size, 3 * 584U);
+            EXPECT_EQ(plan->extraBytes, 0U);
+            ASSERT_EQ(plan->ranges.size(), 3U);
+            for (size_t i = 0; i < 3; ++i) {
+                EXPECT_EQ(plan->ranges[i].offset, page + stride * (62 + i));
+                EXPECT_EQ(plan->ranges[i].length, 584U);
+            }
+            EXPECT_EQ(plan->spans[0][0], 584);
+            EXPECT_EQ(plan->spans[1][0], 1160);
+            EXPECT_EQ(plan->spans[4][0], 584);
+            plan->keys = { "extent" };
+            EXPECT_TRUE(ValidReadPlan(*plan));
+        }
+        EXPECT_THROW(Build(*selected, { page * 3 - 1 }, slices, src, linear, { 4 * 584 }), std::invalid_argument);
+        EXPECT_THROW(Build(*selected, { page * 4 }, { { 0, 1 }, { 0, page } }, src, linear, { 4 * 584 }),
+                     std::invalid_argument);
+        auto bad = src;
+        bad.segments[1][1] = 584;
+        EXPECT_FALSE(IsInterleavedC4(bad));
+    }
+}
+
 TEST(NativeRows, SparsePlanesKeepParentBoundariesAndDuplicateSelections)
 {
     Plan plan;

@@ -77,6 +77,7 @@ struct NativeReadStats {
     uint32_t jettyLimit = 0;
     uint32_t selectedJetties = 0;
     uint32_t peakJetties = 0;
+    uint32_t peakSqWrs = 0;
     uint32_t minChain = 0;
     uint64_t parallelGroups = 0;
     uint64_t parallelPosts = 0;
@@ -357,6 +358,7 @@ public:
         size_t width;
         size_t first;
         bool strict = false;
+        size_t wrLimit = 0;
     };
 
     struct Pool {
@@ -376,24 +378,24 @@ public:
         shared_ = std::move(shared);
     }
 
-    bool TryTake(size_t count)
+    bool TryTake(size_t count, size_t wrLimit = 0, uint32_t *granted = nullptr)
     {
         auto &pool = Shared();
         std::lock_guard<std::mutex> lock(pool.mutex);
-        if (closed_ || !Fits(pool, count)) {
+        if (closed_ || !Fits(pool, count, wrLimit)) {
             return false;
         }
-        used_ += count;
-        pool.used += count;
+        Charge(pool, count, granted);
         return true;
     }
 
     // A nonzero epoch means admission was blocked. Any SQ sharing this CQ can wake the waiter.
-    static size_t TryTakeLeast(const Queues &queues, size_t n, Window window, size_t count, uint64_t &epoch)
+    static size_t TryTakeLeast(const Queues &queues, size_t n, Window window, size_t count, uint64_t &epoch,
+                               uint32_t *granted = nullptr)
     {
         epoch = 0;
         if (!n || n > queues.size() || !queues[0] || !window.width || window.width > n
-            || window.first >= window.width || !count) {
+            || window.first >= window.width || !count || (window.wrLimit && count > window.wrLimit)) {
             return n;
         }
         auto &pool = queues[0]->Shared();
@@ -416,7 +418,7 @@ public:
             if (waiting == n) {
                 waiting = slot;
             }
-            if (q->Fits(pool, count) && (selected == n || q->used_ < queues[selected]->used_)) {
+            if (q->Fits(pool, count, window.wrLimit) && (selected == n || q->used_ < queues[selected]->used_)) {
                 selected = slot;
                 if (!q->used_) {
                     break;
@@ -427,18 +429,20 @@ public:
             epoch = pool.epoch;
             return waiting;
         }
-        queues[selected]->used_ += count;
-        pool.used += count;
+        queues[selected]->Charge(pool, count, granted);
         return selected;
     }
 
-    bool WaitForRetry(size_t count, int64_t ms, uint64_t epoch = 0)
+    bool WaitForRetry(size_t count, int64_t ms, uint64_t epoch = 0, size_t wrLimit = 0)
     {
+        if (wrLimit && count > wrLimit) {
+            return false;
+        }
         auto &pool = Shared();
         std::unique_lock<std::mutex> lock(pool.mutex);
         ++pool.waiters;
         bool ok = ms > 0 && pool.cv.wait_for(lock, std::chrono::milliseconds(ms), [&] {
-            return closed_ || Fits(pool, count) || (epoch && pool.epoch != epoch);
+            return closed_ || Fits(pool, count, wrLimit) || (epoch && pool.epoch != epoch);
         });
         --pool.waiters;
         return ok;
@@ -478,9 +482,19 @@ public:
 
 private:
     Pool &Shared() { return shared_ ? *shared_ : local_; }
-    bool Fits(const Pool &pool, size_t count) const
+    bool Fits(const Pool &pool, size_t count, size_t wrLimit) const
     {
-        return count <= limit_ - used_ && count <= pool.limit - pool.used;
+        const auto cap = wrLimit ? std::min(wrLimit, limit_) : limit_;
+        return used_ <= cap && count <= cap - used_ && count <= pool.limit - pool.used;
+    }
+
+    void Charge(Pool &pool, size_t count, uint32_t *granted)
+    {
+        used_ += count;
+        pool.used += count;
+        if (granted) {
+            *granted = static_cast<uint32_t>(used_);
+        }
     }
 
     Pool local_{ LIMIT };
@@ -515,6 +529,8 @@ struct Submitted {
     size_t count = 0;
     size_t dstSges = 0;
     uint64_t bytes = 0;
+    uint32_t sqWrLimit = 0;
+    uint32_t sqGranted = 0;
 };
 
 // The completion path owns the accepted prefix, including unknown completions after timeout.
@@ -658,8 +674,17 @@ struct Plan {
     size_t postBurst = 1;
     size_t reapBurst = 1;
     size_t laneBase = 0;
+    uint32_t sqWrLimit = 0;
     std::array<size_t, MAX_PACKED_RAILS> lanes{};
     std::array<size_t, MAX_PACKED_RAILS> widths{};
+
+    size_t RailDepth(size_t rail, size_t depth) const
+    {
+        if (!sqWrLimit || !widths[rail]) {
+            return depth;
+        }
+        return std::min(depth, lanes[rail] * (sqWrLimit / widths[rail]));
+    }
 
     size_t PieceCount() const
     {
@@ -929,7 +954,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
     for (size_t r = 0; r < plan.rails.size(); ++r) {
         auto &width = widths[r];
         width = width ? width : chain;
-        maximum[r] = depth;
+        maximum[r] = plan.RailDepth(r, depth);
         capacity += std::min(maximum[r], (pieceCount(r) + width - 1) / width);
         stats.minChain = std::min<uint32_t>(stats.minChain, width);
         stats.selectedJetties = std::max<uint32_t>(stats.selectedJetties, plan.lanes[r]);
@@ -982,6 +1007,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         ++active[rail];
         ++size;
         outstanding += out.count;
+        stats.peakSqWrs = std::max<uint32_t>(stats.peakSqWrs, out.sqGranted);
         stats.peakOutstandingWrs = std::max<uint64_t>(stats.peakOutstandingWrs, outstanding);
         stats.peakChains = std::max<uint64_t>(stats.peakChains, size);
         if (pos == 0) {
@@ -1009,6 +1035,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         auto &out = item.work;
         out = Submitted{};
         out.canDrain = canDrain;
+        out.sqWrLimit = plan.sqWrLimit;
         if (plan.jettyLimit) {
             out.strictWindow = slice != nullptr;
             out.laneCount = plan.lanes[rail];

@@ -458,8 +458,12 @@ inline void SortPieces(std::vector<T> &pieces)
 
 inline bool IsInterleavedC4(const Layout &src)
 {
-    return src.rows == 64 && src.bytes == 64 * 584 && src.segments.size() == 2
-           && src.segments[0] == Segment{ 0, 584, 576 } && src.segments[1] == Segment{ 576, 584, 8 };
+    if (src.rows != 64 || src.segments.size() != 2) {
+        return false;
+    }
+    const auto stride = src.segments[0][1];
+    return (stride == 584 || stride == 640 || stride == 1024) && src.bytes == 64 * stride
+           && src.segments[0] == Segment{ 0, stride, 576 } && src.segments[1] == Segment{ 576, stride, 8 };
 }
 
 inline bool C4PlanesEnabled()
@@ -651,7 +655,8 @@ inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::
         const auto bound = bounds[layer];
         const auto lastBlock = bound / dst.bytes;
         if (joined && pair && DensePlanEnabled()) {
-            constexpr uint64_t bytes = 64 * 584;
+            const auto bytes = src.bytes;
+            const auto stride = src.segments[0][1];
             const auto *pages = slices.data() + layer * selection.pages.size();
             for (size_t i = 0; i < selection.pages.size(); ++i) {
                 const auto &[key, base] = pages[i];
@@ -665,7 +670,7 @@ inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::
                 }
                 const auto &[key, base] = pages[row.page];
                 const auto dest = static_cast<int64_t>(row.target * 584);
-                pieces.emplace_back(T{ key, base + row.row * 584, result->spans.size() });
+                pieces.emplace_back(T{ key, base + row.row * stride, result->spans.size() });
                 result->spans.push_back({ 0, dest, 576 });
                 result->spans.push_back({ 0, dest + 576, 8 });
             }
@@ -714,13 +719,14 @@ inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::
             }
         }
     }
-    if (!Compact(pieces, *result, joined, policy)) {
+    const bool tight = joined && src.segments[0][1] == 584;
+    if (!Compact(pieces, *result, joined, tight ? policy : RowPolicy{})) {
         return nullptr;
     }
     if (std::find(result->sizes.begin(), result->sizes.end(), 0) != result->sizes.end()) {
         throw std::invalid_argument("Unused native parent");
     }
-    if (joined && C4PlanesEnabled()) {
+    if (tight && C4PlanesEnabled()) {
         ScatterC4(pieces, *result);
     }
     return result;
