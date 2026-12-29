@@ -22,6 +22,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <cstdlib>
 #include <memory>
@@ -95,6 +96,15 @@ inline bool DensePlanEnabled()
     return enabled;
 }
 
+inline bool FastRowsEnabled()
+{
+    static const bool enabled = [] {
+        const char *setting = std::getenv("DS_NATIVE_READ_FAST_ROWS");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return enabled;
+}
+
 struct PageGrid {
     uint64_t owner = 0;
     uint64_t first = 0;
@@ -123,8 +133,8 @@ struct PageGrid {
         stride = lastPage - first + 1;
         if (stride <= rows.size() * 4 / (lastOwner - owner + 1)) {
             positions.resize(stride * (lastOwner - owner + 1));
-            ordered = distinct;
         }
+        ordered = distinct && (!positions.empty() || FastRowsEnabled());
     }
 };
 
@@ -278,6 +288,9 @@ struct Plan {
     RowTimings times;
     bool c4Planes = false;
     uint16_t rowSortStride = 0;
+    bool fastJoined = false;
+    bool fastIndexed = false;
+    bool directJoined = false;
 };
 
 inline bool CompactPlanEnabled()
@@ -297,10 +310,24 @@ inline bool ValidReadPlan(const Plan &plan)
         return false;
     }
     std::unordered_set<std::string_view> seen;
+    std::optional<Ordinals> unique;
+    if (FastRowsEnabled()) {
+        unique.emplace(plan.keys.size());
+    }
     size_t cursor = 0;
     uint64_t total = 0;
     for (size_t i = 0; i < plan.keys.size(); ++i) {
-        if (plan.keys[i].empty() || !seen.emplace(plan.keys[i]).second) {
+        const std::string_view key(plan.keys[i]);
+        if (key.empty()) {
+            return false;
+        }
+        if (unique) {
+            auto &id = unique->Find(std::hash<std::string_view>{}(key), [&](size_t j) { return plan.keys[j] == key; });
+            if (id) {
+                return false;
+            }
+            id = static_cast<uint16_t>(i + 1);
+        } else if (!seen.emplace(key).second) {
             return false;
         }
         const size_t begin = cursor;
@@ -640,6 +667,99 @@ inline void ScatterC4(const std::vector<T> &pieces, Plan &out)
     out.c4Planes = true;
 }
 
+class JoinedMerge {
+public:
+    static constexpr uint64_t ROW_BYTES = 584;
+    static constexpr size_t MAX_RANGES = 256;
+    static_assert(MAX_SPANS * ROW_BYTES <= MAX_BYTES);
+
+    bool Append(Plan &out, size_t key, uint64_t source)
+    {
+        const bool same = key_ == key;
+        if (same && source == previous_) {
+            return true;
+        }
+        if (same && source == previous_ + ROW_BYTES) {
+            out.ranges.back().length += ROW_BYTES;
+        } else {
+            if (!same) {
+                first_ = out.ranges.size();
+            } else if (out.ranges.size() - first_ == MAX_RANGES) {
+                return false;
+            }
+            out.ranges.push_back({ key, source, ROW_BYTES });
+        }
+        out.size += ROW_BYTES;
+        out.sizes[key] += ROW_BYTES;
+        previous_ = source;
+        key_ = key;
+        return true;
+    }
+
+private:
+    size_t key_ = SIZE_MAX;
+    size_t first_ = 0;
+    uint64_t previous_ = 0;
+};
+
+inline bool CompactJoined(const std::vector<PackedPiece> &pieces, Plan &out)
+{
+    JoinedMerge merge;
+    for (const auto &item : pieces) {
+        const auto p = item.Unpack();
+        if (!merge.Append(out, p.key, p.source)) {
+            return false;
+        }
+        out.spans[p.index][0] = static_cast<int64_t>(out.size - JoinedMerge::ROW_BYTES);
+        out.spans[p.index + 1][0] = static_cast<int64_t>(out.size - JoinedMerge::ROW_BYTES + 576);
+    }
+    out.fastJoined = true;
+    return true;
+}
+
+inline bool OrderedRows(const Selection &selection, const Slice *pages, uint64_t capacity)
+{
+    for (size_t i = 1; i < selection.pages.size(); ++i) {
+        if (pages[i] <= pages[i - 1]) {
+            return false;
+        }
+    }
+    size_t page = 0;
+    uint64_t row = 0;
+    for (const auto &item : selection.items) {
+        if (item.page < page || (item.page == page && item.row < row)) {
+            return false;
+        }
+        if (item.page >= selection.pages.size() || item.row >= 64 || item.target >= capacity) {
+            throw std::invalid_argument("Invalid interleaved row");
+        }
+        page = item.page;
+        row = item.row;
+    }
+    return true;
+}
+
+inline bool DirectJoined(const Selection &selection, const Slice *pages, uint64_t stride, Plan &out)
+{
+    JoinedMerge merge;
+    const auto begin = out.times.Now();
+    for (const auto &item : selection.items) {
+        const auto &[key, base] = pages[item.page];
+        if (!merge.Append(out, key, base + item.row * stride)) {
+            return false;
+        }
+        const auto dest = static_cast<int64_t>(item.target * JoinedMerge::ROW_BYTES);
+        const auto src = static_cast<int64_t>(out.size - JoinedMerge::ROW_BYTES);
+        out.spans.push_back({ src, dest, 576 });
+        out.spans.push_back({ src + 576, dest + 576, 8 });
+    }
+    out.times.merge = out.times.Now() - begin;
+    out.copied = selection.items.size() * JoinedMerge::ROW_BYTES;
+    out.fastJoined = true;
+    out.directJoined = true;
+    return true;
+}
+
 template <typename T>
 inline bool Compact(std::vector<T> &pieces, Plan &out, uint64_t joinedStride = 0, const RowPolicy &policy = {})
 {
@@ -650,6 +770,13 @@ inline bool Compact(std::vector<T> &pieces, Plan &out, uint64_t joinedStride = 0
     }
     const auto sorted = out.times.Now();
     out.times.sort = sorted - begin;
+    if constexpr (std::is_same_v<T, PackedPiece>) {
+        if (interleaved && !policy.gapBytes && FastRowsEnabled()) {
+            const bool ok = CompactJoined(pieces, out);
+            out.times.merge = out.times.Now() - sorted;
+            return ok;
+        }
+    }
     RowGapBudget gaps(pieces, interleaved ? policy : RowPolicy{});
     size_t count = 0;
     for (const auto &item : pieces) {
@@ -706,7 +833,11 @@ inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::
                       && dst.segments[1][0] == dst.segments[0][2]
                       && dst.segments[0][2] + dst.segments[1][2] == dst.bytes;
     result->ranges.reserve(joined ? count / 2 : count);
-    pieces.reserve(joined ? count / 2 : count);
+    const bool direct = std::is_same_v<T, PackedPiece> && joined && pair && bounds.size() == 1
+                        && DensePlanEnabled() && FastRowsEnabled() && !policy.gapBytes && !C4PlanesEnabled();
+    if (!direct) {
+        pieces.reserve(joined ? count / 2 : count);
+    }
     for (size_t layer = 0; layer < bounds.size(); ++layer) {
         if (bounds[layer] > INT64_MAX) {
             throw std::invalid_argument("Native destination too large");
@@ -722,6 +853,15 @@ inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::
                 if (key >= lengths.size() || base > lengths[key] || bytes > lengths[key] - base || base % bytes) {
                     throw std::invalid_argument("Invalid interleaved slice");
                 }
+            }
+            if (direct) {
+                if (OrderedRows(selection, pages, lastBlock)) {
+                    if (!DirectJoined(selection, pages, stride, *result)) {
+                        return nullptr;
+                    }
+                    break;
+                }
+                pieces.reserve(count / 2);
             }
             for (const auto &row : selection.items) {
                 if (row.page >= selection.pages.size() || row.row >= 64 || row.target >= lastBlock) {
@@ -779,7 +919,8 @@ inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::
         }
     }
     const bool tight = joined && src.segments[0][1] == 584;
-    if (!Compact(pieces, *result, joined ? src.segments[0][1] : 0, tight ? policy : RowPolicy{})) {
+    if (!result->directJoined
+        && !Compact(pieces, *result, joined ? src.segments[0][1] : 0, tight ? policy : RowPolicy{})) {
         return nullptr;
     }
     if (std::find(result->sizes.begin(), result->sizes.end(), 0) != result->sizes.end()) {
