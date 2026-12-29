@@ -105,6 +105,15 @@ inline bool FastRowsEnabled()
     return enabled;
 }
 
+inline bool RowMaskEnabled()
+{
+    static const bool enabled = [] {
+        const char *setting = std::getenv("DS_NATIVE_READ_ROW_MASK");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return enabled;
+}
+
 struct PageGrid {
     uint64_t owner = 0;
     uint64_t first = 0;
@@ -291,7 +300,29 @@ struct Plan {
     bool fastJoined = false;
     bool fastIndexed = false;
     bool directJoined = false;
+    bool maskedJoined = false;
 };
+
+// Borrow only inside an exclusive session guard. Discard every pointer before a cold bind.
+template <class Bindings>
+inline auto ResolvePlanBindings(const std::vector<std::string> &keys, const Bindings &bindings,
+                                std::vector<std::string> &cold)
+{
+    std::vector<const typename Bindings::mapped_type *> result;
+    result.reserve(keys.size());
+    for (const auto &key : keys) {
+        auto it = bindings.find(key);
+        if (it == bindings.end()) {
+            cold.push_back(key);
+        } else {
+            result.push_back(&it->second);
+        }
+    }
+    if (!cold.empty()) {
+        result.clear();
+    }
+    return result;
+}
 
 inline bool CompactPlanEnabled()
 {
@@ -760,6 +791,62 @@ inline bool DirectJoined(const Selection &selection, const Slice *pages, uint64_
     return true;
 }
 
+// Each set bit denotes one physical row, even when requests share a prefix. Rank within
+// the page gives its compact offset without sorting or writing spans out of input order.
+inline bool MaskedJoined(const Selection &selection, const Slice *pages, uint64_t capacity, Plan &out)
+{
+    constexpr size_t WIDTH = 64;
+    constexpr uint64_t ROW = JoinedMerge::ROW_BYTES;
+    constexpr uint64_t PAGE = WIDTH * ROW;
+    const auto begin = out.times.Now();
+    static_assert(MAX_BYTES <= UINT32_MAX);
+    const auto bins = out.sizes.size() * WIDTH;
+    std::vector<uint16_t> ids;
+    ids.reserve(selection.pages.size());
+    for (size_t i = 0; i < selection.pages.size(); ++i) {
+        const auto &[key, base] = pages[i];
+        ids.push_back(static_cast<uint16_t>(key * WIDTH + base / PAGE));
+    }
+    std::vector<uint64_t> masks(bins);
+    for (const auto &item : selection.items) {
+        if (item.page >= ids.size() || item.row >= WIDTH || item.target >= capacity) {
+            throw std::invalid_argument("Invalid interleaved row");
+        }
+        masks[ids[item.page]] |= uint64_t{ 1 } << item.row;
+    }
+    const auto grouped = out.times.Now();
+    out.times.sort = grouped - begin;
+    std::vector<uint32_t> starts(bins);
+    JoinedMerge merge;
+    for (size_t i = 0; i < bins; ++i) {
+        auto bits = masks[i];
+        if (!bits) {
+            continue;
+        }
+        starts[i] = static_cast<uint32_t>(out.size);
+        const auto base = (i % WIDTH) * PAGE;
+        do {
+            if (!merge.Append(out, i / WIDTH, base + __builtin_ctzll(bits) * ROW)) {
+                return false;
+            }
+            bits &= bits - 1;
+        } while (bits);
+    }
+    for (const auto &item : selection.items) {
+        const auto id = ids[item.page];
+        const auto earlier = masks[id] & ((uint64_t{ 1 } << item.row) - 1);
+        const auto src = static_cast<int64_t>(starts[id] + __builtin_popcountll(earlier) * ROW);
+        const auto dst = static_cast<int64_t>(item.target * ROW);
+        out.spans.push_back({ src, dst, 576 });
+        out.spans.push_back({ src + 576, dst + 576, 8 });
+    }
+    out.times.merge = out.times.Now() - grouped;
+    out.copied = selection.items.size() * ROW;
+    out.fastJoined = true;
+    out.maskedJoined = true;
+    return true;
+}
+
 template <typename T>
 inline bool Compact(std::vector<T> &pieces, Plan &out, uint64_t joinedStride = 0, const RowPolicy &policy = {})
 {
@@ -861,6 +948,15 @@ inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::
                     }
                     break;
                 }
+                // Keep masks and prefix offsets within 48 KiB. Sparse wide batches prefer radix sort.
+                if (RowMaskEnabled() && stride == 584 && selection.items.size() >= 128 && lengths.size() <= 64
+                    && lengths.size() * 64 <= selection.items.size() * 2
+                    && std::all_of(lengths.begin(), lengths.end(), [bytes](auto n) { return n <= bytes * 64; })) {
+                    if (!MaskedJoined(selection, pages, lastBlock, *result)) {
+                        return nullptr;
+                    }
+                    break;
+                }
                 pieces.reserve(count / 2);
             }
             for (const auto &row : selection.items) {
@@ -919,7 +1015,7 @@ inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::
         }
     }
     const bool tight = joined && src.segments[0][1] == 584;
-    if (!result->directJoined
+    if (!result->directJoined && !result->maskedJoined
         && !Compact(pieces, *result, joined ? src.segments[0][1] : 0, tight ? policy : RowPolicy{})) {
         return nullptr;
     }

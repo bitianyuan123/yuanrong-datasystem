@@ -3563,12 +3563,20 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
                              K_NOT_READY, "Native READ cannot reuse another client registration");
     std::vector<std::string> cold;
     std::vector<ReadParam> probes;
+    static const bool boundPlan = GetUint64FromEnv("DS_NATIVE_READ_BOUND_PLAN", 0) == 1;
+    std::vector<const NativeReadGrantPb *> bound;
     if (!access.Concurrent()) {
-        for (const auto &key : keys) {
-            if (!state.bindings.count(key)) {
-                cold.emplace_back(key);
-                probes.push_back({ key, 0, 1 });
+        if (boundPlan && plan) {
+            bound = native_rows::ResolvePlanBindings(keys, state.bindings, cold);
+        } else {
+            for (const auto &key : keys) {
+                if (!state.bindings.count(key)) {
+                    cold.emplace_back(key);
+                }
             }
+        }
+        for (const auto &key : cold) {
+            probes.push_back({ key, 0, 1 });
         }
     }
     summary.set_hits(keys.size() - cold.size());
@@ -3623,7 +3631,20 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
         return read();
     };
     Status rc;
-    if (plan) {
+    if (!bound.empty()) {
+        native_read::GrantedSpans spans(plan->ranges.size());
+        for (const auto &range : plan->ranges) {
+            RETURN_IF_NOT_OK(spans.Append(*bound[range.key], range.offset, range.length));
+        }
+        rc = spans.Read(state, total, window.owner, summary, submit, &access);
+        if (rc.IsOk()) {
+            [[maybe_unused]] static const bool reported = [plan] {
+                LOG(INFO) << "[URMA_NATIVE_BOUND_PLAN] keys=" << plan->keys.size()
+                          << " ranges=" << plan->ranges.size() << " pid=" << getpid();
+                return true;
+            }();
+        }
+    } else if (plan) {
         rc = native_read::Execute(state, plan->ranges, [&](const auto &r) -> const std::string & { return keys[r.key]; },
                                   [](const auto &r) { return r.offset; }, [](const auto &r) { return r.length; },
                                   total, window.owner, summary, submit, &access);
@@ -3679,6 +3700,14 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
                           << " joined=" << static_cast<int>(plan->fastJoined) << " keys=" << plan->keys.size()
                           << " ranges=" << plan->ranges.size() << " pid=" << getpid()
                           << " ordered=" << static_cast<int>(plan->directJoined);
+                return true;
+            }();
+        }
+        if (plan->maskedJoined) {
+            [[maybe_unused]] static const bool reported = [plan] {
+                LOG(INFO) << "[URMA_NATIVE_ROW_MASK] stride=584 pieces=" << plan->spans.size() / 2
+                          << " keys=" << plan->keys.size() << " ranges=" << plan->ranges.size()
+                          << " pid=" << getpid();
                 return true;
             }();
         }
