@@ -406,6 +406,9 @@ public:
     struct Sample {
         Clock::time_point previous = Clock::now();
         std::array<uint64_t, STAGES> ns{};
+        uint64_t validateNs = 0;
+        uint64_t resolveNs = 0;
+        uint64_t spansNs = 0;
         void Mark(Stage stage, Clock::time_point now = Clock::now())
         {
             ns[stage] = std::chrono::duration_cast<std::chrono::nanoseconds>(now - previous).count();
@@ -417,6 +420,9 @@ public:
     void Record(const Sample &sample)
     {
         ++batches_;
+        validateNs_ += sample.validateNs;
+        resolveNs_ += sample.resolveNs;
+        spansNs_ += sample.spansNs;
         for (size_t i = 0; i < STAGES; ++i) {
             ns_[i] += sample.ns[i];
         }
@@ -439,10 +445,16 @@ public:
         }
         counters["profile_batches"] = batches_;
         counters["client_total_ns"] = total;
+        counters["client_plan_validate_ns"] = validateNs_;
+        counters["client_physical_resolve_ns"] = resolveNs_;
+        counters["client_bound_spans_ns"] = spansNs_;
     }
 
 private:
     std::array<uint64_t, STAGES> ns_{};
+    uint64_t validateNs_ = 0;
+    uint64_t resolveNs_ = 0;
+    uint64_t spansNs_ = 0;
     uint64_t batches_ = 0;
 };
 
@@ -452,6 +464,7 @@ struct Session {
     size_t inflight = 0;
     size_t waiters = 0;
     size_t draining = 0;
+    bool publishing = false;
     size_t concurrencyLimit = 1;
     size_t peakInflight = 0;
     uint64_t hotBatches = 0;
@@ -772,41 +785,85 @@ struct Session {
     }
 };
 
+struct PhysicalLookup {
+    explicit PhysicalLookup(const native_rows::ParentNames &names, ClientReadProfile::Sample *timing = nullptr)
+        : parents(names), sample(timing)
+    {
+    }
+
+    bool Resolve(Session &state)
+    {
+        if (state.id.empty() || state.mode != "client") {
+            return false;
+        }
+        const auto start = sample ? Clock::now() : Clock::time_point{};
+        bound = state.physical.Resolve(state.bindings, parents, hits, &identities);
+        if (sample) {
+            sample->resolveNs = Elapsed(start);
+        }
+        return !bound.empty();
+    }
+
+    const native_rows::ParentNames &parents;
+    ClientReadProfile::Sample *sample;
+    std::vector<const NativeReadGrantPb *> bound;
+    size_t hits = 0;
+    size_t identities = 0;
+};
+
 // An admission pins the grant table while the mutex is released for I/O. Pending control
 // operations stop new admissions and wait for every borrower, including failed submissions.
 class SessionAccess {
 public:
-    explicit SessionAccess(Session &state, const std::vector<std::string> *keys = nullptr, size_t limit = 1)
-        : state_(state), lock_(state.mutex, std::defer_lock), read_(keys != nullptr)
+    explicit SessionAccess(Session &state, const std::vector<std::string> *keys = nullptr, size_t limit = 1,
+                           PhysicalLookup *physical = nullptr)
+        : state_(state), lock_(state.mutex, std::defer_lock), read_(keys != nullptr || physical != nullptr)
     {
-        Clock::time_point start{};
+        uint64_t blockedNs = 0;
         if (!lock_.try_lock()) {
-            start = Clock::now();
+            const auto start = Clock::now();
             lock_.lock();
+            blockedNs = Elapsed(start);
+        }
+        if (physical) {
+            physical->bound.clear();
         }
         if (read_) {
-            state_.concurrencyLimit = ReadConcurrency(limit);
-            while (state_.concurrencyLimit > 1 && !state_.closed && !state_.quarantine
-                   && std::all_of(keys->begin(), keys->end(), [&](const auto &key) { return state_.Has(key); })) {
-                if (!state_.draining && state_.inflight < state_.concurrencyLimit) {
-                    concurrent_ = true;
-                    ++state_.hotBatches;
+            const auto cap = state_.concurrencyLimit = ReadConcurrency(limit);
+            while (cap > 1 && !state_.closed && !state_.quarantine) {
+                if (state_.publishing && (!physical || state_.mode != "client")) {
                     break;
                 }
-                Wait(start);
+                if (!physical && !std::all_of(keys->begin(), keys->end(),
+                                              [&](const auto &key) { return state_.Has(key); })) {
+                    break;
+                }
+                if (state_.draining || state_.inflight >= cap) {
+                    Wait(blockedNs);
+                    continue;
+                }
+                // No grant pointer may cross a wait. Resolve only when the slot is available.
+                if (!physical || physical->Resolve(state_)) {
+                    concurrent_ = true;
+                    ++state_.hotBatches;
+                }
+                break;
             }
         }
-        if (!concurrent_ && state_.inflight) {
+        if (!concurrent_ && (state_.inflight || state_.publishing)) {
             ++state_.draining;
             do {
-                Wait(start);
-            } while (state_.inflight);
+                Wait(blockedNs);
+            } while (state_.inflight || state_.publishing);
             --state_.draining;
         }
+        if (physical && ReadConcurrency(limit) == 1 && !state_.closed && !state_.quarantine) {
+            physical->Resolve(state_);
+        }
         if (read_) {
-            if (start != Clock::time_point{}) {
+            if (blockedNs) {
                 ++state_.queueWaits;
-                state_.queueWaitNs += Elapsed(start);
+                state_.queueWaitNs += blockedNs;
             }
             state_.peakInflight = std::max(state_.peakInflight, ++state_.inflight);
         }
@@ -825,6 +882,35 @@ public:
     }
 
     bool Concurrent() const { return concurrent_; }
+
+    // The control sequence stays exclusive. Only already pinned, direct physical readers can enter.
+    class PublishIo {
+    public:
+        explicit PublishIo(SessionAccess &control) : control_(control)
+        {
+            control_.state_.publishing = true;
+            control_.lock_.unlock();
+        }
+
+        PublishIo(const PublishIo &) = delete;
+        PublishIo &operator=(const PublishIo &) = delete;
+
+        ~PublishIo()
+        {
+            control_.lock_.lock();
+            auto &state = control_.state_;
+            ++state.draining;
+            uint64_t ignored = 0;
+            while (state.inflight) {
+                control_.Wait(ignored);
+            }
+            --state.draining;
+            state.publishing = false;
+        }
+
+    private:
+        SessionAccess &control_;
+    };
 
     class Io {
     public:
@@ -848,13 +934,12 @@ public:
     };
 
 private:
-    void Wait(Clock::time_point &start)
+    void Wait(uint64_t &blockedNs)
     {
-        if (start == Clock::time_point{}) {
-            start = Clock::now();
-        }
         ++state_.waiters;
+        const auto start = Clock::now();
         state_.ready.wait(lock_);
+        blockedNs += Elapsed(start);
         --state_.waiters;
     }
 

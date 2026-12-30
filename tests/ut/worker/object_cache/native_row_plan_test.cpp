@@ -66,6 +66,24 @@ TEST(NativeRows, ExactLinearRowsMatchWidePlanIncludingLastBlockPadding)
     }
 }
 
+TEST(NativeRows, IdentitySlotRetainsNeitherGrantNorAuthority)
+{
+    using Bindings = std::unordered_map<std::string, unsigned>;
+    Bindings bindings{ { "x", 1 } };
+    BindingIndex<Bindings> index;
+    auto scope = std::make_shared<Scope>(std::make_shared<Domain>(true));
+    auto grant = std::make_shared<Grant>(scope, "x", 64, 64);
+    std::weak_ptr<Grant> weak(grant);
+    size_t hits = 0;
+    EXPECT_EQ(index.Resolve(bindings, ParentNames{ grant }, hits).size(), 1u);
+    grant.reset();
+    EXPECT_TRUE(weak.expired());
+    EXPECT_EQ(scope.use_count(), 1);
+    index.Invalidate("x");
+    bindings.erase("x");
+    EXPECT_TRUE(index.Resolve(bindings, ParentNames{ std::make_shared<ParentName>("x") }, hits).empty());
+}
+
 TEST(NativeRows, SessionIndexChecksCollisionsAndDropsBeforeRebind)
 {
     using Bindings = std::unordered_map<std::string, unsigned>;
@@ -85,7 +103,14 @@ TEST(NativeRows, SessionIndexChecksCollisionsAndDropsBeforeRebind)
     EXPECT_EQ(*first[1], 73U);
     EXPECT_EQ(hits, 0U);
     bindings.rehash(1000);
-    auto collision = index.Resolve(bindings, names, hits);
+    size_t identities = 0;
+    auto collision = index.Resolve(bindings, names, hits, &identities);
+    EXPECT_EQ(identities, ParentSlotsEnabled() ? 2U : 0U);
+    ParentNames other{ std::make_shared<ParentName>(b) };
+    EXPECT_EQ(index.Resolve(bindings, other, hits, &identities).at(0), first[1]);
+    EXPECT_EQ(identities, 0U);
+    EXPECT_EQ(hits, 1U);
+    EXPECT_EQ(index.Resolve(bindings, names, hits), first);
     ASSERT_EQ(collision, first);
     EXPECT_EQ(hits, 2U);
     const ParentNames single{ names.back() };

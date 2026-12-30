@@ -91,10 +91,13 @@ std::vector<std::pair<Status, bool>> SetImmutableBatchAndBind(
     return results;
 }
 
-std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmed(
+std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmedGroups(
     ObjectClientImpl &client, const std::vector<std::string> &keys, const std::vector<py::buffer> &values,
-    WriteMode mode, const std::string &host, int port, const std::string &group)
+    WriteMode mode, const std::string &host, int port, const std::vector<std::string> &groups)
 {
+    if (groups.size() != keys.size()) {
+        throw py::value_error("One grant group per immutable key is required");
+    }
     auto buffers = ImmutableBuffers(keys, values);
     for (const auto &buffer : buffers) {
         if (!buffer.readonly) {
@@ -106,6 +109,7 @@ std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmed(
     const HostPort owner(host, port);
     py::gil_scoped_release release;
     for (size_t i = 0; i < keys.size(); ++i) {
+        const auto &group = groups[i];
         object_cache::CommitGrantTarget grant{ group };
         bool created = false;
         auto rc = SetImmutableEntry(client, keys[i], buffers[i], mode, owner, {}, group.empty() ? nullptr : &grant,
@@ -113,6 +117,14 @@ std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmed(
         results.emplace_back(std::move(rc), created, grant.installed);
     }
     return results;
+}
+
+std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmed(
+    ObjectClientImpl &client, const std::vector<std::string> &keys, const std::vector<py::buffer> &values,
+    WriteMode mode, const std::string &host, int port, const std::string &group)
+{
+    return SetImmutableBatchConfirmedGroups(client, keys, values, mode, host, port,
+                                            std::vector<std::string>(keys.size(), group));
 }
 
 std::vector<Status> SetImmutableBatch(ObjectClientImpl &client, const std::vector<std::string> &keys,
@@ -523,6 +535,21 @@ std::vector<native_rows::Row> CopyNativePairs(const py::buffer &input)
     return rows;
 }
 
+bool NarrowPairs(const py::buffer_info &info)
+{
+    return info.itemsize == 4 && info.format == "i" && info.ndim == 2 && info.shape[1] == 2
+           && info.shape[0] > 0 && info.shape[0] <= static_cast<py::ssize_t>(native_rows::MAX_SPANS)
+           && info.strides[0] == 8 && info.strides[1] == 4;
+}
+
+native_rows::PairSnapshot SnapshotPairs(const py::buffer_info &info)
+{
+    const auto n = static_cast<size_t>(info.shape[0]);
+    native_rows::PairSnapshot snapshot{ n, std::unique_ptr<int32_t[]>(new int32_t[2 * n]) };
+    std::memcpy(snapshot.data.get(), info.ptr, 2 * n * sizeof(int32_t));
+    return snapshot;
+}
+
 template <bool exact, bool pairs = false>
 std::shared_ptr<native_rows::Indexed> PlanIndexedRows(
     ObjectClientImpl &, const std::shared_ptr<native_rows::Domain> &domain, const py::buffer &input,
@@ -535,6 +562,26 @@ std::shared_ptr<native_rows::Indexed> PlanIndexedRows(
     }
     auto &times = policy.times;
     const auto start = times.Now();
+    if constexpr (pairs) {
+        static const bool compact = [] {
+            const auto *value = std::getenv("DS_NATIVE_READ_PAIR_SNAPSHOT");
+            return value && std::string_view(value) == "1";
+        }();
+        if (compact) {
+            auto info = input.request();
+            if (NarrowPairs(info)) {
+                auto snapshot = SnapshotPairs(info);
+                const auto copied = times.Now();
+                py::gil_scoped_release release;
+                auto selected = native_rows::SelectRows(snapshot, std::get<0>(source), capacity,
+                                                        native_rows::DensePlanEnabled());
+                times.copy = copied - start;
+                times.select = times.Now() - copied;
+                return native_rows::Lookup(domain, *selected, layers, RowLayout(source), RowLayout(target),
+                                           bounds, policy);
+            }
+        }
+    }
     auto rows = pairs ? CopyNativePairs(input) : CopyNativeRows(input);
     const auto copied = times.Now();
     py::gil_scoped_release release;
@@ -548,6 +595,38 @@ std::pair<Status, std::shared_ptr<NativeReadPage>> ReadIndexedRows(
     ObjectClientImpl &client, const std::string &mode, native_rows::Indexed &index)
 {
     return ReadNativeRows(client, mode, index.plan->keys, *index.plan);
+}
+
+using AcquiredPairs = std::tuple<std::shared_ptr<native_rows::Indexed>, Status,
+                                 std::shared_ptr<NativeReadPage>, uint64_t>;
+
+AcquiredPairs AcquireIndexedPairs(ObjectClientImpl &client, const std::shared_ptr<native_rows::Domain> &domain,
+                                  const py::buffer &input, const native_rows::Tables &layers,
+                                  const NativeLayout &source, const NativeLayout &target,
+                                  const std::vector<uint64_t> &bounds, uint64_t capacity, uint64_t reserved)
+{
+    auto info = input.request();
+    if (!NarrowPairs(info) || !domain || !domain->clientIndex || layers.size() != 1 || !reserved) {
+        return {};
+    }
+    auto policy = native_rows::ConfiguredRowPolicy();
+    auto &times = policy.times;
+    const auto start = times.Now();
+    auto rows = SnapshotPairs(info);
+    const auto copied = times.Now();
+    py::gil_scoped_release release;
+    auto selected = native_rows::SelectRows(rows, std::get<0>(source), capacity, native_rows::DensePlanEnabled());
+    times.copy = copied - start;
+    times.select = times.Now() - copied;
+    auto batch = native_rows::Lookup(domain, *selected, layers, RowLayout(source), RowLayout(target), bounds, policy);
+    if (!batch || !batch->tails.empty() || batch->plan->size != reserved || batch->count != rows.size()) {
+        return {};
+    }
+    const auto begin = std::chrono::steady_clock::now();
+    auto result = ReadIndexedRows(client, "client", *batch);
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    return { std::move(batch), std::move(result.first), std::move(result.second),
+             std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() };
 }
 
 template <bool packed>
@@ -760,6 +839,7 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
         .def("SetImmutableBatch", &SetImmutableBatch)
         .def("SetImmutableBatchAndBind", &SetImmutableBatchAndBind)
         .def("SetImmutableBatchConfirmed", &SetImmutableBatchConfirmed)
+        .def("SetImmutableBatchConfirmedGroups", &SetImmutableBatchConfirmedGroups)
         .def("ChangeReferences",
              [](ObjectClientImpl &client, const std::vector<std::string> &keys, bool increase) {
                  py::gil_scoped_release release;
@@ -935,6 +1015,7 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
         .def("PlanIndexedRowsExact", &PlanIndexedRows<true>)
         .def("PlanIndexedPairs", &PlanIndexedRows<false, true>)
         .def("PlanIndexedPairsExact", &PlanIndexedRows<true, true>)
+        .def("AcquireIndexedPairs", &AcquireIndexedPairs)
         .def("ReadIndexedRows", &ReadIndexedRows, py::call_guard<py::gil_scoped_release>())
         .def("ReadNativeRows", &ReadNativeRows, py::call_guard<py::gil_scoped_release>())
         .def("ReadNativeGroups", &NativeGroups)

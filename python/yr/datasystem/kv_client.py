@@ -456,11 +456,16 @@ class KVClient:
     def supports_immutable_confirmed(self):
         return self._endpoint is not None and callable(getattr(self._client, "SetImmutableBatchConfirmed", None))
 
+    @property
+    def supports_immutable_groups(self):
+        return self.supports_immutable_confirmed and callable(getattr(self._client, "SetImmutableBatchConfirmedGroups", None))
+
     def set_immutable_batch_confirmed(self, entries, *, durable=False, grant_set=None, trusted=False, frozen=False):
         """Return (created, installed) per independent NX write, in input order.
 
         Only a confirmed new publication sets created. Existing keys, retries and
         older servers require reconciliation unless a verified grant was installed.
+        A tuple of grant names binds each key to its own request lifetime.
         A failure can leave a partially committed batch and outstanding grants.
         With frozen=True, callers must prohibit all alias writes until this call
         finishes. The read-only buffer exports keep the storage alive across RPCs.
@@ -470,12 +475,23 @@ class KVClient:
         if grant_set is not None:
             if not trusted or durable:
                 raise ValueError("commit-and-bind requires explicit trust and in-memory objects")
-            self._check_grant_name(grant_set)
+            if isinstance(grant_set, tuple):
+                if not self.supports_immutable_groups:
+                    raise NotImplementedError("per-key grants require matching native bindings")
+                for group in grant_set:
+                    self._check_grant_name(group)
+            else:
+                self._check_grant_name(grant_set)
         if not self.supports_immutable_confirmed:
             raise NotImplementedError("creation outcomes require a fixed owner and matching native bindings")
         keys, buffers = self._immutable_entries(entries, frozen=frozen)
         mode = WriteMode.WRITE_THROUGH_L2_CACHE if durable else WriteMode.NONE_L2_CACHE
-        replies = self._client.SetImmutableBatchConfirmed(keys, buffers, mode.value, *self._endpoint, grant_set or "")
+        if isinstance(grant_set, tuple):
+            if len(grant_set) != len(keys):
+                raise ValueError("one grant group per immutable key is required")
+            replies = self._client.SetImmutableBatchConfirmedGroups(keys, buffers, mode.value, *self._endpoint, grant_set)
+        else:
+            replies = self._client.SetImmutableBatchConfirmed(keys, buffers, mode.value, *self._endpoint, grant_set or "")
         if len(replies) != len(keys):
             raise RuntimeError("incomplete immutable creation response")
         results = []
