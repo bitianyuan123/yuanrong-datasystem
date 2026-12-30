@@ -57,6 +57,9 @@ struct NativeReadStats {
     uint64_t issuerLimitSum = 0;
     uint64_t lazyWakeGroups = 0;
     uint64_t lazyWaits = 0;
+    uint64_t sqRingBatches = 0;
+    uint64_t sqRingPosts = 0;
+    uint64_t sqRingRefills = 0;
     uint64_t burstBatches = 0;
     uint64_t burstReaps = 0;
     uint64_t metricBatchCalls = 0;
@@ -242,6 +245,7 @@ struct Endpoint {
     bool lazyWake = false;
     bool wrTemplate = false;
     bool scope = false;
+    bool queueStats = false;
 };
 
 struct Piece {
@@ -549,6 +553,7 @@ struct Plan {
     bool parallelRails = false;
     size_t postBurst = 1;
     size_t reapBurst = 1;
+    bool sqRing = false;
     size_t laneBase = 0;
     std::array<size_t, MAX_PACKED_RAILS> lanes{};
     std::array<size_t, MAX_PACKED_RAILS> widths{};
@@ -776,7 +781,7 @@ bool Build(const std::vector<Span> &spans, uint64_t destination, uint64_t capaci
                 return true;
             }
             // A mixed-length batch can have the same total as uniform rows. Rebuild before any post.
-            plan = Plan{};
+            plan = Plan();
         }
     }
     const auto &peer = spans.front().remote.request_address();
@@ -930,11 +935,12 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
     std::array<size_t, MAX_PACKED_RAILS> active{};
     size_t first = 0;
     size_t size = 0;
+    const auto wrap = [&](size_t n) { return n < capacity ? n : n - capacity; };
     auto drain = [&](bool onlyReady = false) {
         if (ready && !ready(pending[order[first]].work)) {
             bool found = false;
             for (size_t i = 1; i < size; ++i) {
-                auto &candidate = order[(first + i) % capacity];
+                auto &candidate = order[wrap(first + i)];
                 if (ready(pending[candidate].work)) {
                     std::swap(order[first], candidate);
                     found = true;
@@ -951,17 +957,17 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         if (result.IsOk() && rc.IsError()) {
             result = rc;
         }
-        if (plan.jettyLimit) {
+        if (plan.jettyLimit && !slice) {
             queues[item.rail].Remove(item.work.jettyId);
         }
         outstanding -= item.work.count;
         --active[item.rail];
         --size;
-        first = (first + 1) % capacity;
+        first = wrap(first + 1);
         return true;
     };
     auto track = [&](size_t rail, const Submitted &out, size_t pos) {
-        if (plan.jettyLimit) {
+        if (plan.jettyLimit && !slice) {
             queues[rail].Add(out.jettyId);
             stats.peakJetties = std::max<uint32_t>(stats.peakJetties, queues[rail].size);
         }
@@ -1003,6 +1009,46 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         }
         return out;
     };
+    // This poster owns one immutable slice. Refill the freed slot before reaping another ready chain.
+    if (slice && plan.sqRing) {
+        const auto rail = slice->rail;
+        const auto width = widths[rail];
+        size_t cursor = 0;
+        bool refillSlot = false;
+        while (cursor < slice->count && result.IsOk() && !slice->cancel->load(std::memory_order_relaxed)) {
+            if (size == capacity) {
+                drain();
+                refillSlot = true;
+                continue;
+            }
+            const auto count = std::min(width, slice->count - cursor);
+            auto &out = prepare(rail, wrap(first + size), cursor, size != 0);
+            auto rc = post(rail, slice->first + cursor, count, out);
+            if (out.blockedCredits && !out.count) {
+                ++stats.creditStalls;
+                if (size) {
+                    drain();
+                    refillSlot = true;
+                }
+                continue;
+            }
+            result = rc;
+            if (out.count) {
+                track(rail, out, cursor);
+                stats.sqRingBatches = 1;
+                ++stats.sqRingPosts;
+                stats.sqRingRefills += refillSlot;
+                refillSlot = false;
+            }
+            cursor += count;
+        }
+        while (size) {
+            drain();
+        }
+        stats.selectedDepth = depth;
+        stats.drained = stats.completed == stats.wrs;
+        return result;
+    }
     std::array<size_t, MAX_PACKED_RAILS> next{};
     size_t cursor = 0;
     const size_t burst = std::clamp(plan.postBurst, size_t{ 1 }, MAX_POST_BURST);

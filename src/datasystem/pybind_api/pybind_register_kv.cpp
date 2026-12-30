@@ -31,6 +31,7 @@
 #include "datasystem/kv_client.h"
 #include "datasystem/client/mmap_manager/shm_mmap_table_entry.h"
 #include "datasystem/common/object_cache/native_row_index.h"
+#include "datasystem/common/object_cache/native_row_pipeline.h"
 #include "datasystem/client/object_cache/object_client_impl.h"
 #include "datasystem/common/log/log.h"
 #include "datasystem/common/log/access_recorder.h"
@@ -631,6 +632,36 @@ std::pair<Status, std::shared_ptr<NativeReadPage>> ReadIndexedRows(
 using AcquiredPairs = std::tuple<std::shared_ptr<native_rows::Indexed>, Status,
                                  std::shared_ptr<NativeReadPage>, uint64_t>;
 
+using IndexVersions = std::vector<std::pair<const native_rows::Table *, uint64_t>>;
+
+AcquiredPairs ExecuteIndexedPairs(ObjectClientImpl &client, const std::shared_ptr<native_rows::Domain> &domain,
+                                  const native_rows::PairSnapshot &rows, const native_rows::Tables &layers,
+                                  const NativeLayout &source, const NativeLayout &target,
+                                  const std::vector<uint64_t> &bounds, uint64_t capacity, uint64_t reserved,
+                                  uint64_t copyNs, const IndexVersions &versions = {})
+{
+    auto policy = native_rows::ConfiguredRowPolicy();
+    auto &times = policy.times;
+    const auto copied = times.Now();
+    auto selected = native_rows::SelectRows(rows, std::get<0>(source), capacity, native_rows::DensePlanEnabled());
+    times.copy = copyNs;
+    times.select = times.Now() - copied;
+    auto batch = native_rows::Lookup(domain, *selected, layers, RowLayout(source), RowLayout(target), bounds, policy);
+    for (const auto &[table, revision] : versions) {
+        if (table->Revision() != revision) {
+            throw std::runtime_error("Indexed table changed before asynchronous READ");
+        }
+    }
+    if (!batch || !batch->tails.empty() || batch->plan->size != reserved || batch->count != rows.size()) {
+        return {};
+    }
+    const auto begin = std::chrono::steady_clock::now();
+    auto result = ReadIndexedRows(client, "client", *batch);
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    return { std::move(batch), std::move(result.first), std::move(result.second),
+             std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() };
+}
+
 AcquiredPairs AcquireIndexedPairs(ObjectClientImpl &client, const std::shared_ptr<native_rows::Domain> &domain,
                                   const py::buffer &input, const native_rows::Tables &layers,
                                   const NativeLayout &source, const NativeLayout &target,
@@ -646,18 +677,133 @@ AcquiredPairs AcquireIndexedPairs(ObjectClientImpl &client, const std::shared_pt
     auto rows = SnapshotPairs(info);
     const auto copied = times.Now();
     py::gil_scoped_release release;
-    auto selected = native_rows::SelectRows(rows, std::get<0>(source), capacity, native_rows::DensePlanEnabled());
-    times.copy = copied - start;
-    times.select = times.Now() - copied;
-    auto batch = native_rows::Lookup(domain, *selected, layers, RowLayout(source), RowLayout(target), bounds, policy);
-    if (!batch || !batch->tails.empty() || batch->plan->size != reserved || batch->count != rows.size()) {
-        return {};
+    return ExecuteIndexedPairs(client, domain, rows, layers, source, target, bounds, capacity, reserved, copied - start);
+}
+
+uint64_t RowClock(clockid_t id)
+{
+    timespec value{};
+    clock_gettime(id, &value);
+    return static_cast<uint64_t>(value.tv_sec) * 1000000000ULL + value.tv_nsec;
+}
+
+struct RowReadResult {
+    AcquiredPairs data;
+    uint64_t start = 0;
+    uint64_t end = 0;
+    uint64_t cpu = 0;
+};
+
+class RowTicket final {
+public:
+    RowTicket(std::shared_ptr<native_rows::ReadLane> lane, std::future<RowReadResult> pending)
+        : lane_(std::move(lane)), pending_(std::move(pending)) {}
+    RowTicket(const RowTicket &) = delete;
+    RowTicket &operator=(const RowTicket &) = delete;
+
+    ~RowTicket()
+    {
+        if (pending_.valid()) {
+            pending_.wait();
+        }
+        if (retiring_.valid()) {
+            retiring_.wait();
+        }
     }
-    const auto begin = std::chrono::steady_clock::now();
-    auto result = ReadIndexedRows(client, "client", *batch);
-    const auto elapsed = std::chrono::steady_clock::now() - begin;
-    return { std::move(batch), std::move(result.first), std::move(result.second),
-             std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() };
+
+    auto Wait()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!pending_.valid()) {
+            throw std::logic_error("Native read ticket already consumed");
+        }
+        result_ = pending_.get();
+        return std::make_tuple(result_.data, result_.start, result_.end, result_.cpu);
+    }
+
+    void Retire(bool owner)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pending_.valid()) {
+            result_ = pending_.get();
+        }
+        if (!std::get<0>(result_.data)) {
+            return;
+        }
+        auto dispose = [batch = std::move(std::get<0>(result_.data)),
+                        page = std::move(std::get<2>(result_.data))]() mutable {
+            const auto start = RowClock(CLOCK_MONOTONIC);
+            batch->Release();
+            const auto unpinned = RowClock(CLOCK_MONOTONIC);
+            batch.reset();
+            page.reset();
+            return std::make_pair(unpinned - start, RowClock(CLOCK_MONOTONIC) - unpinned);
+        };
+        if (owner) {
+            retiring_ = lane_->Post(std::move(dispose));
+        } else {
+            times_ = dispose();
+        }
+    }
+
+    std::pair<uint64_t, uint64_t> Drain()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (retiring_.valid()) {
+            times_ = retiring_.get();
+        }
+        return times_;
+    }
+
+private:
+    std::shared_ptr<native_rows::ReadLane> lane_;
+    std::future<RowReadResult> pending_;
+    RowReadResult result_;
+    std::future<std::pair<uint64_t, uint64_t>> retiring_;
+    std::pair<uint64_t, uint64_t> times_{};
+    std::mutex mutex_;
+};
+
+std::unique_ptr<RowTicket> SubmitIndexedPairs(
+    std::shared_ptr<ObjectClientImpl> client, native_rows::ReadLanes &lanes,
+    std::shared_ptr<native_rows::Domain> domain, const py::buffer &input, native_rows::Tables layers,
+    NativeLayout source, NativeLayout target, std::vector<uint64_t> bounds, uint64_t capacity, uint64_t reserved)
+{
+    auto info = input.request();
+    if (!NarrowPairs(info) || !domain || !domain->clientIndex || layers.size() != 1 || !reserved) {
+        return nullptr;
+    }
+    IndexVersions versions;
+    versions.reserve(layers.front().size());
+    for (const auto &entry : layers.front()) {
+        if (!entry.second || entry.second->domain != domain) {
+            return nullptr;
+        }
+        versions.emplace_back(entry.second.get(), entry.second->Revision());
+    }
+    auto lane = lanes.Next();
+    auto pairs = SnapshotPairs(info);
+    py::gil_scoped_release release;
+    auto work = [client = std::move(client), rows = std::move(pairs), domain = std::move(domain),
+                 layers = std::move(layers), source = std::move(source), target = std::move(target),
+                 bounds = std::move(bounds), versions = std::move(versions), capacity, reserved]() mutable {
+        RowReadResult result;
+        result.start = RowClock(CLOCK_MONOTONIC);
+        const auto cpu = RowClock(CLOCK_THREAD_CPUTIME_ID);
+        result.data = ExecuteIndexedPairs(*client, domain, rows, layers, source, target, bounds, capacity, reserved, 0, versions);
+        result.cpu = RowClock(CLOCK_THREAD_CPUTIME_ID) - cpu;
+        result.end = RowClock(CLOCK_MONOTONIC);
+        return result;
+    };
+    auto pending = lane->Post(std::move(work));
+    try {
+        return std::make_unique<RowTicket>(std::move(lane), std::move(pending));
+    } catch (...) {
+        if (pending.valid()) {
+            pending.wait();
+        }
+        throw;
+    }
 }
 
 template <bool packed>
@@ -776,7 +922,14 @@ PybindDefineRegisterer g_pybind_define_f_ReadOnlyMemoryViewBuffer(
             .def("set", &Table::Set)
             .def("erase", &Table::Erase)
             .def("clear", &Table::Clear)
+            .def("storage_stats", &Table::StorageStats)
             .def_property_readonly("storage_bytes", &Table::StorageBytes);
+        (void)py::class_<ReadLanes>(*m, "_IndexedReaders")
+            .def(py::init<const std::vector<int> &>());
+        (void)py::class_<RowTicket>(*m, "_IndexedTicket")
+            .def("wait", &RowTicket::Wait, py::call_guard<py::gil_scoped_release>())
+            .def("retire", &RowTicket::Retire, py::call_guard<py::gil_scoped_release>())
+            .def("drain", &RowTicket::Drain, py::call_guard<py::gil_scoped_release>());
         (void)py::class_<Indexed, std::shared_ptr<Indexed>>(*m, "_IndexedRows")
             .def_readonly("plan", &Indexed::plan)
             .def_readonly("tails", &Indexed::tails)
@@ -1096,6 +1249,10 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
         .def("PlanIndexedRowsExact", &PlanIndexedRows<true>)
         .def("PlanIndexedPairs", &PlanIndexedRows<false, true>)
         .def("PlanIndexedPairsExact", &PlanIndexedRows<true, true>)
+        .def("NewIndexedReaders", [](ObjectClientImpl &, const std::vector<int> &cpus) {
+            return std::make_unique<native_rows::ReadLanes>(cpus);
+        })
+        .def("SubmitIndexedPairs", &SubmitIndexedPairs)
         .def("AcquireIndexedPairs", &AcquireIndexedPairs)
         .def("ReadIndexedRows", &ReadIndexedRows, py::call_guard<py::gil_scoped_release>())
         .def("ReadNativeRows", &ReadNativeRows, py::call_guard<py::gil_scoped_release>())

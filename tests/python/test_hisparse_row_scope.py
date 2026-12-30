@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 # Licensed under the Apache License, Version 2.0.
 
+import os
 from dataclasses import replace
 import unittest
 from unittest.mock import Mock, patch
@@ -136,3 +137,50 @@ class RowScopeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.index.set(0, adopted, x, 15)
         self.assertNotIn(x.parent.key, self.kv.values)
+
+
+class NativeTicketTest(unittest.TestCase):
+    def test_invalid_placement(self):
+        for count, cpus in (("9", ""), ("2", "0,0"), ("2", "0"), ("1", "-1")):
+            with patch.dict(os.environ, DS_NATIVE_READ_ASYNC_THREADS=count, DS_NATIVE_READ_ASYNC_CPUS=cpus):
+                with self.assertRaises(ValueError):
+                    HiSparseStore(GrantKV(), 4096)
+
+    def test_bounded_retirement_and_error_drain(self):
+        from yr.datasystem.hisparse import _IndexedTicket
+
+        with patch.dict(os.environ, DS_NATIVE_READ_ASYNC_THREADS="2", DS_NATIVE_READ_ASYNC_CPUS="",
+                        DS_NATIVE_READ_OWNER_RETIRE="1"):
+            store = HiSparseStore(GrantKV(), 4096)
+        pool = store._reads
+
+        def ticket(job):
+            pool.reserve_plan(16)
+            batch, status = Mock(), Mock()
+            status.is_error.return_value = False
+            batch.plan.size = 16
+            job.wait.return_value = ((batch, status, bytes(16), 2), 1, 8, 3)
+            job.drain.return_value = (1, 2)
+            return _IndexedTicket(pool, job, 16, False, False)
+
+        owner, other = Mock(), Mock()
+        t = ticket(owner)
+        lease = t.result()
+        t.close()
+        owner.retire.assert_not_called()
+        with self.assertRaises(RuntimeError):
+            t.result()
+        lease.release()
+        lease.release()
+        owner.retire.assert_called_once_with(True)
+        owner.drain.assert_not_called()
+        self.assertEqual(store.window_used, 16)
+        owner.drain.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            ticket(other).result().release()
+        other.drain.assert_called_once()
+        self.assertEqual(store.window_used, 0)
+        t = ticket(Mock())
+        t.close()
+        t.close()
+        self.assertEqual(store.window_used, 0)

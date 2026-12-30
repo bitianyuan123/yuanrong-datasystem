@@ -21,6 +21,7 @@
 #include "datasystem/common/rdma/native_read_scope.h"
 #include "datasystem/common/rdma/native_read_pipeline.h"
 #include "datasystem/common/rdma/native_read_wr.h"
+#include "datasystem/common/rdma/native_write_policy.h"
 #if __has_include(<ub/umdk/urma/urma_types.h>) && !defined(USE_URMA_MOCK)
 #include <ub/umdk/urma/urma_types.h>
 #endif
@@ -560,6 +561,128 @@ TEST(NativeReadPlan, SqPipelineUsesImmutablePartitionsAndIndependentRefill)
     EXPECT_TRUE(std::all_of(coverage.begin(), coverage.end(), [](auto n) { return n == 1; }));
 }
 
+TEST(NativeReadPlan, IndependentRingRefillsBeforeBurstReapAndRetriesOnlyEmptyStalls)
+{
+    Plan plan;
+    plan.submitters = 2;
+    plan.reapBurst = 8;
+    plan.sqRing = true;
+    auto &rows = plan.rails[0];
+    rows.resize(379);
+    plan.Schedule(4, 32, 4, 1, 0, 0, 3);
+    const auto cfg = PipelineConfig::Select(plan, 4);
+    ASSERT_EQ(cfg.posters, 2U);
+    NativeReadStats stats;
+    auto launch = [](size_t n, auto work) {
+        for (size_t i = 0; i < n; ++i) {
+            work(i, i);
+        }
+    };
+    size_t stalls = 0, held = 0;
+    std::vector<unsigned> sent(rows.size());
+    auto post = [&](NativeReadStats &part, size_t rank, size_t rail, const Piece *data, size_t n, Submitted &out) {
+        EXPECT_EQ(rail, 0U);
+        EXPECT_TRUE(out.strictWindow);
+        EXPECT_EQ(out.laneCount, 2U);
+        if (!rank && stalls < 2 && stalls == part.posts) {
+            EXPECT_EQ(out.canDrain, stalls != 0);
+            ++stalls;
+            out.blockedCredits = n;
+            return Result{ false };
+        }
+        EXPECT_LT(held, 2U);
+        if (part.posts > 2) {
+            EXPECT_EQ(held, 1U);
+        }
+        ++held;
+        out.jettyId = (out.laneBase + out.lane) % 4;
+        out.firstId = ++part.posts;
+        out.count = n;
+        for (size_t i = 0; i < n; ++i) {
+            ++sent.at(data - rows.data() + i);
+        }
+        return Result{};
+    };
+    auto wait = [&](NativeReadStats &, size_t, size_t, const Submitted &out, uint64_t &done) {
+        EXPECT_GT(held, 0U);
+        --held;
+        done += out.count;
+        return Result{};
+    };
+    auto ready = [](const Submitted &out) { return out.firstId % 2 == 0; };
+    EXPECT_TRUE(RunPipelines<Result>(plan, cfg, stats, launch, post, wait, +ready).IsOk());
+    EXPECT_TRUE(stats.drained);
+    EXPECT_EQ(stats.completed, rows.size());
+    EXPECT_EQ(stats.creditStalls, 2U);
+    EXPECT_EQ(stats.sqRingBatches, 1U);
+    EXPECT_EQ(stats.sqRingPosts, 12U);
+    EXPECT_EQ(stats.sqRingPosts, stats.posts);
+    EXPECT_EQ(stats.sqRingRefills, 8U);
+    EXPECT_GT(stats.readyReaps, 0U);
+    EXPECT_EQ(stats.burstReaps, 0U);
+    EXPECT_EQ(held, 0U);
+    EXPECT_TRUE(std::all_of(sent.begin(), sent.end(), [](unsigned n) { return n == 1; }));
+}
+
+TEST(NativeReadPlan, FlightBoundsUseObservedCompletionsInsteadOfReapAndHandleEarlyCqe)
+{
+    QueueCapture capture;
+    ChainTrace a(3, true), b(4, true);
+    a.postBegin = 100;
+    a.postEnd = 130;
+    a.CompleteMask(3, { 105, 111 });
+    a.CompleteMask(3, { 112, 122 });
+    a.Complete(2, { 148, 150 });
+    b.postBegin = 105;
+    b.postEnd = 135;
+    b.Complete(1, { 137, 145 });
+    b.Complete(3, { 137, 145 });
+    b.CompleteMask(5, { 149, 155 });
+    EXPECT_EQ(b.groups.size(), 2U);
+    capture.Record(b, 190, 1, 9, 4);
+    capture.Record(a, 170, 1, 9, 3);
+    size_t seen = 0;
+    capture.Summarize([&](auto, auto, const auto &q, auto, auto) {
+        ++seen;
+        ASSERT_TRUE(q.flight.valid);
+        EXPECT_EQ(q.window, 90U);
+        EXPECT_EQ(q.flight.lo.peak, 5U);
+        EXPECT_EQ(q.flight.hi.peak, 7U);
+        EXPECT_EQ(q.flight.lo.busy, 25U);
+        EXPECT_EQ(q.flight.hi.busy, 55U);
+        EXPECT_EQ(q.low, 80U);
+        EXPECT_EQ(q.high, 252U);
+    });
+    EXPECT_EQ(seen, 1U);
+    capture.samples[0].groups.clear();
+    capture.Summarize([](auto, auto, const auto &q, auto, auto) { EXPECT_FALSE(q.flight.valid); });
+}
+
+TEST(NativeReadPlan, BoundedWriteFragmentsCannotExceedNativeCapsOrOverfillThePostingLoop)
+{
+    using urma_write::Policy;
+    constexpr uint64_t mib = 1024 * 1024;
+    constexpr uint64_t bytes = 2392064;
+    EXPECT_EQ(Policy(nullptr, nullptr, nullptr).Limit(4 * mib, bytes), 4 * mib);
+    EXPECT_EQ(Policy("1024", "1", "1").Limit(4 * mib, bytes), mib);
+    EXPECT_EQ(Policy("2048", "0", "0").Limit(mib, bytes), mib);
+    EXPECT_EQ(Policy("256", "1", "1").Limit(mib, bytes), mib / 4);
+    EXPECT_EQ(Policy("255", "1", "1").Limit(mib, bytes), 0U);
+    EXPECT_EQ(Policy("256", "1", "1").Limit(mib, 33 * mib), 0U);
+    EXPECT_EQ(Policy("256", "1", "1").Limit(0, bytes), 0U);
+    EXPECT_EQ(Policy("1024", "1", "2").Limit(4 * mib, bytes), 0U);
+}
+
+TEST(NativeReadPlan, WriteAuditChecksBothEndsOfRegisteredRangeWithoutWrapping)
+{
+    using urma_write::RegisteredRange;
+    EXPECT_TRUE(RegisteredRange(1024, 256, 1152, 128));
+    EXPECT_FALSE(RegisteredRange(1024, 256, 1152, 129));
+    EXPECT_FALSE(RegisteredRange(1024, 256, 1023, 128));
+    EXPECT_FALSE(RegisteredRange(1024, 256, 1152, UINT64_MAX));
+    EXPECT_FALSE(RegisteredRange(UINT64_MAX - 31, 32, UINT64_MAX - 31, 1));
+}
+
 TEST(NativeReadPlan, SqPipelineCancelsUnissuedSlicesAndDrainsPartialPosts)
 {
     Plan plan;
@@ -573,28 +696,31 @@ TEST(NativeReadPlan, SqPipelineCancelsUnissuedSlicesAndDrainsPartialPosts)
             task(i, i);
         }
     };
-    for (bool failWait : { false, true }) {
-        NativeReadStats stats;
-        auto post = [](NativeReadStats &part, size_t rank, size_t, const Piece *, size_t count, Submitted &out) {
-            EXPECT_EQ(rank, 0u);
-            out.count = ++part.posts == 3 ? 7 : count;
-            out.jettyId = (out.laneBase + out.lane) % 5;
-            return Result{ out.count == count };
-        };
-        size_t waited = 0;
-        auto wait = [&](NativeReadStats &, size_t, size_t, const Submitted &out, uint64_t &done) {
-            ++waited;
-            if (failWait && out.count == 7) {
-                return Result{ false };
-            }
-            done += out.count;
-            return Result{};
-        };
-        EXPECT_TRUE(RunPipelines<Result>(plan, cfg, stats, launch, post, wait, nullptr).IsError());
-        EXPECT_EQ(stats.wrs, 71u);
-        EXPECT_EQ(stats.completed, failWait ? 64u : 71u);
-        EXPECT_EQ(stats.drained, !failWait);
-        EXPECT_EQ(waited, 3u);
+    for (bool ring : { false, true }) {
+        plan.sqRing = ring;
+        for (bool failWait : { false, true }) {
+            NativeReadStats stats;
+            auto post = [](NativeReadStats &part, size_t rank, size_t, const Piece *, size_t count, Submitted &out) {
+                EXPECT_EQ(rank, 0u);
+                out.count = ++part.posts == 3 ? 7 : count;
+                out.jettyId = (out.laneBase + out.lane) % 5;
+                return Result{ out.count == count };
+            };
+            size_t waited = 0;
+            auto wait = [&](NativeReadStats &, size_t, size_t, const Submitted &out, uint64_t &done) {
+                ++waited;
+                if (failWait && out.count == 7) {
+                    return Result{ false };
+                }
+                done += out.count;
+                return Result{};
+            };
+            EXPECT_TRUE(RunPipelines<Result>(plan, cfg, stats, launch, post, wait, nullptr).IsError());
+            EXPECT_EQ(stats.wrs, 71u);
+            EXPECT_EQ(stats.completed, failWait ? 64u : 71u);
+            EXPECT_EQ(stats.drained, !failWait);
+            EXPECT_EQ(waited, 3u);
+        }
     }
     plan.fanout = 2;
     EXPECT_EQ(PipelineConfig::Select(plan, 13).posters, 0u);

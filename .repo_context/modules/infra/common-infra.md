@@ -272,6 +272,24 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     No thread pool is created by default. Every WR retains its own completion. Stop and
     drain accepted work on error. Use TRACE and QUEUE_STATS together to inspect
     URMA_NATIVE_READ_ROUTES and URMA_NATIVE_READ_QUEUE. Disable both for scoring.
+  - DS_NATIVE_READ_SQ_RING=1 requires SQ_PIPELINE=1. Each independent poster refills one
+    reclaimed slot immediately, even when REAP_BURST is larger. Ineligible small batches retain
+    the regular scheduler. Compare sq_ring_batches and sq_ring_posts with the measured batches
+    and posts. sq_ring_refills counts replacements after a full window or a credit stall.
+    URMA_NATIVE_READ_FLIGHT uses the same batch, rail, jetty and window as QUEUE. Each unique
+    completion contributes once. The interval begins at post entry (upper bound) or post return
+    (lower bound) and ends at the observing poll return. Empty time includes both ends of the
+    batch window. Bounds describe each SQ within this batch, without traffic from other calls.
+    Keep TRACE and QUEUE_STATS off for performance runs.
+    Mainline keeps its exclusive send-lane leases and one chain per borrowed SQ. It does
+    not use B089 credit shards.
+  - Ordinary Set/Get WRITE only: DS_URMA_WRITE_CHUNK_KIB=0 leaves native sizing intact.
+    A limit between 256 and 2097152 KiB can reduce the native cap. Explicit reductions allow
+    up to 128 fragments per call. They enable the same whole-range preflight as
+    DS_URMA_WRITE_CHECK_BOUNDS=1. A rejected source or destination is reported before posting.
+    DS_URMA_WRITE_AUDIT=1 records each planned WR's request ID, sizes and registration checks
+    without virtual addresses. Match with provider errors by ID. A size check cannot prove that
+    the remote token is still valid. Disable these process-start options after diagnosis.
   - DS_NATIVE_READ_JFS_AUDIT=1 logs URMA_NATIVE_READ_JFS once per created real send Jetty,
     using the provider's returned JFS and JFC config. ordered is JFS order_type, not the WR fence.
     bound=1 confirms the requested send completion queue. These flags cannot identify a physical route.

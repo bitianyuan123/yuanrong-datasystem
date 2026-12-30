@@ -1524,7 +1524,7 @@ vector+set per failover call.
 
 - Opt-in `DS_NATIVE_READ_PHYSICAL_INDEX=1` requires compact plans, `DS_NATIVE_READ_FAST_ROWS=1`,
   a direct Client and `DS_NATIVE_READ_CONCURRENCY=1`. `NewClientRowDomain` borrows immutable parent
-  names. A 64-page chunk may have a direct lookup hint (at most 4096 pointers per table). Sparse
+  names. A 64-page chunk may have a direct lookup hint (4096 pointers by default). Sparse
   identifiers fall back to the ordinary map. A cached ordinal must still match the exact grant.
 - `BindingIndex` lives in the session. Under exclusive admission the direct lookup compares the
   full key and borrows a node in `bindings`. Each of at most 32768 buckets retains two nodes.
@@ -1536,7 +1536,7 @@ vector+set per failover call.
   registration, slice permissions, range bounds, DMA completion or quarantine.
 - `DS_NATIVE_READ_PLAN_THREADS=1..8` (default 1) permits the DS client parallel pool to snapshot
   disjoint ranges of a single layer with at least 2048 selected pages. A shard needs at least
-  1024 pages. The caller holds the domain mutex through join and pins each grant once. The
+  1024 pages. The caller holds the table read guard through join and pins each grant once. The
   `parallel_plan_shards` counter measures submitted partitions, not active CPU cores. Compare
   `read_index_snapshot_ns`, lock wait, process CPU and wall time with one thread.
 - `DS_NATIVE_READ_LINEAR_PLAN=1` with fast rows and dense plans handles tightly packed 64-row
@@ -1548,3 +1548,25 @@ vector+set per failover call.
   and piece count via `URMA_NATIVE_ROW_SORT`. The C4 dual-segment contract stays unchanged.
   Run the NativeRows and NativeRowIndex tests with and without these options. Drain, unset and
   restart the client to roll back. No changes to stored metadata or RPC schemas are required.
+
+### Optional indexed READ execution
+
+- Client domains accept DS_NATIVE_READ_COMPACT_CHUNKS=1 to encode two offset runs and masks per
+  64-page chunk. DS_NATIVE_READ_WIDE_DIRECTORY defaults to that setting and raises the maximum
+  direct index to 65536 chunk pointers. Sparse identifiers still use the hash table.
+  Table.storage_stats() counts allocated structure bytes, excluding payload and allocator overhead.
+- DS_NATIVE_READ_SHARED_SNAPSHOT=1 separates table lookups from the pin mutex. Writers take the
+  exclusive table gate before the pin mutex. DS_NATIVE_READ_BATCH_SCOPE=1 pins each distinct
+  scope once per batch and keeps every grant pin through device use. Neither changes authorization.
+- HiSparseStore.submit_indexed_rows takes the six positional arguments of acquire_indexed_rows.
+  DS_NATIVE_READ_ASYNC_THREADS=1..8 selects session-local C++ readers. Optional
+  DS_NATIVE_READ_ASYNC_CPUS lists one distinct permitted CPU per reader. An int32 pair array is
+  copied before returning. Lookup rechecks revisions after pinning. A declined submission or
+  a None result occurred before transport. Propagate exceptions without automatic retry.
+- Consume the ticket once via result(), or close it to abandon the result. After the last DMA,
+  release the returned lease. DS_NATIVE_READ_OWNER_RETIRE=1 (default) sends retirement to the
+  producing thread. drain_indexed_rows() joins released leases before reusing the full quota.
+  release_native_reads() rejects outstanding consumers. Disable the reader count and restart for
+  synchronous operation. No extra worker process, address export or persistent state is required.
+- Test NativeRowIndex, NativeReadSession and Python test_hisparse_row_scope.py. The paired
+  onload_tests campaign includes bw24_shm_faults.py and bw24_shm_windows.py for binding-level tests.

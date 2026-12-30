@@ -19,6 +19,7 @@
  */
 #include "datasystem/common/rdma/urma_manager.h"
 #include "datasystem/common/rdma/native_read_wr.h"
+#include "datasystem/common/rdma/native_write_policy.h"
 #include "datasystem/common/shared_memory/mmap/explicit_huge_page.h"
 #include "datasystem/common/shared_memory/mmap/transport_page_audit.h"
 #include "datasystem/common/shared_memory/mmap/transport_numa.h"
@@ -3111,8 +3112,23 @@ Status UrmaManager::UrmaWriteImpl(const UrmaWriteArgs &args, std::vector<uint64_
 
     uint64_t writtenSize = 0;
     uint64_t remainSize = args.size;
-    const uint64_t maxWriteSize = urmaResource_->GetMaxWriteSize();
-    CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(maxWriteSize > 0, K_RUNTIME_ERROR, "URMA max write size is zero");
+    static const urma_write::Policy policy;
+    const auto maxWriteSize = policy.Limit(urmaResource_->GetMaxWriteSize(), args.size);
+    CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(maxWriteSize, K_INVALID,
+                                         "Invalid URMA WRITE size, audit options or fragmentation limit");
+    if (policy.bounds || policy.kib) {
+        CHECK_FAIL_RETURN_STATUS_PRINT_ERROR(args.localSeg && args.remoteSeg, K_INVALID,
+                                             "URMA WRITE requires both segments");
+        const auto &src = args.localSeg->seg;
+        const auto &dst = args.remoteSeg->seg;
+        const bool source = urma_write::RegisteredRange(src.ubva.va, src.len, args.localDataAddress, args.size);
+        const bool target = urma_write::RegisteredRange(dst.ubva.va, dst.len, args.remoteDataAddress, args.size);
+        if (!source || !target) {
+            LOG(ERROR) << "[URMA_WRITE_REJECT] total=" << args.size << " src_len=" << src.len
+                       << " dst_len=" << dst.len << " src_ok=" << source << " dst_ok=" << target;
+            RETURN_STATUS(K_INVALID, "URMA WRITE exceeds registered segment");
+        }
+    }
     const uint64_t targetChunkCount = args.size > URMA_WRITE_BALANCE_THRESHOLD_BYTES ? 2 : 1;
     const uint64_t deviceChunkCount = args.size / maxWriteSize + (args.size % maxWriteSize == 0 ? 0 : 1);
     const uint64_t writeChunkCount = std::max(targetChunkCount, deviceChunkCount);
@@ -3202,6 +3218,17 @@ Status UrmaManager::UrmaWriteImpl(const UrmaWriteArgs &args, std::vector<uint64_
         const uint64_t key = writeChunkIndex == 1 ? firstRequestId : GenerateReqId();
         const uint64_t remoteAddress = args.remoteDataAddress + writtenSize;
         const uint64_t localAddress = args.localDataAddress + writtenSize;
+        if (policy.audit && args.localSeg && args.remoteSeg) {
+            const auto &src = args.localSeg->seg;
+            const auto &dst = args.remoteSeg->seg;
+            LOG(INFO) << "[URMA_WRITE_AUDIT] key=" << key << " jetty=" << jetty->GetJettyId()
+                      << " total=" << args.size << " offset=" << writtenSize << " bytes=" << writeSize
+                      << " src_len=" << src.len << " dst_len=" << dst.len
+                      << " src_ok=" << urma_write::RegisteredRange(src.ubva.va, src.len, localAddress, writeSize)
+                      << " dst_ok=" << urma_write::RegisteredRange(dst.ubva.va, dst.len, remoteAddress, writeSize)
+                      << " src_chip=" << static_cast<unsigned>(args.srcChipId)
+                      << " dst_chip=" << static_cast<unsigned>(args.dstChipId) << " numa=" << useNumaAffinity;
+        }
         PerfPoint pointWrite(PerfKey::URMA_WRITE_SINGLE);
         auto injectRc = []() -> Status {
             INJECT_POINT("UrmaManager.UrmaWriteError",
@@ -3835,7 +3862,7 @@ Status UrmaManager::PostNativeReads(const urma_read::Endpoint &peer, const urma_
                                       : std::make_shared<Group>(count, peer.address, peer.instanceId, peer.lazyWake);
     }
     if (peer.trace) {
-        out.trace = std::make_shared<urma_read::ChainTrace>(count);
+        out.trace = std::make_shared<urma_read::ChainTrace>(count, peer.queueStats);
         out.trace->prepareNs = urma_read::TraceNowNs() - prepareStart;
     }
     std::shared_ptr<UrmaJetty> jetty;

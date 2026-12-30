@@ -348,6 +348,9 @@ TEST_F(NativeReadSessionTest, CreditSharingAndStallTraceSurviveProxyReply)
     stats.issuerLimitSum = 4;
     stats.lazyWakeGroups = 5;
     stats.lazyWaits = 6;
+    stats.sqRingBatches = 5;
+    stats.sqRingPosts = 52;
+    stats.sqRingRefills = 17;
     stats.burstBatches = 7;
     stats.burstReaps = 8;
     stats.metricBatchCalls = 9;
@@ -381,6 +384,9 @@ TEST_F(NativeReadSessionTest, CreditSharingAndStallTraceSurviveProxyReply)
     EXPECT_EQ(session.counters.at("issuer_limit_sum"), 8U);
     EXPECT_EQ(session.counters.at("lazy_wake_groups"), 10U);
     EXPECT_EQ(session.counters.at("lazy_waits"), 12U);
+    EXPECT_EQ(session.counters.at("sq_ring_batches"), 10U);
+    EXPECT_EQ(session.counters.at("sq_ring_posts"), 104U);
+    EXPECT_EQ(session.counters.at("sq_ring_refills"), 34U);
     EXPECT_EQ(session.counters.at("burst_batches"), 14U);
     EXPECT_EQ(session.counters.at("burst_reaps"), 16U);
     EXPECT_EQ(session.counters.at("metric_batch_calls"), 18U);
