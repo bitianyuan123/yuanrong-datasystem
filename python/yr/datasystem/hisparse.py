@@ -1097,6 +1097,91 @@ class _RowIndex:
         self._table.clear()
 
 
+class _IndexedLease(ReadLease):
+    def release(self):
+        with self._lock:
+            if self._release is not None:
+                self.view.release()
+                self.spans = None
+                release, self._release = self._release, None
+                release()
+
+
+class _IndexedTicket:
+    def __init__(self, pool, job, size, span_view, trace):
+        self._pool, self._job, self._size = pool, job, size
+        self._span_view, self._trace = span_view, trace
+        self._lock = threading.Lock()
+
+    def _take(self):
+        with self._lock:
+            job, self._job = self._job, None
+            return job
+
+    def result(self):
+        job = self._take()
+        if job is None:
+            raise RuntimeError("Indexed read ticket already consumed")
+        pool, size = self._pool, self._size
+        profile = pool._profile
+        view = None
+        accepted = False
+        try:
+            start = perf_counter_ns() if profile else 0
+            (batch, status, buffer, read_ns), a, b, cpu = job.wait()
+            received = perf_counter_ns() if profile else 0
+            if batch is None:
+                if profile:
+                    profile.add(read_index_async_declines=1)
+                return None
+            if status.is_error():
+                raise RuntimeError(status.to_string())
+            plan = batch.plan
+            view = memoryview(buffer).cast("B").toreadonly()
+            if len(view) != size or plan.size != size:
+                raise ValueError("Incomplete asynchronous indexed read")
+            lease = _IndexedLease(view, partial(pool.retire_indexed, size, job))
+            lease.spans = memoryview(plan) if self._span_view else plan.spans
+            lease.copied = plan.copied
+            lease.indexed_count, lease.indexed_pages = batch.count, batch.pages
+            lease.async_times_ns, lease.async_cpu_ns = (a, b), cpu
+            if profile:
+                extra = getattr(plan, "extra_bytes", 0)
+                profile.add(read_native_calls=1, read_native_keys=batch.keys, read_native_ns=read_ns,
+                            read_native_row_batches=1, read_native_row_keys=batch.keys, read_native_row_pages=batch.pages,
+                            read_native_row_intervals=plan.intervals, read_native_row_bytes=size,
+                            read_index_batches=1, read_index_keys=batch.keys, read_index_pages=batch.pages,
+                            read_index_intervals=plan.intervals, read_index_bytes=size,
+                            read_index_unique_bytes=size - extra, read_index_extra_bytes=extra,
+                            read_index_saved_intervals=getattr(plan, "saved_intervals", 0),
+                            read_index_scopes=batch.scopes, read_index_misses=batch.count,
+                            read_index_plan_ns=b - a - read_ns, read_index_native_ns=read_ns,
+                            read_index_result_ns=perf_counter_ns() - received, read_index_fused_calls=1,
+                            read_index_async_calls=1, read_index_async_wait_ns=received - start,
+                            read_index_async_cpu_ns=cpu, read_native_client_calls=1,
+                            read_native_client_ranges=plan.intervals, read_native_client_bytes=size,
+                            **(plan.phase_ns if self._trace else {}))
+            accepted = True
+            return lease
+        except BaseException:
+            if profile:
+                profile.add(read_native_client_failures=1)
+            raise
+        finally:
+            if not accepted:
+                if view is not None:
+                    view.release()
+                pool.retire_indexed(size, job, abandoned=True)
+
+    def close(self):
+        job = self._take()
+        if job is not None:
+            self._pool.retire_indexed(self._size, job, abandoned=True)
+
+    def __del__(self):
+        self.close()
+
+
 class _ReadPool:
     def __init__(self, window, profile, *, shard_bytes=0):
         self.parallel = _NativeReadBatches(shard_bytes) if shard_bytes else None
@@ -1108,6 +1193,59 @@ class _ReadPool:
         self._draining = False
         self._mapping_cache = None
         self.row_domain = None
+        self._lanes = None
+        self._reap_lock = threading.Lock()
+        self._retiring = []
+        owner = os.getenv("DS_NATIVE_READ_OWNER_RETIRE", "1")
+        if owner not in ("0", "1"):
+            raise ValueError("Expected DS_NATIVE_READ_OWNER_RETIRE=0 or 1")
+        self._owner_retire = owner == "1"
+        count = int(os.getenv("DS_NATIVE_READ_ASYNC_THREADS", "0"))
+        if not 0 <= count <= 8:
+            raise ValueError("Expected 0..8 native readers")
+        cpus = os.getenv("DS_NATIVE_READ_ASYNC_CPUS", "") if count else ""
+        self.async_cpus = [int(c) for c in cpus.split(",")] if cpus else [-1] * count
+        if cpus and (len(set(self.async_cpus)) != count or len(self.async_cpus) != count or min(self.async_cpus) < 0):
+            raise ValueError("Expected one distinct CPU per native reader")
+
+    def readers(self, backend):
+        with self._lock:
+            if self._draining:
+                raise BufferError("read session is draining")
+            if self._lanes is None:
+                self._lanes = backend.NewIndexedReaders(self.async_cpus)
+            return self._lanes
+
+    def retire_indexed(self, size, job, abandoned=False):
+        try:
+            job.retire(self._owner_retire)
+        except BaseException:
+            self._drop_plan(size, None, None)
+            raise
+        with self._lock:
+            self._retiring.append((size, job, abandoned))
+            drain = abandoned or len(self._retiring) >= len(self.async_cpus)
+        if drain:
+            self.reap()
+
+    def reap(self):
+        with self._reap_lock:
+            with self._lock:
+                pending, self._retiring = self._retiring, []
+            failure = None
+            for size, job, abandoned in pending:
+                try:
+                    unpin, free = job.drain()
+                    if self._profile:
+                        self._profile.add(read_index_async_retired=int(not abandoned),
+                                          read_index_async_unpin_ns=unpin, read_index_async_free_ns=free,
+                                          read_index_async_owner=int(self._owner_retire and not abandoned))
+                except BaseException as exc:
+                    failure = exc
+                finally:
+                    self._drop_plan(size, None, None)
+            if failure is not None:
+                raise failure
 
     def index_domain(self, backend, *, direct=False):
         with self._lock:
@@ -1129,11 +1267,13 @@ class _ReadPool:
             return self._mapping_cache
 
     def drain(self, release):
+        self.reap()
         with self._lock:
             if self._pending or self._active_plans or self._draining:
                 raise BufferError("read session is busy")
             self._draining = True
         try:
+            self._lanes = None
             if self.parallel is not None:
                 self.parallel.close()
             if self._mapping_cache is not None:
@@ -1146,7 +1286,7 @@ class _ReadPool:
                 self._draining = False
 
     def reserve_plan(self, size):
-        """Row plans are unique and synchronous. No second reader can join their Future."""
+        """Charge each unique plan once, through its final buffer release."""
         with self._lock:
             if self._draining:
                 raise BufferError("read session is draining")
@@ -2920,6 +3060,54 @@ class HiSparseStore:
         domain = self._reads.index_domain(self._native_reader.native_row_backend(),
                                           direct=self.native_read_mode == "client")
         return _RowIndex(self, domain, page_rows)
+
+    @property
+    def async_indexed_rows(self):
+        return bool(self._reads.async_cpus) and self.native_read_mode == "client"
+
+    def drain_indexed_rows(self):
+        if self._reads.async_cpus:
+            self._reads.reap()
+
+    def submit_indexed_rows(self, rows, indexes, source, target, bounds, capacity):
+        """Snapshot int32 pairs. None declines before I/O. Release consumed leases after device drain."""
+        pool = self._reads
+        shape = getattr(rows, "shape", ())
+        if (not pool.async_cpus or pool.row_domain is None or self.native_read_mode != "client"
+                or not self._native_read_trusted or not self.supports_native_index()
+                or len(indexes) != 1 or len(shape) != 2 or shape[1] != 2 or not 1 <= shape[0] <= 10000
+                or len(source[2]) != 1 or int(source[2][0][2]) <= 0):
+            return None
+        backend = self._native_reader.native_row_backend()
+        if not callable(getattr(type(backend), "SubmitIndexedPairs", None)):
+            return None
+        size = int(shape[0]) * int(source[2][0][2])
+        start = perf_counter_ns() if self._profile else 0
+        try:
+            pool.reserve_plan(size)
+        except ReadWindowFull:
+            pool.reap()
+            try:
+                pool.reserve_plan(size)
+            except ReadWindowFull:
+                return None
+        job = None
+        try:
+            layers = [{slot: table._table for slot, table in indexes[0].items()}]
+            lanes = pool.readers(backend)
+            reserved = perf_counter_ns() if self._profile else 0
+            job = backend.SubmitIndexedPairs(lanes, pool.row_domain, rows, layers, source, target,
+                                             bounds, capacity, size)
+            if job is None:
+                return None
+            ticket = _IndexedTicket(pool, job, size, self._span_view, self._plan_trace)
+            if self._profile:
+                self._profile.add(read_index_reserve_ns=reserved - start,
+                                  read_index_async_submit_ns=perf_counter_ns() - reserved)
+            return ticket
+        finally:
+            if job is None:
+                pool._drop_plan(size, None, None)
 
     def acquire_indexed_rows(self, rows, indexes, source, target, bounds, capacity, *, prepare_local=None):
         """Snapshot the selected slices and pin their parents until the consumer drains."""
@@ -4718,6 +4906,16 @@ class _Adoption(_SnapshotReader):
 
     def new_row_index(self, page_rows):
         return self._store.new_row_index(page_rows)
+
+    def submit_indexed_rows(self, *args, **kwargs):
+        return self._store.submit_indexed_rows(*args, **kwargs)
+
+    @property
+    def async_indexed_rows(self):
+        return self._store.async_indexed_rows
+
+    def drain_indexed_rows(self):
+        self._store.drain_indexed_rows()
 
     def acquire_indexed_rows(self, *args, **kwargs):
         return self._store.acquire_indexed_rows(*args, **kwargs)

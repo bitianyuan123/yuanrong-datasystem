@@ -266,6 +266,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                                  && (postBurst == 1 || submitters > 1),
                              K_INVALID, "Native post burst requires parallel submitters and 1..8 chains");
     static const auto pipeline = GetUint32FromEnv("DS_NATIVE_READ_SQ_PIPELINE", 0);
+    static const auto sqRing = GetUint32FromEnv("DS_NATIVE_READ_SQ_RING", 0);
     static const auto crossRail = GetUint32FromEnv("DS_NATIVE_READ_RAIL_PARALLEL", 0);
     CHECK_FAIL_RETURN_STATUS(crossRail <= 1 && (!crossRail || (count > 1 && jetties)), K_INVALID,
                              "Parallel rails require explicit devices and Jetty configuration");
@@ -303,6 +304,8 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     CHECK_FAIL_RETURN_STATUS(scopeEnabled <= 1 && (!scopeEnabled || queueStats), K_INVALID,
                              "READ timing requires DS_NATIVE_READ_QUEUE_STATS=1");
     endpoint.scope = scopeEnabled != 0;
+    endpoint.queueStats = queueStats != 0;
+    CHECK_FAIL_RETURN_STATUS(sqRing <= pipeline, K_INVALID, "READ SQ ring requires independent pipelines");
     CHECK_FAIL_RETURN_STATUS(queueStats <= 1 && (!queueStats || endpoint.trace), K_INVALID,
                              "READ queue statistics require DS_NATIVE_READ_TRACE=1");
     CHECK_FAIL_RETURN_STATUS(pipeline <= 1 && (!pipeline || (minPieces <= urma_read::MAX_WR
@@ -344,6 +347,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     plan.parallelRails = crossRail;
     plan.postBurst = postBurst;
     plan.reapBurst = reapBurst;
+    plan.sqRing = sqRing != 0;
     if (jetties) {
         static urma_read::RailCursor nextQueue;
         plan.Schedule(jetties, chain, boundedDepth, jettyAuto ? pressure.Active() : 1, jettyAuto ? runTarget : 0,
@@ -591,6 +595,18 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                           << " window_ns=" << q.window << " held_wr_ns=" << q.held << " cqe_lo_wr_ns=" << q.low
                           << " cqe_hi_wr_ns=" << q.high << " gap_ns=" << q.gapNs << " max_gap_ns=" << q.maxGap
                           << " gaps=" << q.gaps << " head_ns=" << head << " tail_ns=" << tail;
+                if (q.flight.valid) {
+                    const auto &f = q.flight;
+                    LOG(INFO) << "[URMA_NATIVE_READ_FLIGHT] batch=" << batch << " rail=" << rail << " jetty=" << id
+                              << " ring=" << (independent && plan.sqRing) << " posts=" << q.posts << " wrs=" << q.wrs
+                              << " window_ns=" << q.window << " peak_lo_wr=" << f.lo.peak
+                              << " peak_hi_wr=" << f.hi.peak << " cqe_lo_wr_ns=" << f.lo.area
+                              << " cqe_hi_wr_ns=" << f.hi.area << " empty_lo_ns=" << q.window - f.hi.busy
+                              << " empty_hi_ns=" << q.window - f.lo.busy;
+                } else {
+                    LOG(WARNING) << "[URMA_NATIVE_READ_FLIGHT_INCOMPLETE] batch=" << batch << " rail=" << rail
+                                 << " jetty=" << id;
+                }
             });
             if (scope) {
                 if (scope->Measure(capture)) {

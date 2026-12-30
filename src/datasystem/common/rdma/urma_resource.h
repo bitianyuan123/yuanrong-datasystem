@@ -860,6 +860,7 @@ private:
     uint32_t sendDepth_ = 256;
     uint32_t nativeReadJettys_ = 1;
     std::shared_ptr<urma_read::ReadCredits::Pool> nativeJfcCredits_;
+    std::vector<std::shared_ptr<urma_read::ReadCredits::Pool>> shardCredits_;
     bool packedSecondary_ = false;
     bool isBonding_ = false;
     urma_device_t *device_ = nullptr;

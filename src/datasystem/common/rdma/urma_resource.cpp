@@ -349,7 +349,8 @@ Status UrmaJetty::Create(UrmaResource &resource, JettyType jettyType, std::share
         const auto depth = std::min(jfsConfig.depth, raw->jetty_cfg.jfs_cfg.depth);
         CHECK_FAIL_RETURN_STATUS(depth >= JETTY_SIZE, K_URMA_ERROR, "Provider returned insufficient JFS depth");
         const auto limit = depth * 3 / 4;
-        jetty->nativeReadCredits_.Configure(limit, resource.nativeJfcCredits_);
+        const auto &credits = resource.shardCredits_.empty() ? resource.nativeJfcCredits_ : resource.shardCredits_[shard];
+        jetty->nativeReadCredits_.Configure(limit, credits);
         LOG(INFO) << "[URMA_RAILS] send_jetty=" << jetty->GetJettyId() << " jfs_depth=" << depth
                   << " native_read_limit=" << limit;
     }
@@ -774,6 +775,18 @@ Status UrmaResource::Init(urma_device_t *device, uint32_t eidIndex, bool isBondi
 #endif
         queues.emplace_back(std::move(next));
     }
+    uint32_t shardCredits = 0;
+    CHECK_FAIL_RETURN_STATUS(urma_read::Option(std::getenv("DS_NATIVE_READ_CREDIT_SHARDS"), 1, shardCredits)
+                                 && (!shardCredits || (layout.shards > 1 && nativeJfcCredits_)),
+                             K_INVALID, "Independent READ credits require multiple JFCs");
+    shardCredits_.clear();
+    if (shardCredits) {
+        const auto budget = nativeJfcCredits_->limit;
+        for (size_t i = 0; i < layout.shards; ++i) {
+            shardCredits_.push_back(std::make_shared<urma_read::ReadCredits::Pool>(budget, true));
+        }
+        LOG(INFO) << "[URMA_NATIVE_READ_CREDIT_SHARDS] shards=" << layout.shards << " per_jfc_wr=" << budget;
+    }
     sendJfcs_ = std::move(queues);
     if (FLAGS_urma_event_mode) {
         RETURN_IF_NOT_OK(jfc_->Rearm());
@@ -881,6 +894,7 @@ void UrmaResource::Clear()
     device_ = nullptr;
     isBonding_ = false;
     jettyPriority_ = 0;
+    shardCredits_.clear();
     nativeJfcCredits_.reset();
     sendDepth_ = JETTY_SIZE;
     nativeReadJettys_ = 1;

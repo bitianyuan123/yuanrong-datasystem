@@ -57,6 +57,9 @@ struct NativeReadStats {
     uint64_t issuerLimitSum = 0;
     uint64_t lazyWakeGroups = 0;
     uint64_t lazyWaits = 0;
+    uint64_t sqRingBatches = 0;
+    uint64_t sqRingPosts = 0;
+    uint64_t sqRingRefills = 0;
     uint64_t burstBatches = 0;
     uint64_t burstReaps = 0;
     uint64_t metricBatchCalls = 0;
@@ -242,6 +245,7 @@ struct Endpoint {
     bool lazyWake = false;
     bool wrTemplate = false;
     bool scope = false;
+    bool queueStats = false;
 };
 
 struct Piece {
@@ -422,10 +426,11 @@ public:
     };
 
     struct Pool {
-        explicit Pool(size_t capacity) : limit(capacity) {}
+        explicit Pool(size_t capacity, bool separate = false) : limit(capacity), sharded(separate) {}
         std::mutex mutex;
         std::condition_variable cv;
         const size_t limit;
+        const bool sharded;
         size_t used = 0;
         size_t waiters = 0;
         uint64_t epoch = 1;
@@ -459,6 +464,9 @@ public:
             return n;
         }
         auto &pool = queues[0]->Shared();
+        if (pool.sharded) {
+            return TryTakeSharded(queues, n, window, count, epoch, granted);
+        }
         std::lock_guard<std::mutex> lock(pool.mutex);
         size_t selected = n;
         size_t waiting = n;
@@ -501,11 +509,14 @@ public:
         auto &pool = Shared();
         std::unique_lock<std::mutex> lock(pool.mutex);
         ++pool.waiters;
-        bool ok = ms > 0 && pool.cv.wait_for(lock, std::chrono::milliseconds(ms), [&] {
+        // A release on another independent CQ does not signal this condition variable.
+        const bool rescan = pool.sharded && epoch && ms > 0;
+        const auto duration = rescan ? std::chrono::microseconds(64) : std::chrono::milliseconds(ms);
+        bool ok = ms > 0 && pool.cv.wait_for(lock, duration, [&] {
             return closed_ || Fits(pool, count, wrLimit) || (epoch && pool.epoch != epoch);
         });
         --pool.waiters;
-        return ok;
+        return ok || rescan;
     }
 
     void Close()
@@ -541,6 +552,37 @@ public:
     }
 
 private:
+    // Probe the assigned SQ first. Never nest locks across independent JFCs.
+    static size_t TryTakeSharded(const Queues &queues, size_t n, Window window, size_t count, uint64_t &epoch,
+                                 uint32_t *granted)
+    {
+        size_t waiting = n;
+        const auto width = window.strict ? window.width : n;
+        for (size_t i = 0; i < width; ++i) {
+            const auto offset = i < window.width ? (window.first + i) % window.width : i;
+            const auto slot = (window.base + offset) % n;
+            auto *q = queues[slot];
+            if (!q || !q->Shared().sharded) {
+                return n;
+            }
+            auto &pool = q->Shared();
+            std::lock_guard<std::mutex> lock(pool.mutex);
+            if (q->closed_) {
+                continue;
+            }
+            if (q->Fits(pool, count, window.wrLimit)) {
+                q->Charge(pool, count, granted);
+                epoch = 0;
+                return slot;
+            }
+            if (waiting == n) {
+                waiting = slot;
+                epoch = pool.epoch;
+            }
+        }
+        return waiting;
+    }
+
     Pool &Shared() { return shared_ ? *shared_ : local_; }
     bool Fits(const Pool &pool, size_t count, size_t wrLimit) const
     {
@@ -734,6 +776,7 @@ struct Plan {
     bool parallelRails = false;
     size_t postBurst = 1;
     size_t reapBurst = 1;
+    bool sqRing = false;
     size_t laneBase = 0;
     uint32_t sqWrLimit = 0;
     std::array<size_t, MAX_PACKED_RAILS> lanes{};
@@ -970,7 +1013,7 @@ bool Build(const std::vector<Span> &spans, uint64_t destination, uint64_t capaci
                 return true;
             }
             // A mixed-length batch can have the same total as uniform rows. Rebuild before any post.
-            plan = Plan{};
+            plan = Plan();
         }
     }
     const auto &peer = spans.front().remote.request_address();
@@ -1121,11 +1164,12 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
     std::array<size_t, MAX_PACKED_RAILS> active{};
     size_t first = 0;
     size_t size = 0;
+    const auto wrap = [&](size_t n) { return n < capacity ? n : n - capacity; };
     auto drain = [&](bool onlyReady = false) {
         if (ready && !ready(pending[order[first]].work)) {
             bool found = false;
             for (size_t i = 1; i < size; ++i) {
-                auto &candidate = order[(first + i) % capacity];
+                auto &candidate = order[wrap(first + i)];
                 if (ready(pending[candidate].work)) {
                     std::swap(order[first], candidate);
                     found = true;
@@ -1142,17 +1186,17 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         if (result.IsOk() && rc.IsError()) {
             result = rc;
         }
-        if (plan.jettyLimit) {
+        if (plan.jettyLimit && !slice) {
             queues[item.rail].Remove(item.work.jettyId);
         }
         outstanding -= item.work.count;
         --active[item.rail];
         --size;
-        first = (first + 1) % capacity;
+        first = wrap(first + 1);
         return true;
     };
     auto track = [&](size_t rail, const Submitted &out, size_t pos) {
-        if (plan.jettyLimit) {
+        if (plan.jettyLimit && !slice) {
             queues[rail].Add(out.jettyId);
             stats.peakJetties = std::max<uint32_t>(stats.peakJetties, queues[rail].size);
         }
@@ -1196,6 +1240,46 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         }
         return out;
     };
+    // This poster owns one immutable slice. Refill the freed slot before reaping another ready chain.
+    if (slice && plan.sqRing) {
+        const auto rail = slice->rail;
+        const auto width = widths[rail];
+        size_t cursor = 0;
+        bool refillSlot = false;
+        while (cursor < slice->count && result.IsOk() && !slice->cancel->load(std::memory_order_relaxed)) {
+            if (size == capacity) {
+                drain();
+                refillSlot = true;
+                continue;
+            }
+            const auto count = std::min(width, slice->count - cursor);
+            auto &out = prepare(rail, wrap(first + size), cursor, size != 0);
+            auto rc = post(rail, slice->first + cursor, count, out);
+            if (out.blockedCredits && !out.count) {
+                ++stats.creditStalls;
+                if (size) {
+                    drain();
+                    refillSlot = true;
+                }
+                continue;
+            }
+            result = rc;
+            if (out.count) {
+                track(rail, out, cursor);
+                stats.sqRingBatches = 1;
+                ++stats.sqRingPosts;
+                stats.sqRingRefills += refillSlot;
+                refillSlot = false;
+            }
+            cursor += count;
+        }
+        while (size) {
+            drain();
+        }
+        stats.selectedDepth = depth;
+        stats.drained = stats.completed == stats.wrs;
+        return result;
+    }
     std::array<size_t, MAX_PACKED_RAILS> next{};
     size_t cursor = 0;
     const size_t burst = std::clamp(plan.postBurst, size_t{ 1 }, MAX_POST_BURST);

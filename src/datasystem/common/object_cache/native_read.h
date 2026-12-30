@@ -231,6 +231,9 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
     reply.set_issuer_limit_sum(stats.issuerLimitSum);
     reply.set_lazy_wake_groups(stats.lazyWakeGroups);
     reply.set_lazy_waits(stats.lazyWaits);
+    reply.set_sq_ring_batches(stats.sqRingBatches);
+    reply.set_sq_ring_posts(stats.sqRingPosts);
+    reply.set_sq_ring_refills(stats.sqRingRefills);
     reply.set_burst_batches(stats.burstBatches);
     reply.set_burst_reaps(stats.burstReaps);
     reply.set_metric_batch_calls(stats.metricBatchCalls);
@@ -330,6 +333,9 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
     total.set_issuer_limit_sum(total.issuer_limit_sum() + part.issuer_limit_sum());
     total.set_lazy_wake_groups(total.lazy_wake_groups() + part.lazy_wake_groups());
     total.set_lazy_waits(total.lazy_waits() + part.lazy_waits());
+    total.set_sq_ring_batches(total.sq_ring_batches() + part.sq_ring_batches());
+    total.set_sq_ring_posts(total.sq_ring_posts() + part.sq_ring_posts());
+    total.set_sq_ring_refills(total.sq_ring_refills() + part.sq_ring_refills());
     total.set_burst_batches(total.burst_batches() + part.burst_batches());
     total.set_burst_reaps(total.burst_reaps() + part.burst_reaps());
     total.set_metric_batch_calls(total.metric_batch_calls() + part.metric_batch_calls());
@@ -674,6 +680,11 @@ struct Session {
         if (stats.lazy_wake_groups()) {
             counters["lazy_wake_groups"] += stats.lazy_wake_groups();
             counters["lazy_waits"] += stats.lazy_waits();
+        }
+        if (stats.sq_ring_batches()) {
+            counters["sq_ring_batches"] += stats.sq_ring_batches();
+            counters["sq_ring_posts"] += stats.sq_ring_posts();
+            counters["sq_ring_refills"] += stats.sq_ring_refills();
         }
         if (stats.burst_batches()) {
             counters["burst_batches"] += stats.burst_batches();

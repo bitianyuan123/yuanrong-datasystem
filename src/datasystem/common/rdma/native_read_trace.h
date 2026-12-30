@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <time.h>
+#include <utility>
 #include <vector>
 
 #include "datasystem/common/rdma/native_read_routes.h"
@@ -68,10 +69,20 @@ struct ChainScope {
     bool waitCalled = false;
 };
 
+struct CqeGroup {
+    uint64_t observed;
+    uint32_t wrs;
+};
+
 // The one poller for this chain's send JFC writes completion fields before publishing the final event.
 // The posting thread reads them only after a successful drain of every WR in this chain.
 struct ChainTrace {
-    explicit ChainTrace(size_t count) : pending(count) {}
+    explicit ChainTrace(size_t count, bool queueStats = false) : pending(count)
+    {
+        if (queueStats) {
+            groups.reserve(count);
+        }
+    }
 
     void Complete(size_t index, const PollTiming &timing)
     {
@@ -88,6 +99,13 @@ struct ChainTrace {
         seen |= fresh;
         const auto n = __builtin_popcount(fresh);
         pending -= n;
+        if (groups.capacity()) {
+            if (!groups.empty() && groups.back().observed == timing.end) {
+                groups.back().wrs += n;
+            } else {
+                groups.push_back({ timing.end, static_cast<uint32_t>(n) });
+            }
+        }
         if (!firstCqe) {
             firstCqe = timing.end;
         }
@@ -101,6 +119,7 @@ struct ChainTrace {
     }
 
     std::array<uint32_t, MAX_CHAIN_PARTS> completed{};
+    std::vector<CqeGroup> groups;
     uint64_t pending;
     PollTiming poll;
     ChainScope scope;
@@ -158,9 +177,78 @@ struct QueueSample {
     uint32_t jetty, rail, wrs;
     uint32_t shard = 0;
     ChainScope scope{};
+    std::vector<CqeGroup> groups{};
+};
+
+// Bound the time from doorbell to CQ observation. The lower bound excludes CQEs already seen at post return.
+struct QueueFlight {
+    struct Bound {
+        uint64_t peak = 0;
+        uint64_t busy = 0;
+        uint64_t area = 0;
+
+        void Add(uint64_t live, uint64_t span)
+        {
+            if (live && span) {
+                peak = std::max(peak, live);
+                busy += span;
+                area += live * span;
+            }
+        }
+    };
+    Bound lo, hi;
+    bool valid = false;
+
+    void Measure(const QueueSample *first, size_t n)
+    {
+        struct Edge {
+            uint64_t at;
+            int64_t lower;
+            int64_t upper;
+        };
+        std::vector<Edge> edges;
+        edges.reserve(n * 3);
+        for (size_t i = 0; i < n; ++i) {
+            const auto &s = first[i];
+            int64_t total = 0, late = 0;
+            for (const auto &group : s.groups) {
+                if (group.observed < s.begin || group.observed > s.poll) {
+                    return;
+                }
+                const int64_t count = group.wrs;
+                const auto after = group.observed > s.end ? count : 0;
+                total += count;
+                late += after;
+                edges.push_back({ group.observed, -after, -count });
+            }
+            if (total != s.wrs) {
+                return;
+            }
+            edges.push_back({ s.begin, 0, total });
+            edges.push_back({ s.end, late, 0 });
+        }
+        std::sort(edges.begin(), edges.end(), [](const Edge &a, const Edge &b) { return a.at < b.at; });
+        uint64_t previous = 0;
+        int64_t low = 0, high = 0;
+        for (const auto &edge : edges) {
+            const auto dt = edge.at - previous;
+            if (dt) {
+                if (low < 0 || high < low) {
+                    return;
+                }
+                lo.Add(low, dt);
+                hi.Add(high, dt);
+            }
+            low += edge.lower;
+            high += edge.upper;
+            previous = edge.at;
+        }
+        valid = !low && !high;
+    }
 };
 
 struct QueueSummary {
+    QueueFlight flight;
     uint32_t shard = 0;
     uint64_t posts = 0, wrs = 0, held = 0, low = 0, high = 0;
     uint64_t gaps = 0, gapNs = 0, maxGap = 0, first = 0, last = 0, window = 0;
@@ -187,7 +275,7 @@ struct QueueSummary {
 struct QueueCapture {
     std::vector<QueueSample> samples;
 
-    void Record(const ChainTrace &c, uint64_t returned, uint32_t rail, uint32_t id, uint32_t count)
+    void Record(ChainTrace &c, uint64_t returned, uint32_t rail, uint32_t id, uint32_t count)
     {
         if (c.pending || !c.postBegin || c.postBegin > c.postEnd || c.postEnd > returned ||
             c.firstCqe < c.postBegin || c.firstCqe > c.poll.end || c.poll.end > returned) {
@@ -197,7 +285,7 @@ struct QueueCapture {
         const auto upper = c.pollDelta + (c.firstCqe - c.postBegin) * count;
         const auto cost = (c.postEnd - c.postBegin) * count;
         samples.push_back({ c.postBegin, c.postEnd, c.poll.end, returned, upper - std::min(upper, cost), upper,
-                            id, rail, count, c.shard, c.scope });
+                            id, rail, count, c.shard, c.scope, std::move(c.groups) });
     }
 
     template <class Report>
@@ -224,6 +312,11 @@ struct QueueCapture {
             do {
                 totals.Add(samples[i++]);
             } while (i < samples.size() && samples[i].rail == head.rail && samples[i].jetty == head.jetty);
+            totals.flight.Measure(&head, totals.posts);
+            if (totals.flight.valid) {
+                totals.low = totals.flight.lo.area;
+                totals.high = totals.flight.hi.area;
+            }
             report(head.rail, head.jetty, totals, totals.first - start, end - totals.last);
         }
     }

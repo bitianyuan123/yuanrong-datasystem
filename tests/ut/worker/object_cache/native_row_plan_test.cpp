@@ -194,6 +194,185 @@ TEST(NativeRowIndex, ParallelSnapshotPinsEachGrantAndRejectsRevocation)
     }
 }
 
+TEST(NativeRowIndex, SplitChunksPreserveMisalignedExtentsMasksAndPrivateTails)
+{
+    const auto domain = std::make_shared<Domain>(true, nullptr, true, true, false);
+    const auto scope = std::make_shared<Scope>(domain);
+    const auto page = interleaved.bytes;
+    const auto a = std::make_shared<Grant>(scope, "a", 64 * page, page);
+    const auto b = std::make_shared<Grant>(scope, "b", 64 * page, page);
+    auto table = std::make_shared<Table>(domain, 64);
+    for (size_t p = 128; p > 0; --p) {
+        table->Set(p, p <= 64 ? a : b, (p - 1) % 64 * page, UINT64_MAX);
+    }
+    auto stats = table->StorageStats();
+    EXPECT_EQ(stats.at("chunks"), 3U);
+    EXPECT_EQ(stats.at("two_run_chunks"), 1U);
+    EXPECT_EQ(stats.at("dense_chunks"), 0U);
+    const Tables layers{ { { 0, table } } };
+    const auto rows = Select({ { 0, 64 * 64, 0 }, { 0, 65 * 64, 1 }, { 0, 66 * 64 + 7, 2 } }, 64, 3);
+    auto read = [&] { return Lookup(domain, *rows, layers, interleaved, linear, { 3 * linear.bytes }); };
+    auto old = read();
+    ASSERT_TRUE(old);
+    EXPECT_EQ(old->plan->ranges.front().offset, 63 * page);
+    EXPECT_EQ(old->plan->ranges.back().offset, page + 7 * linear.bytes);
+    table->Set(64, nullptr, 0, 1);
+    auto tail = read();
+    ASSERT_TRUE(tail);
+    EXPECT_EQ(tail->tails.size(), 1U);
+    EXPECT_EQ(table->StorageStats().at("dense_chunks"), 0U);
+    table->Set(66, a, 0, 1);
+    EXPECT_EQ(table->StorageStats().at("dense_chunks"), 1U);
+    EXPECT_FALSE(read());
+    table->Set(66, a, 0, 255);
+    auto fresh = read();
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(fresh->plan->Key(0), "b");
+    EXPECT_EQ(fresh->plan->Key(1), "a");
+    EXPECT_EQ(old->plan->Key(0), "a");
+    table->Erase(65);
+    EXPECT_FALSE(read());
+    for (size_t i = 64; i < 127; ++i) {
+        table->Erase(i);
+    }
+    EXPECT_EQ(table->StorageStats().at("dense_chunks"), 0U);
+    uint64_t offset = 0;
+    const auto *last = table->FindLocked(127, offset);
+    ASSERT_TRUE(last);
+    EXPECT_EQ(last->grant, b);
+    EXPECT_EQ(offset, 62 * page);
+    b->Revoke(page);
+    EXPECT_FALSE(b->Retire());
+    table->Clear();
+    EXPECT_FALSE(scope->Close());
+    old.reset();
+    tail.reset();
+    fresh.reset();
+    EXPECT_TRUE(b->Retire());
+    EXPECT_TRUE(scope->Close());
+}
+
+TEST(NativeRowIndex, CompactDirectoryCoversWideBatchesAndBoundsSparseIds)
+{
+    const auto domain = std::make_shared<Domain>(true, nullptr, true, false, false, true);
+    const auto scope = std::make_shared<Scope>(domain);
+    const auto grant = std::make_shared<Grant>(scope, "g", 64, 64);
+    Table table(domain, 64);
+    constexpr size_t count = 8200;
+    for (size_t i = 0; i < count; ++i) {
+        table.Set(i * 64, grant, 0, 1);
+    }
+    table.Set(UINT64_MAX, grant, 0, 2);
+    const auto stats = table.StorageStats();
+    EXPECT_EQ(stats.at("direct_chunks"), count);
+    EXPECT_EQ(stats.at("direct_slots"), count);
+    EXPECT_EQ(stats.at("chunks"), count + 1);
+    EXPECT_EQ(stats.at("dense_chunks"), 0U);
+    table.Erase(8192 * 64);
+    EXPECT_EQ(table.StorageStats().at("direct_chunks"), count - 1);
+    uint64_t offset = 0;
+    EXPECT_EQ(table.FindLocked(8192 * 64, offset), nullptr);
+    const auto *far = table.FindLocked(UINT64_MAX, offset);
+    ASSERT_NE(far, nullptr);
+    EXPECT_EQ(far->mask, 2U);
+    EXPECT_EQ(offset, 0U);
+    table.Clear();
+    EXPECT_EQ(table.StorageBytes(), 0U);
+}
+
+TEST(NativeRowIndex, RevisionDetectsChangesBetweenSubmissionAndPinnedLookupIncludingABA)
+{
+    auto domain = std::make_shared<Domain>(true);
+    auto scope = std::make_shared<Scope>(domain);
+    auto grant = std::make_shared<Grant>(scope, "page", 2 * c4.bytes, c4.bytes);
+    auto table = std::make_shared<Table>(domain, 64);
+    const auto initial = table->Revision();
+    table->Set(0, grant, 0, 1);
+    auto submitted = table->Revision();
+    EXPECT_GT(submitted, initial);
+    table->Erase(42);
+    EXPECT_EQ(table->Revision(), submitted);
+    const auto rows = Select({ { 0, 0, 0 } }, 64, 1);
+    auto read = [&] { return Lookup(domain, *rows, { { { 0, table } } }, c4, linear, { linear.bytes }); };
+    auto old = read();
+    ASSERT_TRUE(old);
+    std::thread writer([&] {
+        table->Set(0, grant, c4.bytes, 1);
+        table->Set(0, grant, 0, 1);
+    });
+    writer.join();
+    ASSERT_TRUE(read());
+    EXPECT_GT(table->Revision(), submitted);
+    submitted = table->Revision();
+    table->Erase(0);
+    EXPECT_GT(table->Revision(), submitted);
+    EXPECT_FALSE(read());
+    table->Set(0, grant, 0, 1);
+    submitted = table->Revision();
+    table->Clear();
+    EXPECT_GT(table->Revision(), submitted);
+    EXPECT_FALSE(grant->Retire());
+    old->Release();
+    EXPECT_TRUE(grant->Retire());
+}
+
+TEST(NativeRowIndex, SharedSnapshotPinsDistinctScopesAndReleasesOnceAcrossThreads)
+{
+    const auto domain = std::make_shared<Domain>(true, nullptr, true, true, true);
+    const auto first = std::make_shared<Scope>(domain);
+    const auto second = std::make_shared<Scope>(domain);
+    const auto page = interleaved.bytes;
+    const auto a = std::make_shared<Grant>(first, "a", page, page);
+    const auto b = std::make_shared<Grant>(second, "b", page, page);
+    const auto c = std::make_shared<Grant>(first, "c", page, page);
+    auto table = std::make_shared<Table>(domain, 64);
+    table->Set(0, a, 0, 1);
+    table->Set(1, b, 0, 1);
+    table->Set(2, c, 0, 1);
+    const Tables layers{ { { 0, table } } };
+    const auto rows = Select({ { 0, 0, 0 }, { 0, 64, 1 }, { 0, 128, 2 } }, 64, 3);
+    auto read = [&] { return Lookup(domain, *rows, layers, interleaved, linear, { 3 * linear.bytes }); };
+    auto old = read();
+    auto other = read();
+    ASSERT_TRUE(old && other);
+    EXPECT_EQ(old->scopes, 2U);
+    EXPECT_EQ(first->active, 2U);
+    EXPECT_EQ(second->active, 2U);
+    EXPECT_EQ(a->active, 2U);
+    std::atomic<size_t> invalid{ 0 };
+    auto reader = [&] {
+        for (int i = 0; i < 100; ++i) {
+            auto lease = read();
+            if (!lease || lease->scopes != 2 || lease->grants.size() < 2 || !ValidReadPlan(*lease->plan)) {
+                ++invalid;
+            }
+        }
+    };
+    std::thread one(reader);
+    std::thread two(reader);
+    for (int i = 0; i < 100; ++i) {
+        table->Set(2, i % 2 ? c : a, 0, 1);
+    }
+    one.join();
+    two.join();
+    EXPECT_EQ(invalid.load(), 0U);
+    c->Revoke(0);
+    EXPECT_FALSE(read());
+    EXPECT_FALSE(c->Retire());
+    EXPECT_FALSE(first->Close());
+    std::thread release([&] { old->Release(); });
+    old->Release();
+    release.join();
+    EXPECT_EQ(first->active, 1U);
+    EXPECT_EQ(second->active, 1U);
+    EXPECT_EQ(c->active, 1U);
+    std::thread finalizer([&] { other.reset(); });
+    finalizer.join();
+    EXPECT_TRUE(c->Retire());
+    EXPECT_TRUE(first->Close());
+    EXPECT_TRUE(second->Close());
+}
+
 TEST(NativeRowIndex, DenseChunkAndOrdinalHintsSurviveReorderEraseAndSparseReuse)
 {
     auto domain = std::make_shared<Domain>(true);

@@ -300,6 +300,9 @@ message NativeReadReplyPb {
   uint32 issuer_wr_budget = 103;
   uint32 issuer_submitters = 104;
   uint32 issuer_rail_parallel = 105;
+  uint64 sq_ring_batches = 106;
+  uint64 sq_ring_posts = 107;
+  uint64 sq_ring_refills = 108;
 }
 
 message GetReqPb {

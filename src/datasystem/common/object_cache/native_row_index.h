@@ -17,9 +17,11 @@
 #ifndef DATASYSTEM_NATIVE_ROW_INDEX_H
 #define DATASYSTEM_NATIVE_ROW_INDEX_H
 
+#include <atomic>
 #include <bitset>
 #include <functional>
 #include <mutex>
+#include <shared_mutex>
 #include <string_view>
 #include <unordered_set>
 
@@ -54,14 +56,48 @@ inline size_t PlannerThreads()
 using RowJobs = bool (*)(size_t, const std::function<void(size_t)> &);
 
 struct Domain {
-    explicit Domain(bool client = false, RowJobs run = nullptr) : clientIndex(client), runJobs(run) {}
+    static bool Enabled(const char *name, bool fallback = false)
+    {
+        const auto *value = std::getenv(name);
+        return value ? std::string_view(value) == "1" : fallback;
+    }
+
+    explicit Domain(bool client = false, RowJobs run = nullptr,
+                    bool compact = Enabled("DS_NATIVE_READ_COMPACT_CHUNKS"),
+                    bool batch = Enabled("DS_NATIVE_READ_BATCH_SCOPE"),
+                    bool shared = Enabled("DS_NATIVE_READ_SHARED_SNAPSHOT"),
+                    std::optional<bool> wide = std::nullopt)
+        : clientIndex(client), runJobs(run), compactChunks(client && compact), batchScope(client && batch),
+          sharedSnapshot(client && shared),
+          wideDirectory(client && wide.value_or(Enabled("DS_NATIVE_READ_WIDE_DIRECTORY", compact)))
+    {
+    }
     const bool clientIndex;
     const RowJobs runJobs;
+    const bool compactChunks;
+    const bool batchScope;
+    const bool sharedSnapshot;
+    const bool wideDirectory;
     size_t Jobs(size_t count) const
     {
         return runJobs && count >= 2048 ? std::min(PlannerThreads(), count / 1024) : 1;
     }
 
+    // Writers take the table gate before the pin mutex. Release needs only the pin mutex.
+    struct Update {
+        explicit Update(Domain &d) : gate(d.tableGate, std::defer_lock), pins(d.mutex, std::defer_lock)
+        {
+            if (d.sharedSnapshot) {
+                gate.lock();
+            }
+            pins.lock();
+        }
+
+        std::unique_lock<std::shared_mutex> gate;
+        std::unique_lock<std::mutex> pins;
+    };
+
+    std::shared_mutex tableGate;
     std::mutex mutex;
 };
 
@@ -70,7 +106,7 @@ struct Scope {
 
     bool Close()
     {
-        std::lock_guard<std::mutex> lock(domain->mutex);
+        Domain::Update lock(*domain);
         if (active) {
             return false;
         }
@@ -80,6 +116,7 @@ struct Scope {
 
     const std::shared_ptr<Domain> domain;
     size_t active = 0;
+    uint16_t lastOrdinal = 0;
     bool closed = false;
 };
 
@@ -102,13 +139,13 @@ struct Grant : ParentName {
 
     void Revoke(uint64_t offset)
     {
-        std::lock_guard<std::mutex> lock(scope->domain->mutex);
+        Domain::Update lock(*scope->domain);
         live.reset(Slot(offset));
     }
 
     bool Retire()
     {
-        std::lock_guard<std::mutex> lock(scope->domain->mutex);
+        Domain::Update lock(*scope->domain);
         if (active) {
             return false;
         }
@@ -143,9 +180,14 @@ public:
     Table(const Table &) = delete;
     Table &operator=(const Table &) = delete;
 
+    uint64_t Revision() const noexcept
+    {
+        return revision_.load(std::memory_order_acquire);
+    }
+
     void Set(uint64_t page, const std::shared_ptr<Grant> &grant, uint64_t offset, uint64_t mask)
     {
-        std::lock_guard<std::mutex> lock(domain->mutex);
+        Domain::Update lock(*domain);
         if (!mask || (pageRows < 64 && (mask >> pageRows)) || (!grant && offset)) {
             throw std::invalid_argument("Invalid native page entry");
         }
@@ -157,8 +199,9 @@ public:
         }
         const auto id = page / WIDTH;
         auto &chunk = chunks_[id];
-        chunk.Put(page % WIDTH, { grant, offset, mask });
-        if (domain->clientIndex && id < MAX_DIRECT && id <= 2 * chunks_.size()) {
+        chunk.Put(page % WIDTH, { grant, offset, mask }, domain->compactChunks);
+        PublishRevision();
+        if (domain->clientIndex && id < DirectLimit() && id <= 2 * chunks_.size()) {
             if (id >= direct_.size()) {
                 direct_.resize(id + 1);
             }
@@ -168,22 +211,28 @@ public:
 
     void Erase(uint64_t page)
     {
-        std::lock_guard<std::mutex> lock(domain->mutex);
+        Domain::Update lock(*domain);
         auto it = chunks_.find(page / WIDTH);
-        if (it != chunks_.end() && it->second.Erase(page % WIDTH)) {
+        const auto slot = page % WIDTH;
+        if (it == chunks_.end() || !(it->second.present & (uint64_t{ 1 } << slot))) {
+            return;
+        }
+        if (it->second.Erase(slot)) {
             if (it->first < direct_.size()) {
                 direct_[it->first] = nullptr;
             }
             chunks_.erase(it);
         }
+        PublishRevision();
     }
 
     void Clear()
     {
         decltype(chunks_) old;
-        std::lock_guard<std::mutex> lock(domain->mutex);
+        Domain::Update lock(*domain);
         old.swap(chunks_);
         decltype(direct_){}.swap(direct_);
+        PublishRevision();
     }
 
     const Entry *FindLocked(uint64_t page, uint64_t &offset) const
@@ -198,74 +247,121 @@ public:
             }
             found = &it->second;
         }
-        const auto &chunk = *found;
-        if (!(chunk.present & (uint64_t{ 1 } << slot))) {
-            return nullptr;
-        }
-        if (chunk.dense) {
-            const auto &entry = (*chunk.dense)[slot];
-            offset = entry.offset;
-            return &entry;
-        }
-        offset = chunk.Offset(slot);
-        return &chunk.base;
+        return found->Find(slot, offset);
+    }
+
+    size_t DirectLimit() const
+    {
+        return domain->wideDirectory ? MAX_WIDE_DIRECT : MAX_DIRECT;
     }
 
     size_t StorageBytes() const
     {
-        std::lock_guard<std::mutex> lock(domain->mutex);
-        size_t bytes = direct_.capacity() * sizeof(const Chunk *);
-        for (const auto &[id, chunk] : chunks_) {
-            bytes += sizeof(Chunk) + (chunk.dense ? sizeof(*chunk.dense) : 0);
-        }
-        return bytes;
+        return Measure().bytes;
+    }
+
+    std::unordered_map<std::string, uint64_t> StorageStats() const
+    {
+        const auto stats = Measure();
+        return { { "storage_bytes", stats.bytes }, { "chunks", stats.chunks }, { "dense_chunks", stats.dense },
+                 { "two_run_chunks", stats.split }, { "direct_chunks", stats.direct }, { "direct_slots", stats.slots },
+                 { "compact_chunks", domain->compactChunks }, { "batch_scope", domain->batchScope },
+                 { "shared_snapshot", domain->sharedSnapshot }, { "wide_directory", domain->wideDirectory },
+                 { "direct_limit", domain->clientIndex ? DirectLimit() : 0 } };
     }
 
     const std::shared_ptr<Domain> domain;
     const uint64_t pageRows;
 
 private:
+    void PublishRevision()
+    {
+        // Domain::Update serializes writers. A queued reader only needs a change detector.
+        revision_.store(revision_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    }
+
     static constexpr size_t WIDTH = 64;
     struct Chunk {
-        // A sequential extent needs one base and a presence bitmap. Only scattered chunks expand.
         Entry base;
-        uint64_t anchor = 0;
         uint64_t present = 0;
+        uint64_t second = 0;
+        Entry alternate;
         std::unique_ptr<std::array<Entry, WIDTH>> dense;
 
-        uint64_t Offset(uint64_t slot) const
+        static uint64_t Delta(const Entry &entry, uint64_t slot)
         {
-            return base.grant ? base.offset + (slot - anchor) * base.grant->pageBytes : 0;
+            return entry.grant ? slot * entry.grant->pageBytes : 0;
         }
 
-        Entry Get(uint64_t slot) const
-        {
-            if (!(present & (uint64_t{ 1 } << slot))) {
-                return {};
-            }
-            return dense ? (*dense)[slot] : Entry{ base.grant, Offset(slot), base.mask };
-        }
-
-        void Put(uint64_t slot, const Entry &entry)
+        const Entry *Find(uint64_t slot, uint64_t &offset) const
         {
             const auto bit = uint64_t{ 1 } << slot;
-            if (!(present & ~bit)) {
-                base = entry;
-                anchor = slot;
-                dense.reset();
-            } else if (!dense && (base.grant != entry.grant || base.mask != entry.mask
-                                  || Offset(slot) != entry.offset)) {
-                auto expanded = std::make_unique<std::array<Entry, WIDTH>>();
-                for (size_t i = 0; i < WIDTH; ++i) {
-                    (*expanded)[i] = Get(i);
-                }
-                dense = std::move(expanded);
-                base = {};
+            if (!(present & bit)) {
+                return nullptr;
             }
             if (dense) {
-                (*dense)[slot] = entry;
+                const auto &entry = (*dense)[slot];
+                offset = entry.offset;
+                return &entry;
+            }
+            const auto &run = second & bit ? alternate : base;
+            offset = run.offset + Delta(run, slot);
+            return &run;
+        }
+
+        bool PutRun(uint64_t slot, const Entry &entry, bool compact)
+        {
+            const auto bit = uint64_t{ 1 } << slot;
+            // Unsigned bias is relative to slot zero, even when an extent begins partway through a chunk.
+            const uint64_t bias = entry.offset - Delta(entry, slot);
+            const auto fits = [&](const Entry &run) {
+                return run.grant == entry.grant && run.mask == entry.mask && run.offset == bias;
+            };
+            const auto primary = present & ~second & ~bit;
+            const auto other = second & ~bit;
+            if (fits(base) || (!primary && !(other && fits(alternate)))) {
+                if (!primary) {
+                    base = { entry.grant, bias, entry.mask };
+                }
+                if (!other) {
+                    alternate = {};
+                }
+                second = other;
+            } else if (compact && (!other || fits(alternate))) {
+                if (!other) {
+                    alternate = { entry.grant, bias, entry.mask };
+                }
+                if (!primary) {
+                    base = {};
+                }
+                second = other | bit;
+            } else {
+                return false;
             }
             present |= bit;
+            return true;
+        }
+
+        void Put(uint64_t slot, const Entry &entry, bool compact)
+        {
+            if (!dense) {
+                if (PutRun(slot, entry, compact)) {
+                    return;
+                }
+                auto expanded = std::make_unique<std::array<Entry, WIDTH>>();
+                for (size_t i = 0; i < WIDTH; ++i) {
+                    uint64_t offset = 0;
+                    if (const auto *prior = Find(i, offset)) {
+                        (*expanded)[i] = { prior->grant, offset, prior->mask };
+                    }
+                }
+                dense = std::move(expanded);
+                second = 0;
+                base = {};
+                alternate = {};
+            }
+            (*dense)[slot] = entry;
+            present |= uint64_t{ 1 } << slot;
         }
 
         bool Erase(uint64_t slot)
@@ -273,11 +369,55 @@ private:
             present &= ~(uint64_t{ 1 } << slot);
             if (dense) {
                 (*dense)[slot] = {};
+                if (present && !(present & (present - 1))) {
+                    const auto last = static_cast<size_t>(__builtin_ctzll(present));
+                    base = std::move((*dense)[last]);
+                    base.offset -= Delta(base, last);
+                    dense.reset();
+                }
+            } else {
+                second &= present;
+                if (!second) {
+                    alternate = {};
+                }
+                if (second == present) {
+                    base = std::move(alternate);
+                    alternate = {};
+                    second = 0;
+                }
             }
             return !present;
         }
     };
+
+    struct Storage {
+        size_t bytes = 0;
+        size_t chunks = 0;
+        size_t dense = 0;
+        size_t split = 0;
+        size_t direct = 0;
+        size_t slots = 0;
+    };
+
+    Storage Measure() const
+    {
+        std::lock_guard<std::mutex> lock(domain->mutex);
+        Storage result;
+        result.chunks = chunks_.size();
+        result.slots = direct_.size();
+        result.bytes = direct_.capacity() * sizeof(const Chunk *);
+        for (const auto &[id, chunk] : chunks_) {
+            result.bytes += sizeof(Chunk) + (chunk.dense ? sizeof(*chunk.dense) : 0);
+            result.dense += bool(chunk.dense);
+            result.split += chunk.second && chunk.second != chunk.present;
+            result.direct += id < direct_.size() && direct_[id] == &chunk;
+        }
+        return result;
+    }
+
     static constexpr size_t MAX_DIRECT = 4096;
+    static constexpr size_t MAX_WIDE_DIRECT = 65536;
+    std::atomic<uint64_t> revision_{ 1 };
     std::unordered_map<uint64_t, Chunk> chunks_;
     std::vector<const Chunk *> direct_;
 };
@@ -297,14 +437,27 @@ struct Indexed {
 
     void Release()
     {
+        if (!pinned.load(std::memory_order_acquire)) {
+            return;
+        }
         std::lock_guard<std::mutex> lock(domain->mutex);
-        if (pinned) {
+        if (!pinned.load(std::memory_order_relaxed)) {
+            return;
+        }
+        if (domain->batchScope) {
+            for (auto &grant : grants) {
+                --grant->active;
+            }
+            for (auto *scope : pinnedScopes) {
+                --scope->active;
+            }
+        } else {
             for (auto &grant : grants) {
                 --grant->active;
                 --grant->scope->active;
             }
-            pinned = false;
         }
+        pinned.store(false, std::memory_order_release);
     }
 
     struct Resolved {
@@ -317,8 +470,7 @@ struct Indexed {
         return grant.pageBytes == bytes && !grant.retired && !grant.scope->closed && grant.live.test(offset / bytes);
     }
 
-    // The caller holds the domain mutex through the join. Helpers only read the tables
-    // and live bits. The caller alone updates ordinals and pins grants before unlocking.
+    // The table view is stable through the join. Only the caller updates pins.
     void ReadPages(const Selection &sel, const Tables::value_type &tables, size_t first, size_t end,
                    uint64_t bytes, std::vector<Resolved> &out) const
     {
@@ -350,16 +502,26 @@ struct Indexed {
         if (sel.pages.empty() || layers.size() > MAX_SPANS / sel.pages.size()) {
             return false;
         }
-        const bool hinted = domain->clientIndex;
+        const bool hinted = domain->clientIndex && !domain->sharedSnapshot;
         std::optional<Ordinals> unique;
         if (!hinted) {
             unique.emplace(layers.size() * sel.pages.size());
         }
-        grants.reserve(std::min<size_t>(64, layers.size() * sel.pages.size()));
+        const auto capacity = layers.size() * sel.pages.size();
+        grants.reserve(domain->batchScope ? capacity : std::min<size_t>(64, capacity));
+        if (domain->batchScope) {
+            pinnedScopes.reserve(std::min<size_t>(256, capacity));
+        }
         const auto jobs = layers.size() == 1 ? domain->Jobs(sel.pages.size()) : 1;
         std::vector<Resolved> resolved(jobs > 1 ? sel.pages.size() : 0);
         const auto start = policy.times.Now();
-        std::lock_guard<std::mutex> lock(domain->mutex);
+        std::shared_lock<std::shared_mutex> view(domain->tableGate, std::defer_lock);
+        std::unique_lock<std::mutex> pins(domain->mutex, std::defer_lock);
+        if (domain->sharedSnapshot) {
+            view.lock();
+        } else {
+            pins.lock();
+        }
         policy.times.lockWait = policy.times.Now() - start;
         if (jobs > 1 && domain->runJobs(jobs, [&](size_t part) {
             ReadPages(sel, layers.front(), resolved.size() * part / jobs, resolved.size() * (part + 1) / jobs,
@@ -417,12 +579,44 @@ struct Indexed {
         if (slices.empty()) {
             return false;
         }
-        for (auto &grant : grants) {
-            ++grant->active;
-            ++grant->scope->active;
+        if (domain->sharedSnapshot) {
+            const auto waiting = policy.times.Now();
+            pins.lock();
+            policy.times.lockWait += policy.times.Now() - waiting;
         }
-        pinned = true;
+        Pin();
         return true;
+    }
+
+    void Pin()
+    {
+        if (domain->batchScope) {
+            Scope *previous = nullptr;
+            for (const auto &g : grants) {
+                auto *scope = g->scope.get();
+                if (scope == previous) {
+                    continue;
+                }
+                previous = scope;
+                auto &id = scope->lastOrdinal;
+                if (!id || id > pinnedScopes.size() || pinnedScopes[id - 1] != scope) {
+                    pinnedScopes.push_back(scope);
+                    id = static_cast<uint16_t>(pinnedScopes.size());
+                }
+            }
+            for (auto &grant : grants) {
+                ++grant->active;
+            }
+            for (auto *scope : pinnedScopes) {
+                ++scope->active;
+            }
+        } else {
+            for (auto &grant : grants) {
+                ++grant->active;
+                ++grant->scope->active;
+            }
+        }
+        pinned.store(true, std::memory_order_release);
     }
 
     const std::shared_ptr<Domain> domain;
@@ -433,7 +627,8 @@ struct Indexed {
     size_t count = 0;
     size_t scopes = 0;
     size_t parallelShards = 0;
-    bool pinned = false;
+    std::vector<Scope *> pinnedScopes;
+    std::atomic<bool> pinned{ false };
 };
 
 inline size_t MapParents(const std::vector<std::shared_ptr<Grant>> &grants, std::vector<Slice> &slices,
@@ -465,19 +660,25 @@ inline size_t MapParents(const std::vector<std::shared_ptr<Grant>> &grants, std:
 
 inline size_t FlatParents(const std::vector<std::shared_ptr<Grant>> &grants, std::vector<Slice> &slices,
                           std::vector<std::string> &keys, std::vector<uint64_t> &lengths,
-                          ParentNames *borrowed = nullptr)
+                          ParentNames *borrowed = nullptr, size_t knownScopes = 0)
 {
-    Ordinals scopes(grants.size()), parents(grants.size());
+    std::optional<Ordinals> scopes;
+    if (!knownScopes) {
+        scopes.emplace(grants.size());
+    }
+    Ordinals parents(grants.size());
     std::vector<uint16_t> ids;
-    size_t scopeCount = 0;
+    size_t scopeCount = knownScopes;
     for (size_t i = 0; i < grants.size(); ++i) {
         const auto &g = grants[i];
-        auto &scopeId = scopes.Find(reinterpret_cast<uintptr_t>(g->scope.get()), [&](size_t j) {
-            return grants[j]->scope == g->scope;
-        });
-        if (!scopeId) {
-            scopeId = static_cast<uint16_t>(i + 1);
-            ++scopeCount;
+        if (scopes) {
+            auto &scopeId = scopes->Find(reinterpret_cast<uintptr_t>(g->scope.get()), [&](size_t j) {
+                return grants[j]->scope == g->scope;
+            });
+            if (!scopeId) {
+                scopeId = static_cast<uint16_t>(i + 1);
+                ++scopeCount;
+            }
         }
         auto &id = parents.Find(g->keyHash, [&](size_t j) {
             return borrowed ? (*borrowed)[j]->keyHash == g->keyHash && (*borrowed)[j]->key == g->key
@@ -551,7 +752,8 @@ inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, co
     } else {
         keys.reserve(out->grants.size());
     }
-    out->scopes = fast ? FlatParents(out->grants, slices, keys, lengths, borrow ? &parents : nullptr)
+    out->scopes = fast ? FlatParents(out->grants, slices, keys, lengths, borrow ? &parents : nullptr,
+                                     out->pinnedScopes.size())
                        : MapParents(out->grants, slices, keys, lengths);
     const auto &selected = remote ? *remote : sel;
     const auto deduped = times.Now();
