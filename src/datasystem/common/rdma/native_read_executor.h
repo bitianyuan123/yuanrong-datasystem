@@ -14,7 +14,11 @@
 #ifndef DATASYSTEM_COMMON_RDMA_NATIVE_READ_EXECUTOR_H
 #define DATASYSTEM_COMMON_RDMA_NATIVE_READ_EXECUTOR_H
 
+#include <array>
+#include <atomic>
 #include <exception>
+#include <memory>
+#include <string>
 #include <mutex>
 #include <utility>
 #include "datasystem/common/rdma/native_poll.h"
@@ -23,15 +27,65 @@
 #endif
 
 namespace datasystem::urma_read {
-// One optional process-local team. A caller retains all task and lease storage until every rank returns.
+// Each team runs one complete window and drains every rank before releasing the caller's storage.
 class PipelineWorkers {
 public:
     static constexpr size_t MAX_RANKS = 8;
+    static constexpr uint32_t MAX_TEAMS = 8;
+    static constexpr size_t MAX_THREADS = 32;
 
-    PipelineWorkers(const char *cpus, size_t count, const char *spinUs, const char *pollCpus)
+    static uint32_t TeamCount(const char *setting)
+    {
+        uint32_t teams = 1;
+        return Option(setting, MAX_TEAMS, teams) ? teams : 0;
+    }
+
+    struct Totals {
+        uint64_t dedicated;
+        uint64_t busy;
+        uint64_t ineligible;
+        uint64_t Calls() const { return dedicated + busy + ineligible; }
+    };
+
+    Totals Record(bool eligible, bool dedicated)
+    {
+        auto &counter = dedicated ? dedicated_ : eligible ? busy_ : ineligible_;
+        counter.fetch_add(1, std::memory_order_relaxed);
+        return { dedicated_.load(std::memory_order_relaxed), busy_.load(std::memory_order_relaxed),
+                 ineligible_.load(std::memory_order_relaxed) };
+    }
+
+    PipelineWorkers(const char *cpus, size_t count, const char *spinUs, const char *pollCpus,
+                    uint32_t teams = 1)
     {
 #ifdef __linux__
-        if (!cpus || count < 2 || count > MAX_RANKS || !Option(spinUs, 1000, spinUs_)) {
+        if (!cpus || count < 2 || count > MAX_RANKS || !teams || teams > MAX_TEAMS
+            || teams * count > MAX_THREADS || !Option(spinUs, 1000, spinUs_)) {
+            return;
+        }
+        if (teams > 1) {
+            std::array<std::string, MAX_TEAMS> lists;
+            for (size_t i = 0; i < teams * count; ++i) {
+                PollOptions cpu;
+                if (!cpu.ChooseCpu(cpus, i, teams * count)) {
+                    return;
+                }
+                auto &list = lists[i / count];
+                if (!list.empty()) {
+                    list.push_back(',');
+                }
+                list += std::to_string(cpu.cpu);
+            }
+            decltype(pool_) ready;
+            for (size_t i = 0; i < teams; ++i) {
+                ready[i] = std::make_unique<PipelineWorkers>(lists[i].c_str(), count, spinUs, pollCpus);
+                if (!ready[i]->Valid()) {
+                    return;
+                }
+            }
+            pool_ = std::move(ready);
+            teamCount_ = teams;
+            pid_ = getpid();
             return;
         }
         const std::string_view poll = pollCpus ? pollCpus : "";
@@ -75,6 +129,7 @@ public:
         (void)count;
         (void)spinUs;
         (void)pollCpus;
+        (void)teams;
 #endif
     }
 
@@ -102,6 +157,17 @@ public:
     template <class Work>
     bool TryRun(size_t count, Work &work)
     {
+        if (teamCount_) {
+            if (!Valid()) {
+                return false;
+            }
+            for (size_t i = 0; i < teamCount_; ++i) {
+                if (pool_[i]->TryRun(count, work)) {
+                    return true;
+                }
+            }
+            return false;
+        }
         if (count != started_ || !Valid()) {
             return false;
         }
@@ -200,6 +266,11 @@ private:
 
     pid_t pid_ = 0;
 #endif
+    std::array<std::unique_ptr<PipelineWorkers>, MAX_TEAMS> pool_{};
+    uint32_t teamCount_ = 0;
+    std::atomic<uint64_t> dedicated_{0};
+    std::atomic<uint64_t> busy_{0};
+    std::atomic<uint64_t> ineligible_{0};
     uint32_t spinUs_ = 32;
     std::mutex owner_;
     size_t started_ = 0;

@@ -659,14 +659,20 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         }
     }
     static const bool pinned = std::getenv("DS_NATIVE_READ_PIPELINE_CPUS") != nullptr;
+    static const auto teams = urma_read::PipelineWorkers::TeamCount(std::getenv("DS_NATIVE_READ_PIPELINE_TEAMS"));
+    CHECK_FAIL_RETURN_STATUS(teams && (teams == 1 || pinned)
+                                 && teams * submitters <= urma_read::PipelineWorkers::MAX_THREADS,
+                             K_INVALID, "Invalid READ team count, thread budget or missing pipeline CPU list");
     urma_read::PipelineWorkers *team = nullptr;
+    urma_read::PipelineWorkers *configured = nullptr;
     if (pinned) {
         CHECK_FAIL_RETURN_STATUS(pipeline && (count == 1 || crossRail), K_INVALID,
                                  "Pinned issuers require independent READ pipelines");
         static urma_read::PipelineWorkers pool(std::getenv("DS_NATIVE_READ_PIPELINE_CPUS"), submitters,
                                                std::getenv("DS_NATIVE_READ_PIPELINE_SPIN_US"),
-                                               std::getenv("DS_URMA_POLL_CPUS"));
+                                               std::getenv("DS_URMA_POLL_CPUS"), teams);
         CHECK_FAIL_RETURN_STATUS(pool.Valid(), K_INVALID, "Invalid READ issuer CPUs or pinning failed");
+        configured = &pool;
         bool stable = independent && cfg.posters == submitters && cfg.rails == count;
         for (size_t rank = 0; stable && rank < cfg.posters; ++rank) {
             stable = cfg.routes[rank].rail == rank % count;
@@ -694,6 +700,14 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_BATCH_PIN] active=" << (pinnedSources != 0)
                                << " rails=" << plan.fanout << " sources=" << pinnedSources
                                << " pieces=" << plan.PieceCount() << " posts=" << stats.posts;
+    }
+    if (configured && (teams > 1 || scope || endpoint.trace)) {
+        const auto totals = configured->Record(team != nullptr, dedicated);
+        if (scope || endpoint.trace || totals.Calls() % 128 == 1) {
+            LOG(INFO) << "[URMA_NATIVE_READ_TEAM_POOL] teams=" << teams << " ranks=" << submitters
+                      << " calls=" << totals.Calls() << " dedicated=" << totals.dedicated
+                      << " busy=" << totals.busy << " ineligible=" << totals.ineligible;
+        }
     }
     if (pinned && !dedicated) {
         LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_TEAM] dedicated=0 eligible=" << (team != nullptr)

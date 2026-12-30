@@ -3889,19 +3889,29 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
     if (sample) {
         sample->Mark(native_read::ClientReadProfile::DIRECT_LOOKUP);
     }
-    std::shared_ptr<UrmaManager::BufferHandle> slot;
+    std::optional<native_read::GrantedSpans> prepared;
     {
         native_read::SessionAccess::Io io(&access);
+        std::shared_ptr<UrmaManager::BufferHandle> slot;
         RETURN_IF_NOT_OK(manager.GetMemoryBufferHandle(slot, total));
-    }
-    auto segment = manager.GetLocalSegmentInfo();
-    window.data = static_cast<const uint8_t *>(slot->GetPointer());
-    window.base = segment.first;
-    window.length = segment.second;
-    window.owner = slot;
-    window.mapping = shared_from_this();
-    if (sample) {
-        sample->Mark(native_read::ClientReadProfile::DIRECT_ALLOC);
+        auto segment = manager.GetLocalSegmentInfo();
+        window.data = static_cast<const uint8_t *>(slot->GetPointer());
+        window.base = segment.first;
+        window.length = segment.second;
+        window.owner = std::move(slot);
+        window.mapping = shared_from_this();
+        if (sample) {
+            sample->Mark(native_read::ClientReadProfile::DIRECT_ALLOC);
+        }
+        if (!bound.empty()) {
+            prepared.emplace(plan->ranges.size());
+            for (const auto &range : plan->ranges) {
+                RETURN_IF_NOT_OK(prepared->Append(*bound[range.key], range.offset, range.length));
+            }
+            if (sample) {
+                sample->spansNs = native_read::Elapsed(sample->previous);
+            }
+        }
     }
     bool refreshed = false;
     auto submit = [&](const auto &spans, NativeReadStats &stats) {
@@ -3922,12 +3932,8 @@ Status ObjectClientImpl::PullNativeRanges(const std::vector<std::string> &keys,
         return read();
     };
     Status rc;
-    if (!bound.empty()) {
-        native_read::GrantedSpans spans(plan->ranges.size());
-        for (const auto &range : plan->ranges) {
-            RETURN_IF_NOT_OK(spans.Append(*bound[range.key], range.offset, range.length));
-        }
-        rc = spans.Read(state, total, window.owner, summary, submit, &access);
+    if (prepared) {
+        rc = prepared->Read(state, total, window.owner, summary, submit, &access);
         if (rc.IsOk()) {
             [[maybe_unused]] static const bool reported = [plan] {
                 LOG(INFO) << "[URMA_NATIVE_BOUND_PLAN] keys=" << plan->KeyCount()
@@ -3999,6 +4005,9 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
         CHECK_FAIL_RETURN_STATUS(native_rows::ValidReadPlan(*plan, MAX_KEY_LENGTH)
                                      && Validator::IsBatchSizeUnderLimit(plan->ranges.size()),
                                  K_INVALID, "Invalid native row plan");
+        if (sample) {
+            sample->validateNs = native_read::Elapsed(sample->previous);
+        }
         if (plan->fastIndexed || plan->fastJoined) {
             [[maybe_unused]] static const bool fastReported = [plan] {
                 LOG(INFO) << "[URMA_NATIVE_FAST_ROWS] indexed=" << static_cast<int>(plan->fastIndexed)
@@ -4044,7 +4053,11 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
     }
     auto &state = nativeReader_;
     static const auto concurrency = GetUint64FromEnv("DS_NATIVE_READ_CONCURRENCY", 1);
-    native_read::SessionAccess guard(state, &keys, physical ? 1 : concurrency);
+    std::optional<native_read::PhysicalLookup> lookup;
+    if (physical) {
+        lookup.emplace(plan->parents, sample ? &*sample : nullptr);
+    }
+    native_read::SessionAccess guard(state, &keys, concurrency, lookup ? &*lookup : nullptr);
     if (sample) {
         sample->Mark(Profile::ADMIT);
     }
@@ -4057,16 +4070,15 @@ Status ObjectClientImpl::ReadNativeImpl(const std::string &mode, const std::vect
     ApiDeadlineGuard deadline(requestTimeoutMs_);
     std::vector<const NativeReadGrantPb *> bound;
     if (physical) {
-        if (!state.id.empty()) {
-            size_t hits = 0;
-            bound = state.physical.Resolve(state.bindings, plan->parents, hits);
-            if (!bound.empty()) {
-                ++state.counters["physical_index_batches"];
-                state.counters["physical_index_keys"] += bound.size();
-                state.counters["physical_index_hits"] += hits;
-            }
-        }
-        if (bound.empty()) {
+        bound = std::move(lookup->bound);
+        if (!bound.empty()) {
+            ++state.counters["physical_index_batches"];
+            state.counters["physical_index_keys"] += bound.size();
+            state.counters["physical_index_hits"] += lookup->hits;
+            state.counters["physical_index_identity_hits"] += lookup->identities;
+            state.counters["physical_index_concurrent_batches"] += guard.Concurrent();
+            state.counters["physical_index_during_publish"] += state.publishing;
+        } else {
             ++state.counters["physical_index_fallbacks"];
             expanded.reserve(plan->KeyCount());
             for (const auto &parent : plan->parents) {
@@ -4501,7 +4513,10 @@ Status ObjectClientImpl::PublishAndBind(const std::string &key, uint64_t size,
                                         const FullParam &param, const PublishCall &publish)
 {
     auto &target = *param.commitGrant;
+    static const bool overlap = GetUint64FromEnv("DS_NATIVE_READ_OVERLAP_PUBLISH", 0) == 1;
+    const auto queued = native_read::Clock::now();
     native_read::SessionAccess guard(nativeReader_);
+    nativeReader_.counters["commit_bind_queue_ns"] += native_read::Elapsed(queued);
     RETURN_IF_NOT_OK(IsClientReady());
     const auto &scope = GetRequestContext()->tenantId;
     CHECK_FAIL_RETURN_STATUS(worker &&
@@ -4521,8 +4536,26 @@ Status ObjectClientImpl::PublishAndBind(const std::string &key, uint64_t size,
         return reserve.GetCode() == K_OUT_OF_MEMORY ? publish(nullptr, nullptr) : reserve;
     }
     const auto start = native_read::Clock::now();
-    auto rc = publish(&request, &reply);
-    counts["commit_bind_publish_ns"] += native_read::Elapsed(start);
+    Status rc;
+    if (overlap && !alreadyHeld && !nativeReader_.bindings.empty()) {
+        uint64_t rpcNs;
+        {
+            native_read::SessionAccess::PublishIo io(guard);
+            rc = publish(&request, &reply);
+            rpcNs = native_read::Elapsed(start);
+        }
+        counts["commit_bind_publish_ns"] += rpcNs;
+        counts["commit_bind_rejoin_ns"] += native_read::Elapsed(start) - rpcNs;
+        ++counts["commit_bind_overlap_calls"];
+        CHECK_FAIL_RETURN_STATUS(!nativeReader_.quarantine && !nativeReader_.closed,
+                                 K_RUNTIME_ERROR, "READ did not drain during publication");
+        RETURN_IF_NOT_OK(IsClientReady());
+        CHECK_FAIL_RETURN_STATUS(nativeReader_.principal == worker->clientId_,
+                                 K_NOT_READY, "Native client registration changed during publication");
+    } else {
+        rc = publish(&request, &reply);
+        counts["commit_bind_publish_ns"] += native_read::Elapsed(start);
+    }
     if (rc.IsError() || reply.session() != request.session() || reply.sequence() != request.sequence()
         || reply.grants_size() != 1 || reply.grants(0).size() != size
         || InstallNativeGrants(keys, reply, true).IsError()) {

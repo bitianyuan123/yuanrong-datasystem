@@ -30,9 +30,7 @@ inline bool PhysicalIndexEnabled()
 {
     static const bool enabled = [] {
         const auto *setting = std::getenv("DS_NATIVE_READ_PHYSICAL_INDEX");
-        const auto *concurrency = std::getenv("DS_NATIVE_READ_CONCURRENCY");
-        return setting && std::string_view(setting) == "1" && (!concurrency || std::string_view(concurrency) == "1")
-               && FastRowsEnabled() && CompactPlanEnabled();
+        return setting && std::string_view(setting) == "1" && FastRowsEnabled() && CompactPlanEnabled();
     }();
     return enabled;
 }

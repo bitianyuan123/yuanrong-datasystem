@@ -105,6 +105,79 @@ TEST(NativeReadPostGroup, SingleBatchUsesAllRailAndQueuePartitions)
 }
 
 #ifdef __linux__
+TEST(NativeReadPostGroup, TeamPoolRejectsInvalidTopology)
+{
+    using namespace urma_read;
+    EXPECT_EQ(PipelineWorkers::TeamCount(nullptr), 1U);
+    EXPECT_EQ(PipelineWorkers::TeamCount("8"), 8U);
+    for (const char *n : { "9", "0", "-1", "2x", "" }) {
+        EXPECT_EQ(PipelineWorkers::TeamCount(n), 0U);
+    }
+    EXPECT_FALSE(PipelineWorkers("0,1,2,3", 2, "0", nullptr, 0).Valid());
+    EXPECT_FALSE(PipelineWorkers("0,1,2,3", 8, "0", nullptr, 5).Valid());
+    EXPECT_FALSE(PipelineWorkers("0,1,2", 2, "0", nullptr, 2).Valid());
+    EXPECT_FALSE(PipelineWorkers("0,1,0,3", 2, "0", nullptr, 2).Valid());
+    EXPECT_FALSE(PipelineWorkers("0,1,2,3", 2, "0", "3", 2).Valid());
+}
+
+TEST(NativeReadPostGroup, TwoPinnedTeamsOverlapFallbackAndRecoverAfterAnException)
+{
+    using namespace urma_read;
+    cpu_set_t allowed;
+    ASSERT_EQ(sched_getaffinity(0, sizeof(allowed), &allowed), 0);
+    std::vector<int> cpus;
+    std::string list;
+    for (int i = 0; i < CPU_SETSIZE && cpus.size() < 4; ++i) {
+        if (CPU_ISSET(i, &allowed)) {
+            list += (cpus.empty() ? "" : ",") + std::to_string(i);
+            cpus.push_back(i);
+        }
+    }
+    if (cpus.size() != 4) {
+        GTEST_SKIP();
+    }
+    PipelineWorkers pool(list.c_str(), 2, "0", nullptr, 2);
+    ASSERT_TRUE(pool.Valid());
+    std::promise<void> started[2], done;
+    auto release = done.get_future().share();
+    auto run = [&](size_t window) {
+        auto work = [&](size_t rank, const auto &) {
+            EXPECT_EQ(sched_getcpu(), cpus.at(window * 2 + rank));
+            if (!rank) {
+                started[window].set_value();
+                EXPECT_EQ(release.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+            }
+        };
+        return LaunchPipelines(2, 2, 10000, work, &pool);
+    };
+    auto first = std::async(std::launch::async, run, 0);
+    EXPECT_EQ(started[0].get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    auto second = std::async(std::launch::async, run, 1);
+    EXPECT_EQ(started[1].get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    std::atomic<size_t> called{0};
+    auto work = [&](size_t, const auto &) { ++called; };
+    EXPECT_FALSE(LaunchPipelines(2, 2, 10000, work, &pool));
+    EXPECT_EQ(called.load(), 2U);
+    done.set_value();
+    EXPECT_TRUE(first.get());
+    EXPECT_TRUE(second.get());
+    auto fail = [](size_t rank) {
+        if (rank == 1) {
+            throw std::runtime_error("partial work");
+        }
+    };
+    EXPECT_THROW(pool.TryRun(2, fail), std::runtime_error);
+    EXPECT_TRUE(LaunchPipelines(2, 2, 10000, work, &pool));
+    EXPECT_EQ(called.load(), 4U);
+    pool.Record(true, true);
+    pool.Record(true, false);
+    auto counts = pool.Record(false, false);
+    EXPECT_EQ(counts.Calls(), 3U);
+    EXPECT_EQ(counts.dedicated, 1U);
+    EXPECT_EQ(counts.busy, 1U);
+    EXPECT_EQ(counts.ineligible, 1U);
+}
+
 TEST(NativeReadPostGroup, PinnedRailsKeepTheirCpuAndDrainBeforeReusingThePool)
 {
     using namespace urma_read;
@@ -815,6 +888,9 @@ TEST(NativeReadProfile, DisjointClientClocksAndSuccessfulBatchesOnly)
     EXPECT_EQ(results.at("client_direct_execute_ns"), 0u);
 
     Profile::Sample direct;
+    direct.validateNs = 1;
+    direct.resolveNs = 2;
+    direct.spansNs = 5;
     direct.Mark(Profile::BUILD, direct.previous + Ns(1));
     direct.Mark(Profile::ADMIT, direct.previous + Ns(2));
     direct.Mark(Profile::CAPACITY, direct.previous + Ns(3));
@@ -826,6 +902,9 @@ TEST(NativeReadProfile, DisjointClientClocksAndSuccessfulBatchesOnly)
     profile.Snapshot(results);
     EXPECT_EQ(results.at("profile_batches"), 2u);
     EXPECT_EQ(results.at("client_total_ns"), 238u);
+    EXPECT_EQ(results.at("client_plan_validate_ns"), 1u);
+    EXPECT_EQ(results.at("client_physical_resolve_ns"), 2u);
+    EXPECT_EQ(results.at("client_bound_spans_ns"), 5u);
     EXPECT_EQ(results.at("client_build_ns"), 11u);
     EXPECT_EQ(results.at("client_admit_ns"), 22u);
     EXPECT_EQ(results.at("client_capacity_ns"), 33u);
@@ -920,6 +999,140 @@ TEST_F(NativeReadSessionTest, ProxyReadersOverlapAndTrimDrainsBeforeRebinding)
     EXPECT_EQ(session.hotBatches, 2u);
     EXPECT_GE(session.queueWaits, 1u);
     EXPECT_GT(session.queueWaitNs, 0u);
+}
+
+TEST_F(NativeReadSessionTest, PublishReservesSequenceWhilePinnedReaderUsesImmutableHistory)
+{
+    session.id = "direct";
+    session.mode = "client";
+    const native_rows::ParentNames hot{ std::make_shared<native_rows::ParentName>("x") };
+    const native_rows::ParentNames absent{ std::make_shared<native_rows::ParentName>("new") };
+    std::future<void> blocked;
+    {
+        SessionAccess control(session);
+        const auto sequence = session.NextSequence();
+        {
+            SessionAccess::PublishIo publish(control);
+            auto reader = std::async(std::launch::async, [&] {
+                PhysicalLookup lookup(hot);
+                SessionAccess access(session, nullptr, 2, &lookup);
+                EXPECT_TRUE(access.Concurrent());
+                EXPECT_TRUE(session.publishing);
+                EXPECT_EQ(lookup.bound.size(), 1u);
+            });
+            reader.get();
+            blocked = std::async(std::launch::async, [&] {
+                PhysicalLookup lookup(absent);
+                SessionAccess access(session, nullptr, 2, &lookup);
+                EXPECT_FALSE(access.Concurrent());
+                EXPECT_FALSE(session.publishing);
+                session.NextSequence();
+            });
+            EXPECT_TRUE(WaitForBlocked(session, 1));
+        }
+        EXPECT_EQ(session.sequence, sequence);
+        EXPECT_FALSE(session.publishing);
+    }
+    blocked.get();
+    EXPECT_EQ(session.inflight, 0u);
+}
+
+TEST_F(NativeReadSessionTest, PublishFailureRejoinsBeforeGrantRetirement)
+{
+    session.id = "direct";
+    session.mode = "client";
+    const native_rows::ParentNames hot{ std::make_shared<native_rows::ParentName>("x") };
+    SessionAccess control(session);
+    std::promise<void> active;
+    std::future<void> reader;
+    try {
+        SessionAccess::PublishIo publish(control);
+        reader = std::async(std::launch::async, [&] {
+            PhysicalLookup lookup(hot);
+            SessionAccess access(session, nullptr, 2, &lookup);
+            SessionAccess::Io io(&access);
+            active.set_value();
+            EXPECT_TRUE(WaitForBlocked(session, 1));
+        });
+        active.get_future().wait();
+        throw std::runtime_error("publish failed");
+    } catch (const std::runtime_error &) {
+        EXPECT_EQ(session.inflight, 0u);
+        EXPECT_FALSE(session.publishing);
+        EXPECT_EQ(session.draining, 0u);
+    }
+    reader.get();
+}
+
+TEST_F(NativeReadSessionTest, PhysicalReadersPinBindingsAndRecheckAfterQueuedInvalidation)
+{
+    session.id = "direct";
+    session.mode = "client";
+    const native_rows::ParentNames hot{ std::make_shared<native_rows::ParentName>("x") };
+    std::promise<void> entered[2], done;
+    auto release = done.get_future().share();
+    auto read = [&](size_t lane) {
+        PhysicalLookup lookup(hot);
+        SessionAccess guard(session, nullptr, 2, &lookup);
+        EXPECT_TRUE(guard.Concurrent());
+        ASSERT_EQ(lookup.bound.size(), 1u);
+        SessionAccess::Io io(&guard);
+        entered[lane].set_value();
+        EXPECT_EQ(release.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_EQ(lookup.bound.front()->version(), 17u);
+    };
+    auto first = std::async(std::launch::async, read, 0);
+    auto second = std::async(std::launch::async, read, 1);
+    for (auto &ready : entered) {
+        EXPECT_EQ(ready.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    }
+    auto waiting = std::async(std::launch::async, [&] {
+        PhysicalLookup lookup(hot);
+        SessionAccess guard(session, nullptr, 2, &lookup);
+        return !guard.Concurrent() && lookup.bound.empty();
+    });
+    EXPECT_TRUE(WaitForBlocked(session, 1));
+    auto drop = std::async(std::launch::async, [&] {
+        SessionAccess exclusive(session);
+        EXPECT_EQ(session.inflight, 0u);
+        session.Invalidate({ "x" });
+    });
+    EXPECT_TRUE(WaitForBlocked(session, 2));
+    done.set_value();
+    first.get();
+    second.get();
+    drop.get();
+    EXPECT_TRUE(waiting.get());
+    EXPECT_EQ(session.peakInflight, 2u);
+    EXPECT_EQ(session.hotBatches, 2u);
+    EXPECT_EQ(session.inflight, 0u);
+}
+
+TEST_F(NativeReadSessionTest, PhysicalAdmissionNeverTreatsAnEmptyKeyVectorAsAPin)
+{
+    session.id = "direct";
+    session.mode = "client";
+    const std::vector<std::string> empty;
+    const native_rows::ParentNames hot{ std::make_shared<native_rows::ParentName>("x") };
+    const native_rows::ParentNames mixed{ hot.front(), std::make_shared<native_rows::ParentName>("absent") };
+    {
+        PhysicalLookup lookup(mixed);
+        SessionAccess guard(session, &empty, 4, &lookup);
+        EXPECT_FALSE(guard.Concurrent());
+        EXPECT_TRUE(lookup.bound.empty());
+    }
+    {
+        PhysicalLookup lookup(hot);
+        SessionAccess guard(session, &empty, 1, &lookup);
+        EXPECT_FALSE(guard.Concurrent());
+        ASSERT_EQ(lookup.bound.size(), 1u);
+        EXPECT_EQ(lookup.bound.front(), &session.bindings.at("x"));
+    }
+    session.closed = true;
+    PhysicalLookup lookup(hot);
+    SessionAccess guard(session, &empty, 4, &lookup);
+    EXPECT_FALSE(guard.Concurrent());
+    EXPECT_TRUE(lookup.bound.empty());
 }
 
 TEST_F(NativeReadSessionTest, SimultaneousUndrainedReadsRetainBothDestinations)

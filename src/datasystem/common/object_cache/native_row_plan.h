@@ -130,13 +130,15 @@ struct PageGrid {
     std::vector<uint16_t> positions;
     bool ordered = false;
 
-    void Prepare(const std::vector<Row> &rows)
+    template <class Rows>
+    void Prepare(const Rows &rows)
     {
         owner = first = UINT64_MAX;
         uint64_t lastOwner = 0, lastPage = 0;
         int64_t previous = -1;
         bool distinct = true;
-        for (const auto &[slot, source, target] : rows) {
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto &[slot, source, target] = rows[i];
             if (slot < 0 || source < 0) {
                 return;
             }
@@ -156,8 +158,17 @@ struct PageGrid {
     }
 };
 
-inline std::shared_ptr<Selection> Select(const std::vector<Row> &rows, uint64_t pageRows, uint64_t capacity,
-                                         bool useGrid = DensePlanEnabled())
+struct PairSnapshot {
+    size_t count;
+    std::unique_ptr<int32_t[]> data;
+
+    size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+    Row operator[](size_t i) const { return { 0, data[i * 2], data[i * 2 + 1] }; }
+};
+
+template <class Rows>
+inline std::shared_ptr<Selection> SelectRows(const Rows &rows, uint64_t pageRows, uint64_t capacity, bool useGrid)
 {
     if (!pageRows || pageRows > MAX_BYTES || rows.empty() || rows.size() > MAX_SPANS) {
         throw std::invalid_argument("Invalid native row plan shape");
@@ -179,7 +190,8 @@ inline std::shared_ptr<Selection> Select(const std::vector<Row> &rows, uint64_t 
     if (!grid.ordered && dense.empty()) {
         sparse.emplace(rows.size());
     }
-    for (const auto &[slot, source, dest] : rows) {
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto &[slot, source, dest] = rows[i];
         if (slot < 0 || source < 0 || dest < 0 || static_cast<uint64_t>(dest) >= capacity) {
             throw std::invalid_argument("Invalid native row address");
         }
@@ -219,6 +231,12 @@ inline std::shared_ptr<Selection> Select(const std::vector<Row> &rows, uint64_t 
         result->items.push_back({ page, row, target });
     }
     return result;
+}
+
+inline std::shared_ptr<Selection> Select(const std::vector<Row> &rows, uint64_t pageRows, uint64_t capacity,
+                                         bool useGrid = DensePlanEnabled())
+{
+    return SelectRows(rows, pageRows, capacity, useGrid);
 }
 
 using LocalRows = std::vector<std::vector<std::pair<uint64_t, uint64_t>>>;
@@ -289,6 +307,15 @@ struct RowPolicy {
     RowTimings times;
 };
 
+inline bool ParentSlotsEnabled()
+{
+    static const bool enabled = [] {
+        const auto *setting = std::getenv("DS_NATIVE_READ_PARENT_SLOTS");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return enabled;
+}
+
 struct ParentName {
     explicit ParentName(std::string name)
         : key(std::move(name)), keyHash(std::hash<std::string_view>{}(key))
@@ -296,6 +323,8 @@ struct ParentName {
     }
     const std::string key;
     const size_t keyHash;
+    // A cached token cannot be recycled until the binding slot is evicted. Never retain the Scope or Grant.
+    const std::shared_ptr<const uint8_t> identity = ParentSlotsEnabled() ? std::make_shared<uint8_t>() : nullptr;
 };
 
 using ParentNames = std::vector<std::shared_ptr<const ParentName>>;
@@ -335,16 +364,24 @@ template <typename Bindings>
 class BindingIndex {
     using Node = typename Bindings::value_type;
 public:
-    void Clear() { slots_.clear(); }
+    void Clear()
+    {
+        slots_.clear();
+        identities_.clear();
+    }
 
     void Invalidate(const std::string &key)
     {
         if (!slots_.empty()) {
-            slots_[std::hash<std::string_view>{}(key) & (slots_.size() - 1)] = {};
+            const auto i = std::hash<std::string_view>{}(key) & (slots_.size() - 1);
+            slots_[i] = {};
+            if (!identities_.empty()) {
+                identities_[i] = {};
+            }
         }
     }
 
-    auto Resolve(const Bindings &bindings, const ParentNames &parents, size_t &hits)
+    auto Resolve(const Bindings &bindings, const ParentNames &parents, size_t &hits, size_t *identityHits = nullptr)
     {
         constexpr size_t MAX_BUCKETS = 32768;  // At most 65536 borrowed pointers.
         size_t n = 64;
@@ -352,15 +389,26 @@ public:
             n *= 2;
         }
         if (slots_.size() < n) {
+            if (ParentSlotsEnabled()) {
+                identities_.assign(n, {});
+            }
             slots_.assign(n, {});
         }
         hits = 0;
+        size_t matched = 0;
         std::vector<const typename Bindings::mapped_type *> result;
         result.reserve(parents.size());
         for (const auto &parent : parents) {
-            auto &bucket = slots_[parent->keyHash & (slots_.size() - 1)];
-            const Node *node = bucket[0];
-            if (node && node->first == parent->key) {
+            const auto i = parent->keyHash & (slots_.size() - 1);
+            auto &bucket = slots_[i];
+            auto *ids = identities_.empty() ? nullptr : &identities_[i];
+            const Node *node = nullptr;
+            if (ids && parent->identity && ((*ids)[0] == parent->identity || (*ids)[1] == parent->identity)) {
+                node = bucket[(*ids)[0] != parent->identity];
+                ++matched;
+                ++hits;
+            } else if (bucket[0] && bucket[0]->first == parent->key) {
+                node = bucket[0];
                 ++hits;
             } else if (bucket[1] && bucket[1]->first == parent->key) {
                 node = bucket[1];
@@ -374,17 +422,25 @@ public:
                 node = &*it;
                 bucket[1] = bucket[0];
                 bucket[0] = node;
+                if (ids) {
+                    (*ids)[1] = std::move((*ids)[0]);
+                    (*ids)[0] = parent->identity;
+                }
             }
             result.emplace_back(&node->second);
+        }
+        if (identityHits) {
+            *identityHits = matched;
         }
         return result;
     }
 
 private:
     std::vector<std::array<const Node *, 2>> slots_;
+    std::vector<std::array<std::shared_ptr<const uint8_t>, 2>> identities_;
 };
 
-// Borrow only inside an exclusive session guard. Discard every pointer before a cold bind.
+// Borrow only while a session guard pins the table. Discard every pointer before a cold bind.
 template <class Bindings>
 inline auto ResolvePlanBindings(const std::vector<std::string> &keys, const Bindings &bindings,
                                 std::vector<std::string> &cold)

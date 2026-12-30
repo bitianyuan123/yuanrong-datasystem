@@ -1900,6 +1900,7 @@ class HiSparseStore:
         self._device_read_provider = device_read_provider
         self._window = _Window(window_bytes)
         self._profile = _Profile() if profile else None
+        self._pair_read = os.getenv("DS_NATIVE_READ_FUSED_ACQUIRE") == "1"
         self._span_view = os.environ.get("DS_NATIVE_READ_SPAN_VIEW", "0") == "1"
         self._plan_trace = os.environ.get("DS_NATIVE_READ_PLAN_TRACE", "0") == "1"
         self._scope_write_profile = None
@@ -1930,6 +1931,18 @@ class HiSparseStore:
         self._scope = "hs1." + _identifier(namespace) + (".p" if durable else ".m")
         self._journal = (_CandidateJournal(candidate_journal_dir, self._scope, self._writer)
                          if candidate_journal_dir is not None else None)
+
+        # Only validated connection policy and explicitly shared pools belong to the session.
+        self._private_config = None
+        if not durable and rh2d_mode == "staged" and os.getenv("HISPARSE_REUSE_PRIVATE_CONFIG") == "1":
+            shared = (
+                "_reader", "_writer", "_native_reader", "_native_read_mode", "_native_read_trusted",
+                "_expected_owner_id", "_device_read_provider", "_host_cache_provider", "rh2d_mode",
+                "_packed_singletons", "_ds_packed", "_pair_read", "_span_view", "_plan_trace", "_private_confirm",
+                "_private_data_receipts", "durable", "integrity_mode", "integrity_sample_bps",
+                "sparse_chunk_bytes", "sparse_index_max_bps",
+            )
+            self._private_config = {key: getattr(self, key) for key in shared}
 
     @property
     def window_bytes(self):
@@ -2912,44 +2925,73 @@ class HiSparseStore:
         layers = [{slot: table._table for slot, table in layer.items()} for layer in indexes]
         shape = getattr(rows, "shape", ())
         pairs = len(shape) == 2 and shape[1] == 2
-        plan_rows = backend.PlanIndexedPairs if pairs else backend.PlanIndexedRows
-        batch = plan_rows(domain, rows, layers, source, target, bounds, capacity)
-        if batch is None:
-            if profile:
-                profile.add(read_index_declines=1)
-            return None
-        admitted = False
-        try:
-            tails = batch.tails
-            if tails and (prepare_local is None or not prepare_local(tails)):
-                return None
-            plan = batch.plan
-            planned = perf_counter_ns() if profile else 0
+        fused = getattr(backend, "AcquireIndexedPairs", None) if self._pair_read and pairs else None
+        prefetched = None
+        if (fused is not None and mode == "client" and len(layers) == 1 and 1 <= shape[0] <= 10000
+                and len(source[2]) == 1 and int(source[2][0][2]) > 0):
+            size = int(shape[0]) * int(source[2][0][2])
             try:
-                admitted = self._reads.reserve_plan(plan.size)
+                self._reads.reserve_plan(size)
             except ReadWindowFull:
-                if tails or not getattr(plan, "extra_bytes", 0):
-                    return None
-                batch.release()
-                batch = None
-                retry = backend.PlanIndexedPairsExact if pairs else backend.PlanIndexedRowsExact
-                batch = retry(domain, rows, layers, source, target, bounds, capacity)
-                if batch is None or batch.tails:
+                pass
+            else:
+                allocated = perf_counter_ns() if profile else 0
+                try:
+                    batch, status, buffer, read_ns = fused(domain, rows, layers, source, target, bounds, capacity, size)
+                    if batch is not None:
+                        plan = batch.plan
+                        if plan.size != size:
+                            raise RuntimeError("inconsistent native reservation")
+                        prefetched = status, buffer
+                finally:
+                    if prefetched is None:
+                        self._reads._drop_plan(size, None, None)
+                if profile:
+                    if prefetched is not None:
+                        reserved = perf_counter_ns() - read_ns
+                        planned = reserved - (allocated - started)
+                        profile.add(read_index_fused_calls=1)
+                    else:
+                        profile.add(read_index_fused_declines=1)
+        if prefetched is None:
+            plan_rows = backend.PlanIndexedPairs if pairs else backend.PlanIndexedRows
+            batch = plan_rows(domain, rows, layers, source, target, bounds, capacity)
+            if batch is None:
+                if profile:
+                    profile.add(read_index_declines=1)
+                return None
+            admitted = False
+            try:
+                tails = batch.tails
+                if tails and (prepare_local is None or not prepare_local(tails)):
                     return None
                 plan = batch.plan
-                if profile:
-                    profile.add(read_index_exact_retries=1)
+                planned = perf_counter_ns() if profile else 0
                 try:
                     admitted = self._reads.reserve_plan(plan.size)
                 except ReadWindowFull:
-                    return None
-        finally:
-            if not admitted and batch is not None:
-                batch.release()
-        reserved = perf_counter_ns() if profile else 0
+                    if tails or not getattr(plan, "extra_bytes", 0):
+                        return None
+                    batch.release()
+                    batch = None
+                    retry = backend.PlanIndexedPairsExact if pairs else backend.PlanIndexedRowsExact
+                    batch = retry(domain, rows, layers, source, target, bounds, capacity)
+                    if batch is None or batch.tails:
+                        return None
+                    plan = batch.plan
+                    if profile:
+                        profile.add(read_index_exact_retries=1)
+                    try:
+                        admitted = self._reads.reserve_plan(plan.size)
+                    except ReadWindowFull:
+                        return None
+            finally:
+                if not admitted and batch is not None:
+                    batch.release()
+            reserved = perf_counter_ns() if profile else 0
 
         def load():
-            status, buffer = backend.ReadIndexedRows(mode, batch)
+            status, buffer = prefetched if prefetched is not None else backend.ReadIndexedRows(mode, batch)
             if status.is_error():
                 raise RuntimeError(status.to_string())
             if buffer is None:
@@ -3619,15 +3661,24 @@ class _PrivateStore(HiSparseStore):
         if (not _DIGEST.fullmatch(suffix) or (data_receipt and parent.durable)
                 or (not data_receipt and prefix != parent._scope + ".private")):
             raise ValueError("handoff references a different namespace or unsupported private format")
-        super().__init__(parent._reader, parent.window_bytes, owner_client=parent._writer,
-                         namespace=scope, durable=parent.durable, rh2d_mode=parent.rh2d_mode,
-                         device_read_provider=parent._device_read_provider,
-                         host_cache_provider=parent._host_cache_provider, expected_owner_id=parent._expected_owner_id,
-                         sparse_chunk_bytes=parent.sparse_chunk_bytes,
-                         sparse_index_max_bps=parent.sparse_index_max_bps, live_manifest_bytes=0,
-                         native_read_mode=parent.native_read_mode, native_read_trusted=parent._native_read_trusted,
-                         packed_intervals=parent.packed_intervals, integrity_mode=parent.integrity_mode,
-                         integrity_sample_bps=parent.integrity_sample_bps)
+        if parent._private_config is not None:
+            self.__dict__.update(parent._private_config)
+            self._private_config = parent._private_config
+            self._scope = "hs1." + _identifier(scope) + ".m"
+            self.native_read_prebind, self.native_read_prebind_bytes = "lazy", 0
+            self._cached_read_epoch = 0
+            self._journal = self._scope_write_profile = self._live_manifests = None
+            self._claim_registry = self._request_registry = self._public_rows = None
+        else:
+            super().__init__(parent._reader, parent.window_bytes, owner_client=parent._writer,
+                             namespace=scope, durable=parent.durable, rh2d_mode=parent.rh2d_mode,
+                             device_read_provider=parent._device_read_provider,
+                             host_cache_provider=parent._host_cache_provider, expected_owner_id=parent._expected_owner_id,
+                             sparse_chunk_bytes=parent.sparse_chunk_bytes,
+                             sparse_index_max_bps=parent.sparse_index_max_bps, live_manifest_bytes=0,
+                             native_read_mode=parent.native_read_mode, native_read_trusted=parent._native_read_trusted,
+                             packed_intervals=parent.packed_intervals, integrity_mode=parent.integrity_mode,
+                             integrity_sample_bps=parent.integrity_sample_bps)
         self._window = parent._window
         self._reads = parent._reads
         self._device_gather_fault = parent._device_gather_fault
@@ -3839,6 +3890,84 @@ class _PrivateStore(HiSparseStore):
             raise
 
 
+    def commit_decode_batch(self, leases):
+        """Commit independent frozen pages in order. Retry open leases individually after failure."""
+        pages = tuple(leases)
+        if not pages or len(pages) > 256 or not self.confirm_created or self.durable:
+            return NotImplemented
+        if self.native_commit_bind and getattr(self._writer, "supports_immutable_groups", False) is not True:
+            return NotImplemented
+        if any(type(w) is not WriteLease or type(w.store) is not _PrivateStore
+               or w.store._parent is not self._parent or w.store._data_receipt != self._data_receipt
+               for w in pages):
+            return NotImplemented
+        if pages[0].store is not self or len({(w.store._scope, w.op_id) for w in pages}) != len(pages):
+            raise ValueError("invalid first store or duplicate private write")
+        with ExitStack() as holds:
+            for w in sorted(pages, key=id):
+                holds.enter_context(w._lock)
+                if w._state != "open":
+                    raise ValueError("expected open decode leases")
+            refs = self._seal_pages(pages)
+            for w, ref in zip(pages, refs):
+                w._receipt = ref
+                w._finish("committed")
+            return refs
+
+    def _seal_pages(self, pages):
+        profile = self._profile
+        start = perf_counter_ns() if profile else 0
+        samples = Counter() if profile else None
+        refs = [w.decode_ref or w.store._payload_ref(w.op_id, w.view) for w in pages]
+        hashed = perf_counter_ns() if profile else 0
+        records = [_encode({"type": "object", "ref": ref.to_dict()}) for ref in refs]
+
+        def metadata(kind):
+            entries = [(w.store._key(kind, w.op_id), record) for w, record in zip(pages, records)]
+            self._write_group(entries, None, kind, samples)
+
+        try:
+            metadata("intent")
+            sending = perf_counter_ns() if profile else 0
+            groups = None
+            if self.native_commit_bind:
+                groups = tuple(w.store._reserve_grants([ref]) for w, ref in zip(pages, refs))
+            entries = [(ref.key, w.view) for w, ref in zip(pages, refs)]
+            outcomes = self._confirmed_set(entries, grant_set=groups)
+            sent = perf_counter_ns() if profile else 0
+            for w, ref, (created, bound) in zip(pages, refs, outcomes):
+                if ref.digest is None and bound and not created:
+                    raise RuntimeError("invalid commit-and-bind reply")
+                if not (created or bound):
+                    w.store._verify_memory_commit([ref], {ref.op_id: w.view})
+            received = perf_counter_ns() if profile else 0
+            if not self._data_receipt:
+                metadata("receipt")
+        except BaseException:
+            if profile:
+                profile.add(write_failed_groups=1, **samples)
+            raise
+        if profile:
+            self._record_created(samples, "data", entries, [created for created, _ in outcomes])
+            self._record_write_sizes(samples, refs, records)
+            samples.update(write_decode_batch_calls=1, write_decode_batch_pages=len(pages),
+                           write_batch_groups=1, write_checksum_ns=hashed - start,
+                           write_decode_identity_keys=sum(w.decode_ref is not None for w in pages),
+                           write_decode_identity_bytes=sum(w.size for w in pages if w.decode_ref is not None),
+                           write_owner_ns=received - sending, write_metadata_ns=sending - hashed + perf_counter_ns() - received,
+                           write_native_batch_calls=1, write_data_set_ns=sent - sending,
+                           write_data_set_calls=1, write_data_set_keys=len(pages))
+            if groups:
+                bound = sum(installed for _, installed in outcomes)
+                samples.update(write_commit_bind_keys=bound, write_commit_bind_misses=len(pages) - bound)
+            if self._data_receipt:
+                samples["write_data_receipts"] = len(pages)
+            profile.add(commits=len(pages), committed_bytes=sum(w.size for w in pages), **samples)
+            for w in pages:
+                if w.store._scope_write_profile is not None:
+                    w.store._scope_write_profile.add(write_decode_batch_pages=1, write_decode_batch_bytes=w.size)
+        return refs
+
     def begin_decode_write(self, op_id, payload):
         """Borrow a frozen final decode page. A new lease always gets a distinct identity."""
         if not self.decode_identity:
@@ -4012,13 +4141,17 @@ class _PrivateStore(HiSparseStore):
             if self._data_receipt and not self._confirm_payloads(chunk):
                 raise ValueError("handoff contains an unconfirmed private payload")
 
-    def _commit_with_grants(self, refs, pending, samples):
+    def _reserve_grants(self, refs):
         # Keep the group discoverable after an ambiguous write or a lost reply.
         with self._lock:
             if self._write_grants is None:
                 self._write_grants = uuid.uuid4().hex
             group = self._write_grants
             self._grant_members.update((ref.op_id, ref.key) for ref in refs)
+            return group
+
+    def _commit_with_grants(self, refs, pending, samples):
+        group = self._reserve_grants(refs)
         writer = self._writer
         entries = [(ref.key, pending[ref.op_id]) for ref in refs]
         started = perf_counter_ns() if samples is not None else 0
