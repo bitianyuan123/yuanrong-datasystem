@@ -534,12 +534,18 @@ def _compact_read(plan, buffers, index, stats, grouped=False):
 
 class _Profile:
     def __init__(self):
-        self.counts = Counter()
+        self._direct = os.getenv("DS_NATIVE_READ_DIRECT_STATS") == "1"
+        self.counts = {} if self._direct else Counter()
         self.lock = threading.Lock()
 
     def add(self, **samples):
         with self.lock:
-            self.counts.update(samples)
+            if self._direct:
+                counts = self.counts
+                for key, value in samples.items():
+                    counts[key] = counts.get(key, 0) + value
+            else:
+                self.counts.update(samples)
 
     def snapshot(self):
         with self.lock:
