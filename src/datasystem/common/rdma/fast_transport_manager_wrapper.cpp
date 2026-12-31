@@ -511,6 +511,16 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                                  && !adaptive && !jettyAuto && !fairShare && readyFirst && refill && groupWait
                                  && postBurst == 1)),
                              K_INVALID, "READ SQ pipeline requires fixed multi-SQ posters and ready-first refill");
+    static const auto callerSqs = [] {
+        uint32_t width = 0;
+        return urma_read::Option(std::getenv("DS_NATIVE_READ_CALLER_SQS"), urma_read::MAX_READ_JETTIES, width)
+                   ? width : UINT32_MAX;
+    }();
+    CHECK_FAIL_RETURN_STATUS(!callerSqs || (pipeline && !sqRing && !policy.serialMax && callerSqs <= jetties
+                                            && jetties % callerSqs == 0),
+                             K_INVALID, "Caller SQ width must divide fixed Jetties; disable SQ ring and serial limit");
+    static const auto flightEdges = GetUint32FromEnv("DS_NATIVE_READ_FLIGHT_EDGES", 0);
+    CHECK_FAIL_RETURN_STATUS(flightEdges <= queueStats, K_INVALID, "Flight edges require queue statistics");
     if (endpoint.trace) {
         stats.trace = std::make_shared<urma_read::BatchTrace>();
     }
@@ -678,11 +688,27 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
             }
         }
     }
-    const auto cfg = pipeline ? urma_read::PipelineConfig::Select(plan, boundedDepth, minPieces, &capacities)
-                              : urma_read::PipelineConfig{};
+    std::optional<urma_read::CallerWindow> direct;
+    if (callerSqs) {
+        if (urma_read::CallerWindow::Eligible(plan, callerSqs, minPieces)) {
+            alignas(128) static std::atomic<uint64_t> loads{ 0 };
+            direct.emplace(loads, plan, callerSqs, stats);
+            plan.lanes[0] = std::min(plan.lanes[0], capacities[0]);
+            stats.callerSqLanes = plan.lanes[0];
+        } else {
+            stats.callerSqFallbacks = 1;
+        }
+    }
+    const auto cfg = pipeline && !direct
+                         ? urma_read::PipelineConfig::Select(plan, boundedDepth, minPieces, &capacities)
+                         : urma_read::PipelineConfig{};
     const bool independent = cfg.posters > 1;
     if (pipeline) {
-        if (independent) {
+        if (direct) {
+            LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_CALLER_SQ] requested=" << callerSqs
+                                   << " lanes=" << plan.lanes[0] << " base=" << plan.laneBase
+                                   << " shared=" << stats.callerSqShared << " pieces=" << plan.PieceCount();
+        } else if (independent) {
             LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_SQ_PIPELINE] active=1 posters=" << cfg.posters
                                    << " jetties=" << cfg.lanes << " depth=" << cfg.depth
                                    << " pieces=" << plan.PieceCount() << " min_pieces=" << minPieces
@@ -699,7 +725,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                              K_INVALID, "Invalid READ team count, thread budget or missing pipeline CPU list");
     urma_read::PipelineWorkers *team = nullptr;
     urma_read::PipelineWorkers *configured = nullptr;
-    if (pinned) {
+    if (pinned && !direct) {
         CHECK_FAIL_RETURN_STATUS(pipeline && (count == 1 || crossRail), K_INVALID,
                                  "Pinned issuers require independent READ pipelines");
         configured = ReadIssuers();
@@ -719,9 +745,15 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     if (scope) {
         scope->run = urma_read::TraceNowNs();
     }
+    const size_t runDepth = direct ? plan.lanes[0] : boundedDepth;
     auto rc = independent ? urma_read::RunPipelines<Status>(plan, cfg, stats, launch, postOne, waitOne, +ready)
-                          : urma_read::Execute<Status>(plan, stats, post, wait, chain, boundedDepth, refill != 0,
+                          : urma_read::Execute<Status>(plan, stats, post, wait, chain, runDepth, refill != 0,
                                                        readyFirst ? +ready : nullptr, parallel);
+    if (direct) {
+        direct.reset();
+        stats.pipelineCap = static_cast<uint32_t>(boundedDepth);
+        stats.peakPosters = stats.posts != 0;
+    }
     // Release the per-key reader pins before diagnostics or a possible retry.
     pins.reset();
     if (scope) {
@@ -751,7 +783,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                       << " team_join=" << configured->Joined();
         }
     }
-    if (pinned && !dedicated) {
+    if (configured && !dedicated) {
         LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_TEAM] dedicated=0 eligible=" << (team != nullptr)
                                << " posters=" << cfg.posters;
     }
@@ -779,10 +811,26 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         const auto batch = nextBatch.fetch_add(1, std::memory_order_relaxed);
         auto &capture = stats.trace->queues;
         LOG(INFO) << "[URMA_NATIVE_READ_ROUTES] batch=" << batch << " contexts=" << count
-                  << " posters=" << cfg.posters << " routes=" << cfg.Routes() << " pinned=" << pinned
+                  << " posters=" << (plan.callerWindow ? 1 : cfg.posters)
+                  << " routes=" << (plan.callerWindow ? "0" : cfg.Routes()) << " pinned=" << (configured != nullptr)
                   << " dedicated=" << dedicated << " peak_posters=" << stats.peakPosters
                   << " wrs=" << stats.wrs << " posts=" << stats.posts << " peak_wr=" << stats.peakOutstandingWrs;
         if (capture.samples.size() == stats.posts) {
+            if (flightEdges) {
+                size_t sequence = 0;
+                for (const auto &sample : capture.samples) {
+                    std::ostringstream edge;
+                    edge << "[URMA_NATIVE_READ_CHAIN_EDGE] batch=" << batch << " seq=" << sequence++
+                         << " rail=" << sample.rail
+                         << " jetty=" << sample.jetty << " shard=" << sample.shard << " start=" << sample.begin
+                         << " finish=" << sample.end << " returned=" << sample.returned << " wrs=" << sample.wrs
+                         << " groups=";
+                    for (const auto &group : sample.groups) {
+                        edge << group.observed << '/' << group.wrs << ',';
+                    }
+                    LOG(INFO) << edge.str();
+                }
+            }
             capture.Summarize([&](uint32_t rail, uint32_t id, const auto &q, uint64_t head, uint64_t tail) {
                 LOG(INFO) << "[URMA_NATIVE_READ_QUEUE] batch=" << batch << " pipeline=" << independent
                           << " rail=" << rail << " jetty=" << id << " shard=" << q.shard

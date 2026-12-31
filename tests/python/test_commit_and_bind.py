@@ -230,3 +230,29 @@ class NativeRecoveryTest(unittest.TestCase):
         status.is_error.return_value = False
         self.client.recover_native_reads(ticket, dma_fenced=True)
         self.client._client.RecoverNativeReads.assert_called_with(b"opaque\0ticket")
+
+
+class SealBindingTest(unittest.TestCase):
+    def test_native_reply_and_legacy_binding(self):
+
+        kv = KVClient.__new__(KVClient)
+        kv._endpoint = ("worker", 1337)
+        kv._client = Mock(spec=["SetImmutableBatchConfirmed"])
+        data, records = [("data1", b"abc"), ("data2", b"def")], [("r1", b"a"), ("r2", b"b")]
+        self.assertIs(kv._seal_pairs(data, records, None), NotImplemented)
+        kv._client = Mock(spec=["SetImmutableBatchConfirmed", "SetImmutableSealPairs"])
+        backend = kv._client.SetImmutableSealPairs
+        status = Mock()
+        status.is_error.return_value = False
+        outcome = (True, False, True, 10, 4)
+        with patch.object(kv, "_parallel_seals", return_value=object()):
+            backend.return_value = [(status, *outcome)] * 2
+            self.assertEqual(kv._seal_pairs(data, records, None), [outcome] * 2)
+            self.assertTrue(all(v.readonly for v in backend.call_args[0][1]))
+            for wrong in ([], [(status, False, False, True, 0, 0)] * 2,
+                          [(status, True, True, True, 0, 0)] * 2):
+                backend.return_value = wrong
+                with self.assertRaises(RuntimeError):
+                    kv._seal_pairs(data, records, None)
+            with self.assertRaises(ValueError):
+                kv._seal_pairs(data, data, None)

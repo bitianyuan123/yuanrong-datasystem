@@ -516,6 +516,37 @@ class KVClient:
         """Return cumulative native writer activity for this KVClient."""
         return self._seal_pool.stats() if hasattr(self, "_seal_pool") else {}
 
+    def _seal_pairs(self, entries, receipts, groups):
+        """Private decode only. The caller already confirmed every intent on this owner."""
+        keys, buffers = self._immutable_entries(entries, frozen=True)
+        names, records = self._immutable_entries(receipts, frozen=True)
+        if not self.supports_immutable_confirmed or not hasattr(self._client, "SetImmutableSealPairs"):
+            return NotImplemented
+        if len(names) != len(keys) or set(keys).intersection(names):
+            raise ValueError("expected one distinct receipt per object")
+        if groups is not None:
+            if not isinstance(groups, tuple) or len(groups) != len(keys):
+                raise ValueError("expected one grant group per object")
+            for group in groups:
+                self._check_grant_name(group)
+        writers = self._parallel_seals(keys)
+        if writers is None:
+            return NotImplemented
+        replies = self._client.SetImmutableSealPairs(
+            keys, buffers, names, records, *self._endpoint, groups or ("",) * len(keys), writers,
+            os.getenv("DS_NATIVE_SEAL_PROFILE") == "1")
+        if len(replies) != len(keys):
+            raise RuntimeError("incomplete immutable seal response")
+        results = []
+        for index, (status, created, bound, confirmed, data_ns, receipt_ns) in enumerate(replies):
+            if status.is_error():
+                raise RuntimeError(f"seal write failed at index {index}: {status.to_string()}")
+            if (any(type(v) is not bool for v in (created, bound, confirmed)) or (bound and groups is None)
+                    or (confirmed and not created)):
+                raise RuntimeError("invalid immutable seal outcome")
+            results.append((created, bound, confirmed, data_ns, receipt_ns))
+        return results
+
     def set_immutable_batch_confirmed(self, entries, *, durable=False, grant_set=None, trusted=False,
                                       frozen=False, parallel=True):
         """Return (created, installed) per independent NX write, in input order.

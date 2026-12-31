@@ -20,6 +20,71 @@
 #include "datasystem/common/rdma/native_read_plan.h"
 
 namespace datasystem::urma_read {
+// Advisory load per SQ group. Physical credits and completion lifetime belong to the transport.
+class CallerWindow {
+public:
+    static bool Eligible(const Plan &plan, size_t width, size_t minimum)
+    {
+        return width && plan.ports == 1 && plan.fanout == 1 && plan.lanes[0] > 1
+            && plan.rails[0].size() >= minimum && !plan.sqRing && plan.submitters > 1
+            && width <= plan.jettyLimit && plan.jettyLimit % width == 0;
+    }
+
+    CallerWindow(std::atomic<uint64_t> &loads, Plan &plan, size_t width, NativeReadStats &stats) : loads_(loads)
+    {
+        static_assert(MAX_READ_JETTIES <= sizeof(uint64_t));
+        const auto groups = plan.jettyLimit / width;
+        auto current = loads.load(std::memory_order_relaxed);
+        size_t best;
+        uint8_t count;
+        do {
+            best = plan.laneBase % groups;
+            count = Load(current, best);
+            for (size_t i = 1; count && i < groups; ++i) {
+                const size_t candidate = (plan.laneBase + i) % groups;
+                const auto n = Load(current, candidate);
+                if (n < count) {
+                    best = candidate;
+                    count = n;
+                }
+            }
+            if (count == UINT8_MAX) {
+                break;
+            }
+            delta_ = uint64_t{ 1 } << (8 * best);
+        } while (!loads.compare_exchange_weak(current, current + delta_, std::memory_order_relaxed));
+        if (count == UINT8_MAX) {
+            delta_ = 0;
+        }
+        plan.laneBase = best * width;
+        plan.lanes[0] = std::min(width, plan.lanes[0]);
+        plan.callerWindow = true;
+        plan.submitters = 1;
+        stats.callerSqBatches = 1;
+        stats.callerSqShared = count != 0;
+        stats.callerSqLanes = plan.lanes[0];
+    }
+
+    ~CallerWindow()
+    {
+        if (delta_) {
+            loads_.fetch_sub(delta_, std::memory_order_relaxed);
+        }
+    }
+
+    CallerWindow(const CallerWindow &) = delete;
+    CallerWindow &operator=(const CallerWindow &) = delete;
+
+private:
+    static uint8_t Load(uint64_t loads, size_t index)
+    {
+        return static_cast<uint8_t>(loads >> (8 * index));
+    }
+
+    std::atomic<uint64_t> &loads_;
+    uint64_t delta_ = 0;
+};
+
 struct QueuePolicy {
     uint32_t limit = 0;
     uint32_t serialMax = 0;
