@@ -172,6 +172,63 @@ TEST(NativeReadExecutor, ManyProducersKeepBoundedLaneLiveAfterFailures)
     EXPECT_LE(lane.Stats().highWatermark, 8U);
 }
 
+TEST(NativeReadExecutor, BoundedIdleSpinStillParksAndDrains)
+{
+    EXPECT_THROW(native_rows::ReadLane(-1, true, false, 101), std::invalid_argument);
+    native_rows::ReadLane lane(-1, true, true, 4);
+    for (int i = 0; i < 256; ++i) {
+        ASSERT_EQ(lane.Post([i] { return i; }, i % 2).get(), i);
+        if (i % 16 == 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+    const auto stats = lane.Stats();
+    EXPECT_EQ(stats.jobs, 256U);
+    EXPECT_EQ(stats.retireJobs, 128U);
+    EXPECT_GT(stats.spins, 0U);
+    EXPECT_GE(stats.spins, stats.spinHits);
+}
+
+TEST(NativeReadExecutor, TwoTeamsCanOverlapAndReuseAvailableRanks)
+{
+    cpu_set_t mask;
+    ASSERT_EQ(sched_getaffinity(0, sizeof(mask), &mask), 0);
+    if (CPU_COUNT(&mask) < 4) {
+        GTEST_SKIP();
+    }
+    std::array<int, 4> cpu{};
+    std::string list;
+    for (int i = 0, n = 0; i < CPU_SETSIZE && n < 4; ++i) {
+        if (CPU_ISSET(i, &mask)) {
+            list += (n ? "," : "") + std::to_string(i);
+            cpu[n++] = i;
+        }
+    }
+    PipelineWorkers pool(list.c_str(), 2, "0", nullptr, 2);
+    ASSERT_TRUE(pool.Valid());
+    std::promise<void> release, entered;
+    auto latch = release.get_future().share();
+    auto slow = [&](size_t rank) {
+        if (!rank) {
+            entered.set_value();
+        }
+        latch.wait();
+    };
+    auto first = std::async(std::launch::async, [&] { return pool.TryRun(2, slow); });
+    entered.get_future().wait();
+    std::array<int, 2> seen{};
+    auto run = [&](size_t rank) { seen[rank] = sched_getcpu(); };
+    EXPECT_TRUE(pool.TryRun(2, run));
+    EXPECT_EQ(seen[0], cpu[2]);
+    EXPECT_EQ(seen[1], cpu[3]);
+    release.set_value();
+    EXPECT_TRUE(first.get());
+    for (int n = 0; n < 128; ++n) {
+        ASSERT_TRUE(pool.TryRun(2, run));
+        EXPECT_EQ(seen[1], seen[0] == cpu[0] ? cpu[1] : cpu[3]);
+    }
+}
+
 TEST(NativeReadExecutor, ConcurrentCallCanFallbackWithoutQueuing)
 {
     std::array<int, 2> cpus{};

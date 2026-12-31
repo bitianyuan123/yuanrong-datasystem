@@ -195,9 +195,135 @@ TEST(NativeRowIndex, ParallelSnapshotPinsEachGrantAndRejectsRevocation)
     }
 }
 
+TEST(NativeRowIndex, SparseSealsPreservePinnedHistoryAndRevokeIndependently)
+{
+    const auto domain = std::make_shared<Domain>(true, nullptr, true, true, true, true, true);
+    const auto scope = std::make_shared<Scope>(domain);
+    auto table = std::make_shared<Table>(domain, 64);
+    const auto bytes = interleaved.bytes;
+    auto parent = [&](const char *key) { return std::make_shared<Grant>(scope, key, 64 * bytes, bytes); };
+    auto a = parent("a"), b = parent("b"), first = parent("first"), second = parent("second");
+    for (size_t slot = 0; slot < 64; ++slot) {
+        table->Set(slot, slot < 16 ? a : b, slot * bytes, UINT64_MAX);
+    }
+    auto read = [&] {
+        auto sel = Select({ { 0, 64 * 62 + 1, 0 }, { 0, 64 * 19, 1 } }, 64, 2);
+        return Lookup(domain, *sel, { { { 0, table } } }, interleaved, linear, { 2 * linear.bytes });
+    };
+    const auto compact = table->StorageBytes();
+    auto old = read();
+    ASSERT_TRUE(old);
+    table->Set(62, first, 0, 3);
+    table->Set(19, second, bytes, 1);
+    auto stats = table->StorageStats();
+    EXPECT_EQ(stats.at("tail_chunks"), 1U);
+    EXPECT_EQ(stats.at("tail_entries"), 2U);
+    EXPECT_EQ(stats.at("dense_chunks"), 0U);
+    EXPECT_EQ(table->StorageBytes(), compact + 2 * sizeof(Entry));
+    auto fresh = read();
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(old->plan->Key(0), "b");
+    EXPECT_EQ(fresh->plan->Key(0), "first");
+    EXPECT_EQ(fresh->plan->Key(1), "second");
+    table->Set(19, nullptr, 0, 1);
+    ASSERT_TRUE(read());
+    table->Set(19, second, bytes, 1);
+    table->Set(62, first, 0, 1);
+    EXPECT_FALSE(read());
+    table->Set(62, first, 0, 3);
+    table->Set(48, nullptr, 0, 1);
+    EXPECT_EQ(table->StorageStats().at("dense_chunks"), 1U);
+    table->Erase(48);
+    EXPECT_EQ(table->StorageStats().at("tail_entries"), 2U);
+    first->Revoke(0);
+    EXPECT_FALSE(read());
+    EXPECT_FALSE(first->Retire());
+    table->Set(19, b, 19 * bytes, UINT64_MAX);
+    table->Set(62, b, 62 * bytes, UINT64_MAX);
+    ASSERT_TRUE(read());
+    EXPECT_EQ(table->StorageBytes(), compact);
+    table->Clear();
+    EXPECT_EQ(table->StorageBytes(), 0U);
+    EXPECT_FALSE(scope->Close());
+    std::thread release([&] {
+        old->Release();
+        fresh->Release();
+    });
+    release.join();
+    EXPECT_TRUE(first->Retire());
+    EXPECT_TRUE(scope->Close());
+}
+
+TEST(NativeRowIndex, SparseTailPromotionDoesNotKeepEvictedGrantsAlive)
+{
+    const auto domain = std::make_shared<Domain>(true, nullptr, true, true, true, true, true);
+    const auto scope = std::make_shared<Scope>(domain);
+    Table table(domain, 64);
+    auto grant = [&](const char *key) { return std::make_shared<Grant>(scope, key, 64, 64); };
+    auto first = grant("a"), second = grant("b"), low = grant("low"), high = grant("high");
+    table.Set(12, first, 0, 1);
+    table.Set(24, second, 0, 1);
+    table.Set(63, high, 0, 3);
+    table.Set(0, low, 0, 7);
+    ASSERT_EQ(table.StorageStats().at("tail_entries"), 2U);
+    table.Erase(12);
+    table.Erase(24);
+    EXPECT_EQ(first.use_count(), 1);
+    EXPECT_EQ(second.use_count(), 1);
+    EXPECT_EQ(table.StorageStats().at("tail_entries"), 0U);
+    EXPECT_EQ(table.StorageStats().at("two_run_chunks"), 1U);
+    uint64_t offset = 1;
+    ASSERT_EQ(table.FindLocked(63, offset)->grant, high);
+    EXPECT_EQ(offset, 0U);
+    ASSERT_EQ(table.FindLocked(0, offset)->grant, low);
+    EXPECT_EQ(offset, 0U);
+    table.Clear();
+    EXPECT_EQ(low.use_count(), 1);
+    EXPECT_EQ(high.use_count(), 1);
+}
+
+TEST(NativeRowIndex, SparseTailUpdatesMatchDenseOracle)
+{
+    const auto domain = std::make_shared<Domain>(true, nullptr, true, true, true, true, true);
+    auto scope = std::make_shared<Scope>(domain);
+    std::vector<std::shared_ptr<Grant>> parents{ nullptr };
+    for (int i = 0; i < 4; ++i) {
+        parents.push_back(std::make_shared<Grant>(scope, std::to_string(i), 4096, 64));
+    }
+    Table table(domain, 64);
+    std::array<Entry, 64> expected{};
+    std::mt19937 rng(1989);
+    for (size_t i = 0; i < 2048; ++i) {
+        const auto slot = rng() % 64;
+        if (i % 11 == 0) {
+            table.Clear();
+            expected = {};
+        } else if (rng() % 3 == 0) {
+            table.Erase(slot);
+            expected[slot] = {};
+        } else {
+            auto g = parents[rng() % parents.size()];
+            uint64_t offset = g ? (rng() % 64) * 64 : 0;
+            uint64_t mask = rng() | 1;
+            table.Set(slot, g, offset, mask);
+            expected[slot] = { g, offset, mask };
+        }
+        for (size_t j = 0; j < 64; ++j) {
+            uint64_t offset = 0;
+            auto *entry = table.FindLocked(j, offset);
+            ASSERT_EQ(entry != nullptr, expected[j].mask != 0);
+            if (entry) {
+                ASSERT_EQ(entry->grant, expected[j].grant);
+                ASSERT_EQ(offset, expected[j].offset);
+                ASSERT_EQ(entry->mask, expected[j].mask);
+            }
+        }
+    }
+}
+
 TEST(NativeRowIndex, CompactAfterPrivateTailReplacementOrEviction)
 {
-    auto domain = std::make_shared<Domain>(true, nullptr, true, true, true);
+    auto domain = std::make_shared<Domain>(true, nullptr, true, true, true, true, false);
     auto scope = std::make_shared<Scope>(domain);
     auto a = std::make_shared<Grant>(scope, "head", 64 * 512, 512);
     auto b = std::make_shared<Grant>(scope, "next", 64 * 512, 512);
@@ -225,7 +351,7 @@ TEST(NativeRowIndex, CompactAfterPrivateTailReplacementOrEviction)
 
 TEST(NativeRowIndex, SplitChunksPreserveMisalignedExtentsMasksAndPrivateTails)
 {
-    const auto domain = std::make_shared<Domain>(true, nullptr, true, true, false);
+    const auto domain = std::make_shared<Domain>(true, nullptr, true, true, false, true, false);
     const auto scope = std::make_shared<Scope>(domain);
     const auto page = interleaved.bytes;
     const auto a = std::make_shared<Grant>(scope, "a", 64 * page, page);
@@ -808,6 +934,44 @@ TEST(NativeRows, PlaneSgeStaysWithinGrantAndWholeRowOnEachRail)
     urma_read::Plan invalid;
     EXPECT_FALSE(urma_read::Build(rows, 8192, 1752, 583, 1, 0, invalid, 1, 1, true));
     EXPECT_FALSE(urma_read::Build(rows, 8192, 1751, 584, 1, 0, invalid, 1, 1, true));
+}
+
+TEST(NativeRows, ClientOnlySparseExtentCanExceedPackedWireLimit)
+{
+    const Layout uniform{ 64, 64 * 656, { { 0, 656, 656 } } };
+    for (auto n : { 256U, 257U, 1024U, 2048U }) {
+        std::vector<Row> rows;
+        for (uint32_t i = 0; i < n; ++i) {
+            rows.push_back({ 0, i * 2, i });
+        }
+        auto sel = Select(rows, 64, n);
+        for (const auto &layout : { uniform, interleaved }) {
+            std::vector<Slice> slices;
+            for (size_t i = 0; i < sel->pages.size(); ++i) {
+                slices.push_back({ 0, i * layout.bytes });
+            }
+            const auto &dst = layout.bytes == uniform.bytes ? uniform : c4;
+            auto build = [&](bool physical) {
+                RowPolicy policy;
+                policy.directRanges = physical;
+                return Build(*sel, { 64 * layout.bytes }, slices, layout, dst, { 64 * dst.bytes }, policy);
+            };
+            EXPECT_EQ(build(false) != nullptr, n == 256);
+            auto p = build(true);
+            ASSERT_TRUE(p);
+            EXPECT_EQ(p->size, n * (layout.bytes / 64));
+            EXPECT_EQ(p->ranges.size(), n);
+            p->keys = { "extent" };
+            EXPECT_EQ(ValidReadPlan(*p), n == 256);
+            if (FastRowsEnabled()) {
+                p->keys.clear();
+                p->parents.push_back(std::make_shared<ParentName>("extent"));
+                EXPECT_TRUE(ValidReadPlan(*p));
+                p->ranges.back().offset = 0;
+                EXPECT_FALSE(ValidReadPlan(*p));
+            }
+        }
+    }
 }
 
 TEST(NativeRows, FourTimesSixtyFourHasNoReadAmplification)

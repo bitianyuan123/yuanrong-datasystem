@@ -196,6 +196,20 @@
   drains partial submissions before raising. Individual keys may have committed after an error.
   `KVClient.native_seal_stats()` reports cumulative pool activity. `DS_NATIVE_SEAL_PROFILE=1` adds
   submit latency, cumulative queue time and thread CPU time. No wire format or durability change.
+  The first N CPUs of an explicit, distinct CPU budget are used for N writers. KVClient prepares
+  the pool on the calling thread when a standard HiSparseStore enables writers. In HiSparse,
+  `DS_NATIVE_SEAL_PHASE=all|metadata|data` restricts concurrent submission to the selected phase.
+  The unselected phase continues using ordered per-key creation results.
+
+- `HISPARSE_DECODE_DATA_RECEIPT=1` lets `private_decode_request()` use the existing `dr1-`
+  secret for new, confirmed, non-durable standard tails only. It leaves private_request() and
+  restored secrets unchanged. Keep the intent before the data write. Only a confirmed NX reply
+  or verified existing value allows installation. An uncertain result requires owner validation.
+  It cannot be combined with identity-only decode. Test `tests/python/test_hisparse_decode_batch.py`.
+
+- With Client compact chunks, `DS_NATIVE_READ_SPARSE_TAIL=1` keeps two exceptional entries beside
+  each pair of history runs. Further fragmentation expands that chunk to dense storage.
+  `Table::StorageStats` reports sparse_tail, tail_chunks and tail_entries.
 
 - Private standard writes may use `KVClient.set_immutable_batch_confirmed` with frozen buffers.
   Only a positive per-key creation result or a verified grant skips the payload check. Setting
@@ -464,3 +478,12 @@
   synchronous operation. No extra worker process, address export or persistent state is required.
 - Test NativeRowIndex, NativeReadSession and Python test_hisparse_row_scope.py. The paired
   onload_tests campaign includes bw24_shm_faults.py and bw24_shm_windows.py for binding-level tests.
+
+### Client-only interval count
+
+A direct physical plan can select more than 256 nonadjacent intervals from one authorized parent.
+The plan keeps the total 10,000 span and 64 MiB bounds, validates ordered ranges and checks each
+range against its grant. The packed RPC format, Python interval API and Worker proxy retain the
+256-per-key limit. Set `DS_NATIVE_READ_CLIENT_RANGES=0` before creating the client domain to
+reproduce the old planner limit. The direct path requires physical indexing, compact plans and
+fast rows. Table.storage_stats() exposes `client_ranges` as the domain capability.

@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -44,6 +45,8 @@ struct LaneStats {
     uint64_t jobs = 0;
     uint64_t retireJobs = 0;
     uint64_t wakes = 0;
+    uint64_t spins = 0;
+    uint64_t spinHits = 0;
     uint64_t backpressure = 0;
     uint64_t highWatermark = 0;
     uint64_t queueNs = 0;
@@ -53,10 +56,11 @@ struct LaneStats {
 // A lane never calls Python. It drains queued work before destruction, including owner-side retirement.
 class alignas(64) ReadLane final {
 public:
-    explicit ReadLane(int cpu, bool profile = false, bool balance = false) : profile_(profile), balance_(balance)
+    explicit ReadLane(int cpu, bool profile = false, bool balance = false, uint32_t spinUs = 0)
+        : profile_(profile), balance_(balance), spinUs_(spinUs)
     {
         cpu_set_t allowed;
-        if (cpu < -1 || cpu >= CPU_SETSIZE
+        if (spinUs > MAX_SPIN_US || cpu < -1 || cpu >= CPU_SETSIZE
             || (cpu >= 0 && (sched_getaffinity(0, sizeof(allowed), &allowed) || !CPU_ISSET(cpu, &allowed)))) {
             throw std::invalid_argument("Invalid native reader CPU");
         }
@@ -75,6 +79,8 @@ public:
     ReadLane(const ReadLane &) = delete;
     ReadLane &operator=(const ReadLane &) = delete;
     ~ReadLane() { Stop(); }
+
+    static constexpr uint32_t MAX_SPIN_US = 100;
 
     size_t Load() const { return load_.load(std::memory_order_relaxed); }
 
@@ -114,6 +120,9 @@ public:
             }
             jobs_[(head_ + size_) % DEPTH] = std::move(work);
             ++size_;
+            if (spinUs_) {
+                hasWork_.store(true, std::memory_order_relaxed);
+            }
             if (balance_) {
                 load_.store(size_ + busy_, std::memory_order_relaxed);
             }
@@ -146,10 +155,33 @@ private:
         std::packaged_task<T()> task;
     };
 
+    // A hint only. The predicate is always rechecked under mutex_ before parking.
+    void AwaitBurst(std::unique_lock<std::mutex> &guard)
+    {
+        hasWork_.store(false, std::memory_order_relaxed);
+        guard.unlock();
+        const auto end = Now() + spinUs_ * 1000ULL;
+        do {
+            for (unsigned i = 0; i < 16 && !hasWork_.load(std::memory_order_relaxed); ++i) {
+#if defined(__aarch64__)
+                asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+                __builtin_ia32_pause();
+#endif
+            }
+        } while (!hasWork_.load(std::memory_order_relaxed) && Now() < end);
+        guard.lock();
+        if (profile_) {
+            ++counters_.spins;
+            counters_.spinHits += size_ != 0;
+        }
+    }
+
     static constexpr size_t DEPTH = 8;
     void Work()
     {
         (void)pthread_setname_np(pthread_self(), "ds-row-reader");
+        bool warm = false;
         for (;;) {
             std::unique_ptr<WorkItem> work;
             bool notify;
@@ -160,8 +192,13 @@ private:
                         busy_ = false;
                         load_.store(0, std::memory_order_relaxed);
                     }
-                    sleeping_ = true;
-                    pending_.wait(guard, [this] { return size_ || closing_; });
+                    if (warm && spinUs_) {
+                        AwaitBurst(guard);
+                    }
+                    if (!size_ && !closing_) {
+                        sleeping_ = true;
+                        pending_.wait(guard, [this] { return size_ || closing_; });
+                    }
                 }
                 if (!size_) {
                     return;
@@ -183,6 +220,7 @@ private:
                 space_.notify_one();
             }
             work->Run();
+            warm = true;
         }
     }
 
@@ -205,11 +243,13 @@ private:
     size_t size_ = 0;
     const bool profile_;
     const bool balance_;
+    const uint32_t spinUs_;
     bool sleeping_ = false;
     bool busy_ = false;
     size_t blocked_ = 0;
     LaneStats counters_;
     alignas(64) std::atomic<size_t> load_{ 0 };
+    std::atomic<bool> hasWork_{ false };
     bool closing_ = false;
     std::thread thread_;
 };
@@ -224,8 +264,16 @@ public:
         if (cpus.empty() || cpus.size() > maxLanes) {
             throw std::invalid_argument("Expected 1..8 native readers");
         }
+        uint32_t spinUs = 0;
+        if (const auto *v = std::getenv("DS_NATIVE_READ_LANE_SPIN_US")) {
+            const auto end = v + std::char_traits<char>::length(v);
+            const auto rc = std::from_chars(v, end, spinUs);
+            if (rc.ec != std::errc{} || rc.ptr != end || spinUs > ReadLane::MAX_SPIN_US) {
+                throw std::invalid_argument("Expected reader spin budget of 0..100 us");
+            }
+        }
         for (auto cpu : cpus) {
-            lanes_.emplace_back(std::make_shared<ReadLane>(cpu, profile, balance_));
+            lanes_.emplace_back(std::make_shared<ReadLane>(cpu, profile, balance_, spinUs));
         }
     }
 
@@ -258,12 +306,15 @@ public:
             all.jobs += s.jobs;
             all.retireJobs += s.retireJobs;
             all.wakes += s.wakes;
+            all.spins += s.spins;
+            all.spinHits += s.spinHits;
             all.backpressure += s.backpressure;
             all.highWatermark = std::max(all.highWatermark, s.highWatermark);
             all.queueNs += s.queueNs;
             all.retireQueueNs += s.retireQueueNs;
         }
         return { { "read_index_lane_jobs", all.jobs }, { "read_index_lane_retire_jobs", all.retireJobs },
+                 { "read_index_lane_spins", all.spins }, { "read_index_lane_spin_hits", all.spinHits },
                  { "read_index_lane_wakes", all.wakes }, { "read_index_lane_backpressure", all.backpressure },
                  { "read_index_lane_high_watermark", all.highWatermark }, { "read_index_lane_queue_ns", all.queueNs },
                  { "read_index_lane_retire_queue_ns", all.retireQueueNs } };

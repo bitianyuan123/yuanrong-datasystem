@@ -461,6 +461,10 @@ class KVClient:
     def supports_immutable_groups(self):
         return self.supports_immutable_confirmed and callable(getattr(self._client, "SetImmutableBatchConfirmedGroups", None))
 
+    def prepare_native_seals(self):
+        """Build pinned lanes from the caller's allowed CPUs before entering a seal worker."""
+        self._parallel_seals(None)
+
     def _parallel_seals(self, keys):
         config = getattr(self, "_seal_config", None)
         if config is None:
@@ -471,13 +475,14 @@ class KVClient:
                 raise ValueError("invalid seal writers, minimum batch size or chunk")
             config = self._seal_config = (writers, minimum, chunk)
         writers, minimum, chunk = config
-        if not writers or len(keys) < minimum:
+        if not writers or (keys is not None and len(keys) < minimum):
             return None
         if not hasattr(self, "_seal_pool"):
             configured = os.getenv("DS_NATIVE_SEAL_CPUS")
             cpus = [int(c) for c in configured.split(",")] if configured else [-1] * writers
-            if configured and (len(cpus) != writers or min(cpus) < 0 or len(set(cpus)) != writers):
-                raise ValueError("expected one distinct CPU per native seal writer")
+            if configured and (len(cpus) < writers or min(cpus) < 0 or len(set(cpus)) != len(cpus)):
+                raise ValueError("insufficient or duplicate native seal CPU budget")
+            cpus = cpus[:writers]
             if not hasattr(ds, "_SealWriters") or not hasattr(self._client, "SetImmutableBatchConfirmedParallel"):
                 raise NotImplementedError("native seal writers require matching bindings")
             self.__dict__.setdefault("_seal_pool", ds._SealWriters(cpus, chunk))
@@ -487,7 +492,8 @@ class KVClient:
         """Return cumulative native writer activity for this KVClient."""
         return self._seal_pool.stats() if hasattr(self, "_seal_pool") else {}
 
-    def set_immutable_batch_confirmed(self, entries, *, durable=False, grant_set=None, trusted=False, frozen=False):
+    def set_immutable_batch_confirmed(self, entries, *, durable=False, grant_set=None, trusted=False,
+                                      frozen=False, parallel=True):
         """Return (created, installed) per independent NX write, in input order.
 
         Only a confirmed new publication sets created. Existing keys, retries and
@@ -496,9 +502,10 @@ class KVClient:
         A failure can leave a partially committed batch and outstanding grants.
         With frozen=True, callers must prohibit all alias writes until this call
         finishes. The read-only buffer exports keep the storage alive across RPCs.
+        Set parallel=False to keep a phase off the native writer lanes.
         """
-        if type(durable) is not bool or type(frozen) is not bool or type(trusted) is not bool:
-            raise TypeError("durable, frozen and trusted must be bool")
+        if any(type(flag) is not bool for flag in (durable, frozen, trusted, parallel)):
+            raise TypeError("durable, frozen, trusted and parallel must be bool")
         if grant_set is not None:
             if not trusted or durable:
                 raise ValueError("commit-and-bind requires explicit trust and in-memory objects")
@@ -515,7 +522,7 @@ class KVClient:
         mode = WriteMode.WRITE_THROUGH_L2_CACHE if durable else WriteMode.NONE_L2_CACHE
         if isinstance(grant_set, tuple) and len(grant_set) != len(keys):
             raise ValueError("one grant group per immutable key is required")
-        writers = self._parallel_seals(keys) if frozen and not durable and len(keys) > 1 else None
+        writers = self._parallel_seals(keys) if parallel and frozen and not durable and len(keys) > 1 else None
         if writers is not None:
             groups = grant_set if isinstance(grant_set, tuple) else (grant_set or "",) * len(keys)
             replies = self._client.SetImmutableBatchConfirmedParallel(

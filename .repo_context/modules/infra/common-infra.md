@@ -309,3 +309,14 @@ When this document gets too large, split it in this order:
 2. `shared-memory.md`
 3. `kvstore-backends.md`
 4. `device-and-rdma.md`
+
+### HiSparse indexed READ worker scheduling
+
+- `native_read_executor.h` supports opt-in `DS_NATIVE_READ_TEAM_HANDSHAKE=1`. A single caller owns
+  the ranks until every rank joins. The shared futex word holds the running and parked bits.
+  Multi-team dispatch tries the last successful team first, then scans the remaining teams without waiting.
+- `native_row_pipeline.h` accepts `DS_NATIVE_READ_LANE_SPIN_US=0..100` (default 0). Readers may spin
+  between jobs only. A mutex-protected predicate governs sleep and shutdown. Queue stats require
+  `DS_NATIVE_READ_LANE_STATS=1`. Reader wait and issuer wait are independent of hardware CQ polling.
+- Exercise `tests/ut/common/rdma/native_read_executor_test.cpp` with both handshake settings,
+  four allowed CPUs for the two-team test and no device dependency. Keep team and poll masks disjoint.

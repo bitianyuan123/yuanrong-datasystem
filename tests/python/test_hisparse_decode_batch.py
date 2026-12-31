@@ -88,3 +88,94 @@ class DecodeBatchTest(unittest.TestCase):
             w.store.abort(w)
         self.a.close()
         self.b.close()
+
+    @patch.dict(os.environ, HISPARSE_PRIVATE_DATA_RECEIPT="0", HISPARSE_DECODE_DATA_RECEIPT="1")
+    def test_only_fresh_decode_requests_use_owner_data_receipts(self):
+        kv = Writer()
+        kv.calls = []
+        parent = HiSparseStore(kv, 8192, native_read_mode="client", native_read_trusted=True,
+                               native_commit_bind=True, profile=True, integrity_mode="standard")
+        history = parent.private_request()
+        self.assertFalse(history.secret.startswith("dr1-"))
+        history.close()
+        a, b = parent.private_decode_request(), parent.private_decode_request()
+        self.assertTrue(a.secret.startswith("dr1-"))
+        leases = [req.store.begin_decode_write("page", memoryview(data))
+                  for req, data in ((a, b"first"), (b, b"other"))]
+        refs = a.store.commit_decode_batch(leases)
+        self.assertEqual(kv.calls, [2, 2])
+        self.assertFalse(kv.reads)
+        self.assertEqual(len(kv.groups), 2)
+        stats = parent.profile_snapshot()
+        self.assertEqual(stats["write_data_receipts"], 2)
+        self.assertFalse(stats.get("write_receipt_set_keys"))
+        self.assertEqual(a.store.query_commit("page"), refs[0])
+        restored = parent.private_request(a.secret)
+        self.assertEqual(restored.store.query_commit("page"), refs[0])
+        a.close()
+        self.assertNotIn(refs[0].key, kv.values)
+        self.assertEqual(kv.values[refs[1].key], b"other")
+        restored.store.purge_offline([])
+        b.close()
+        self.assertFalse(kv.values)
+
+    @patch.dict(os.environ, HISPARSE_PRIVATE_DATA_RECEIPT="0", HISPARSE_DECODE_DATA_RECEIPT="1")
+    def test_unconfirmed_or_strict_mode_preserves_old_receipts(self):
+        kv = Writer()
+        for mode, confirm in (("strict", "1"), ("standard", "0")):
+            with patch.dict(os.environ, HISPARSE_CONFIRM_CREATED=confirm):
+                parent = HiSparseStore(kv, 8192, integrity_mode=mode)
+                req = parent.private_decode_request()
+                self.assertFalse(req.secret.startswith("dr1-"))
+                req.close()
+
+    def test_parallel_policy_limits_the_target_phase_only(self):
+        class RecordingWriter(Writer):
+            def prepare_native_seals(self):
+                self.ready = True
+
+            def set_immutable_batch_confirmed(self, entries, *, parallel=True, **kwargs):
+                self.parallel.append(parallel)
+                return super().set_immutable_batch_confirmed(entries, **kwargs)
+
+        for phase, expected in (("data", [False, True, False]), ("metadata", [True, False, True]),
+                                ("all", [True, True, True])):
+            kv = RecordingWriter()
+            kv.calls, kv.parallel = [], []
+            with patch.dict(os.environ, DS_NATIVE_SEAL_PHASE=phase, DS_NATIVE_SEAL_WRITERS="2",
+                            HISPARSE_REUSE_PRIVATE_CONFIG="1", HISPARSE_PRIVATE_DATA_RECEIPT="0"):
+                parent = HiSparseStore(kv, 8192, integrity_mode="standard")
+                self.assertTrue(kv.ready)
+                a, b = parent.private_request(), parent.private_request()
+                pages = [owner.store.begin_decode_write("id", memoryview(b"kv")) for owner in (a, b)]
+                refs = a.store.commit_decode_batch(pages)
+                self.assertEqual(kv.parallel, expected)
+                self.assertEqual(a.store.query_commit("id"), refs[0])
+                self.assertEqual(b.store.query_commit("id"), refs[1])
+                a.close()
+                b.close()
+                self.assertFalse(kv.values)
+
+    @patch.dict(os.environ, HISPARSE_DECODE_DATA_RECEIPT="1", HISPARSE_REUSE_PRIVATE_CONFIG="1")
+    def test_fresh_decode_failure_keeps_original_grant_identity_until_recovery(self):
+        kv = Writer()
+        kv.calls = []
+        parent = HiSparseStore(kv, 8192, native_read_mode="client", native_read_trusted=True,
+                               native_commit_bind=True, profile=True, integrity_mode="standard")
+        a, b = parent.private_decode_request(), parent.private_decode_request()
+        pages = [req.store.begin_decode_write("id", memoryview(data)) for req, data in ((a, b"123"), (b, b"456"))]
+        kv.lose = True
+        with self.assertRaisesRegex(RuntimeError, "lost at owner"):
+            a.store.commit_decode_batch(pages)
+        self.assertIsNone(b.store.query_commit("id"))
+        previous = a.store.query_commit("id")
+        self.assertIsNotNone(previous)
+        self.assertEqual(parent.window_used, 6)
+        refs = a.store.commit_decode_batch(pages)
+        self.assertEqual(refs[0], previous)
+        self.assertEqual(parent.window_used, 0)
+        self.assertEqual(b.store.query_commit("id"), refs[1])
+        a.close()
+        b.close()
+        self.assertFalse(kv.values)
+        self.assertFalse(kv.groups)
