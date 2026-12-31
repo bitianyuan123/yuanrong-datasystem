@@ -165,15 +165,25 @@ def _page_digest(digests, slot):
 
 
 class _SlicePermissions:
-    def __init__(self, singles, runs):
+    def __init__(self, singles, runs, *, bitmap=False):
         self.singles = frozenset(singles)
         self.parents = {}
+        self.bitmap = bitmap
         for ref, start, size, count, digests in runs:
-            self.parents.setdefault(ref, []).append((start, start + size * count, size, digests))
+            if bitmap:
+                if digests is not None:
+                    raise ValueError("page digests require explicit permissions")
+                key = ref, size
+                self.parents[key] = self.parents.get(key, 0) | (((1 << count) - 1) << (start // size))
+            else:
+                self.parents.setdefault(ref, []).append((start, start + size * count, size, digests))
 
     def __contains__(self, ref):
         if type(ref) is not PageSlice:
             return ref in self.singles
+        if self.bitmap:
+            bits = self.parents.get((ref.parent, ref.size), 0)
+            return ref.digest is None and bool(bits & (1 << (ref.offset // ref.size)))
         for start, end, size, digests in self.parents.get(ref.parent, ()):
             delta = ref.offset - start
             if ref.size == size and delta >= 0 and ref.offset + size <= end and delta % size == 0:
@@ -248,7 +258,7 @@ class _SliceTable(Mapping):
             raise ValueError("invalid extent directory")
         return payload[cls._header.size:end], (magic, payload[end:])
 
-    def __init__(self, physical, directory, private):
+    def __init__(self, physical, directory, private, *, bitmap=False, fast_index=False):
         magic, data = directory
         legacy = magic == b"HSP3"
         self._singles = {name: ref for name, ref in physical.items() if not name.startswith("\0")}
@@ -291,13 +301,28 @@ class _SliceTable(Mapping):
             if any(a[1] > b[0] for a, b in zip(runs, runs[1:])):
                 raise ValueError("overlapping roles")
             self._axes[axis] = tuple(row[0] for row in runs), runs
+        self._fast_index = fast_index and not legacy
+        self._one_axis = None
+        if self._fast_index and len(self._axes) == 1:
+            (prefix, suffix), item = next(iter(self._axes.items()))
+            self._one_axis = (prefix, suffix, item)
         if any(self._find(name) is not None for name in self._singles):
             raise ValueError("duplicate logical page")
-        self.allowed = _SlicePermissions((v for v in self._singles.values() if type(v) is ObjectRef), permissions)
+        singles = (v for v in self._singles.values() if type(v) is ObjectRef)
+        self.allowed = _SlicePermissions(singles, permissions, bitmap=bitmap and not legacy)
 
     def _find(self, name):
-        axis, ordinal = _role_axis(name)
-        item = self._axes.get(axis)
+        if self._one_axis is not None:
+            prefix, suffix, item = self._one_axis
+            if not name.startswith(prefix) or not name.endswith(suffix):
+                return None
+            number = name[len(prefix):len(name) - len(suffix)]
+            if not number.isascii() or not number.isdecimal() or (len(number) > 1 and number[0] == "0"):
+                return None
+            ordinal = int(number)
+        else:
+            axis, ordinal = _role_axis(name)
+            item = self._axes.get(axis)
         if item:
             i = bisect_right(item[0], ordinal) - 1
             if i >= 0 and ordinal < item[1][i][1]:
@@ -324,7 +349,16 @@ class _SliceTable(Mapping):
         if match is None:
             raise KeyError(name)
         (_, _, parent, offset, size, digests), i = match
-        return PageSlice(parent, offset + i * size, size, _page_digest(digests, i))
+        offset += i * size
+        if not self._fast_index:
+            return PageSlice(parent, offset, size, _page_digest(digests, i))
+        # HSP4 validated the parent, stride, first slot and end of this immutable run at admission.
+        page = object.__new__(PageSlice)
+        object.__setattr__(page, "parent", parent)
+        object.__setattr__(page, "offset", offset)
+        object.__setattr__(page, "size", size)
+        object.__setattr__(page, "digest", None)
+        return page
 
     def parent_for(self, name):
         if name in self._singles:
@@ -1056,6 +1090,41 @@ class _RowIndex:
         self._store = store
         self._domain = domain
         self._table = domain.table(page_rows)
+        self.batch_history = (os.getenv("DS_NATIVE_READ_INSTALL_SLICES") == "1"
+                              and hasattr(self._table, "install_slices"))
+        self.history_batches = 0
+
+    def install_history(self, pages, owner, refs, masks):
+        """Install fresh transferred slices. False requests scalar fallback, exceptions invalidate the index."""
+        if not self.batch_history or not pages or len(pages) != len(refs) or len(pages) != len(masks):
+            return False
+        scope = self._store._check_read_scope(owner)
+        if type(scope) is not _GrantedStore or any(type(ref) is not PageSlice for ref in refs):
+            return False
+        if scope._reads.row_domain is not self._domain or len(set(pages)) != len(pages):
+            return False
+        with scope._lock:
+            if scope._closed:
+                raise ValueError("private request closed")
+            scope._require_mutable()
+            groups = []
+            last = None
+            for i, ref in enumerate(refs):
+                scope._check_ref(ref)
+                parent = ref.parent
+                if last is not parent or ref.size != refs[i - 1].size or i - groups[-1][0] == 1024:
+                    if parent.chunk_bytes or scope.requires_full_verification(parent):
+                        return False
+                    groups.append((i, parent))
+                    last = parent
+            for k, (start, parent) in enumerate(groups):
+                end = groups[k + 1][0] if k + 1 < len(groups) else len(pages)
+                size = refs[start].size
+                grant = scope._index_grant(self._domain, (parent.key, size), parent, size)
+                self._table.install_slices(grant, pages[start:end], [r.offset for r in refs[start:end]],
+                                           masks[start:end])
+                self.history_batches += 1
+        return True
 
     def set(self, page_id, owner, ref, valid_mask):
         try:
@@ -2117,6 +2186,11 @@ class HiSparseStore:
             raise ValueError("HISPARSE_CONFIRM_CREATED must be 0 or 1")
         self._private_confirm = (confirm == "1" and mode == "standard" and not durable
                                  and getattr(self._writer, "supports_immutable_confirmed", False) is True)
+        self._pd_confirm = self._private_confirm and os.getenv("DS_NATIVE_PD_CONFIRM") == "1"
+        self._pd_batch = os.getenv("DS_NATIVE_PD_BATCH") == "1"
+        self._pd_bitmap = os.getenv("DS_NATIVE_PD_BITMAP") == "1"
+        self._pd_index = os.getenv("DS_NATIVE_PD_INDEX") == "1"
+        self._pd_profile = os.getenv("DS_NATIVE_PD_PROFILE") == "1"
         self._seal_phase = os.getenv("DS_NATIVE_SEAL_PHASE", "all")
         if self._seal_phase not in ("all", "metadata", "data"):
             raise ValueError("expected DS_NATIVE_SEAL_PHASE=all, metadata or data")
@@ -2145,6 +2219,7 @@ class HiSparseStore:
                 "_expected_owner_id", "_device_read_provider", "_host_cache_provider", "rh2d_mode",
                 "_packed_singletons", "_ds_packed", "_pair_read", "_span_view", "_plan_trace", "_private_confirm",
                 "_private_data_receipts", "_decode_data_receipts", "_seal_phase",
+                "_pd_batch", "_pd_bitmap", "_pd_confirm", "_pd_index", "_pd_profile",
                 "durable", "integrity_mode", "integrity_sample_bps",
                 "sparse_chunk_bytes", "sparse_index_max_bps",
             )
@@ -3780,15 +3855,27 @@ class HiSparseStore:
         return output
 
     def _owner_records(self, *keys):
+        trace = self._profile if self._pd_profile else None
+        if trace:
+            start = perf_counter_ns()
         present = self._present(self._writer, list(keys))
+        if trace:
+            checked = perf_counter_ns()
         if len(present) != len(keys):
             raise RuntimeError("incomplete handoff lookup")
         found = [key for key, exists in zip(keys, present) if exists]
         values = self._writer.get(found) if found else []
         if len(values) != len(found) or any(v is None for v in values):
             raise RuntimeError("incomplete handoff read; retry")
+        if trace:
+            fetched = perf_counter_ns()
         records = dict(zip(found, values))
-        return [json.loads(records[key]) if key in records else None for key in keys]
+        result = [json.loads(records[key]) if key in records else None for key in keys]
+        if trace:
+            trace.add(pd_lookup_calls=1, pd_lookup_keys=len(keys), pd_lookup_ns=checked - start,
+                      pd_get_calls=int(bool(found)), pd_get_keys=len(found), pd_get_ns=fetched - checked,
+                      pd_decode_ns=perf_counter_ns() - fetched)
+        return result
 
     def publish_request(self, ticket, entries, metadata):
         """Transfer exclusive private scopes and reference immutable public pages, root last."""
@@ -4049,21 +4136,25 @@ class _PrivateStore(HiSparseStore):
                 identity = parent.op_id
                 if identity not in self._ops or (type(ref) is ObjectRef and parent in self._extents):
                     return False
-            if self._indexed_scope is None:
-                self._indexed_scope = domain.scope()
-                self._indexed_parents = {}
-            if identity not in self._indexed_parents:
-                grant = self._indexed_scope.parent(parent.key, parent.size, ref.size)
-                self._indexed_parents[identity] = parent, grant
-            else:
-                entry = self._indexed_parents[identity]
-                if entry is None:
-                    raise BufferError("private row parent is retiring")
-                bound, grant = entry
-                if bound is not parent and bound != parent:
-                    raise CommitConflict("different native row parent for one operation")
+            grant = self._index_grant(domain, identity, parent, ref.size)
             table.set(page_id, grant, ref.offset if type(ref) is PageSlice else 0, valid_mask)
             return True
+
+    def _index_grant(self, domain, identity, parent, page_bytes):
+        if self._indexed_scope is None:
+            self._indexed_scope = domain.scope()
+            self._indexed_parents = {}
+        if identity not in self._indexed_parents:
+            grant = self._indexed_scope.parent(parent.key, parent.size, page_bytes)
+            self._indexed_parents[identity] = parent, grant
+        else:
+            entry = self._indexed_parents[identity]
+            if entry is None:
+                raise BufferError("private row parent is retiring")
+            bound, grant = entry
+            if bound is not parent and bound != parent:
+                raise CommitConflict("different native row parent for one operation")
+        return grant
 
     def _close_row_scope(self):
         if self._indexed_scope is not None:
@@ -5130,7 +5221,7 @@ class _Adoption(_SnapshotReader):
             self._drain()
             self._drop_holds()
             if self._request:
-                self._parent._checked_record(self._request.released, {"drained": True})
+                self._request.record(self._request.released, {"drained": True})
                 self._request.collect("decoder")
             else:
                 self._parent._delete_existing([self._legacy_offer])
@@ -5154,12 +5245,24 @@ def _retire_objects(parent, private):
 def _checked_group(parent, entries):
     for start in range(0, len(entries), 256):
         group = entries[start:start + 256]
-        if getattr(parent._writer, "supports_immutable_batch", False) is True:
+        if parent._pd_confirm:
+            outcomes = parent._confirmed_set(group, phase="metadata")
+            pending = [entry for entry, (created, _) in zip(group, outcomes) if not created]
+            if parent._profile:
+                parent._profile.add(pd_control_created=len(group) - len(pending),
+                                    pd_control_reconciled=len(pending))
+            if not pending:
+                continue
+            group = pending
+        elif getattr(parent._writer, "supports_immutable_batch", False) is True:
             parent._writer.set_immutable_batch(group, durable=parent.durable)
         else:
             for key, data in group:
                 parent._writer.set_immutable(key, data, durable=parent.durable)
-        if list(parent._writer.get([key for key, _ in group])) != [data for _, data in group]:
+        actual = list(parent._writer.get([key for key, _ in group]))
+        if parent._pd_confirm and (len(actual) != len(group) or any(data is None for data in actual)):
+            raise RuntimeError("incomplete control record read; retry")
+        if actual != [data for _, data in group]:
             raise CommitConflict("request metadata changed or incomplete")
 
 
@@ -5269,13 +5372,41 @@ class _RequestOffer:
     def _part(self, number):
         return self.parent._key("pd-index", f"{self.identity}/{number}")
 
-    def status(self):
-        end, gate, root = self.parent._owner_records(self.end, self.gate, self.root)
+    def record(self, key, value):
+        if self.parent._pd_confirm:
+            _checked_group(self.parent, [(key, _encode(value))])
+        else:
+            self.parent._checked_record(key, value)
+
+    @staticmethod
+    def _state(end, gate, root):
         if end:
             return end["state"]
         if gate:
             return gate["state"]
         return "offered" if root else "missing"
+
+    def status(self):
+        return self._state(*self.parent._owner_records(self.end, self.gate, self.root))
+
+    def _inventory(self, *, claim):
+        # The reads are not a transaction. The exclusive gate and the live dependency remain mandatory.
+        p = self.parent
+        if p._pd_batch:
+            end, gate, root, reservation = p._owner_records(self.end, self.gate, self.root, self.intent)
+            status = self._state(end, gate, root)
+            if p._profile:
+                p._profile.add(pd_inventory_batches=1)
+        else:
+            status = self.status()
+        terminal = status in ("cancelled", "acked", "aborted")
+        if claim and terminal:
+            raise CommitConflict("request no longer claimable")
+        if not claim and not terminal:
+            raise BufferError("request is still live")
+        if not p._pd_batch:
+            root, reservation = p._owner_records(self.root, self.intent)
+        return status, root, reservation
 
     def publish(self, entries, metadata):
         if not isinstance(metadata, dict) or not isinstance(entries, Mapping) or not entries:
@@ -5345,7 +5476,7 @@ class _RequestOffer:
                         store._check_ref(ref)
             for store in scopes.values():
                 store._close_row_scope()
-            p._checked_record(self.intent, root)
+            self.record(self.intent, root)
             status = self.status()
             if status in ("cancelled", "aborted", "acked"):
                 raise CommitConflict("request already terminated")
@@ -5376,9 +5507,12 @@ class _RequestOffer:
                 raise CommitConflict("different request root")
         return self
 
-    def load(self):
+    def load(self, *, claim=False):
         p = self.parent
-        root, reservation = p._owner_records(self.root, self.intent)
+        if claim:
+            _, root, reservation = self._inventory(claim=True)
+        else:
+            root, reservation = p._owner_records(self.root, self.intent)
         if root is None:
             raise KeyError("request was not published or has retired")
         if root != reservation or type(root["parts"]) is not int or not 0 < root["parts"] <= _NATIVE_GET_LIMIT:
@@ -5413,14 +5547,14 @@ class _RequestOffer:
                     raise ValueError("terminal decode pages cannot be transferred")
                 scope._check_ref(ref)
         if runs is not None:
-            shards = _SliceTable(shards, runs, private)
+            shards = _SliceTable(shards, runs, private, bitmap=p._pd_bitmap, fast_index=p._pd_index)
         return metadata, shards, private
 
     def cancel(self):
         if self.status() == "missing":
             raise KeyError("no published request")
         try:
-            self.parent._checked_record(self.gate, {"state": "cancelled"})
+            self.record(self.gate, {"state": "cancelled"})
         except CommitConflict:
             return False
         return True
@@ -5461,10 +5595,7 @@ class _RequestOffer:
         p = self.parent
         retired, = p._owner_records(self.retired)
         if not retired:
-            status = self.status()
-            if status not in ("cancelled", "aborted", "acked"):
-                raise BufferError("request is still live")
-            root, reservation = p._owner_records(self.root, self.intent)
+            status, root, reservation = self._inventory(claim=False)
             if not reservation or (root != reservation and not (offline and not root and status == "cancelled")):
                 raise CommitConflict("missing or inconsistent retirement inventory")
             sources = reservation.get("sources")
@@ -5481,7 +5612,7 @@ class _RequestOffer:
                     store._discard_group(extra[i:i + 500])
             retired = {"parts": reservation["parts"], "sources": sources if root else sealed,
                        "adopted": status == "acked", "digest": digest}
-            p._checked_record(self.retired, retired)
+            self.record(self.retired, retired)
         self.collect("producer", offline=offline)
 
     def _unlink(self, keys):
@@ -5505,7 +5636,7 @@ class _RequestOffer:
             return
         if not offline:
             try:
-                p._checked_record(self.collector, {"role": role})
+                self.record(self.collector, {"role": role})
             except CommitConflict:
                 return
         # DS can collect descendants itself, or reject deletion until the last parent disappears.
@@ -5522,7 +5653,7 @@ class _RequestOffer:
                     pending.clear()
         if pending:
             self._retire_batch(pending)
-        p._checked_record(self.collected, {"done": True})
+        self.record(self.collected, {"done": True})
 
     def _retire_batch(self, batch):
         p = self.parent
@@ -5548,14 +5679,14 @@ class _RequestOffer:
         if session and p._request_registry and p._request_registry.session_id == session:
             raise BufferError("use the live claimant to retry or isolate it before offline recovery")
         if not gate:
-            p._checked_record(self.gate, {"state": "cancelled"})
+            self.record(self.gate, {"state": "cancelled"})
         elif gate["state"] == "claimed":
             if not session:
                 raise CommitConflict("missing decoder session")
             if not end:
-                p._checked_record(self.end, dict(gate, state="aborted"))
+                self.record(self.end, dict(gate, state="aborted"))
             elif end == dict(gate, state="acked"):
-                p._checked_record(self.released, {"drained": True})
+                self.record(self.released, {"drained": True})
             elif end != dict(gate, state="aborted"):
                 raise CommitConflict("wrong terminal session")
         self.finish(offline=True)
@@ -5601,12 +5732,10 @@ class _RequestClaim:
             if self._verdict:
                 raise CommitConflict("request claim concluded")
             if self._private is None:
-                if self._offer.status() in ("cancelled", "acked", "aborted"):
-                    raise CommitConflict("request no longer claimable")
-                metadata, shards, private = self._offer.load()
+                metadata, shards, private = self._offer.load(claim=True)
                 if expected_metadata is not None and metadata != expected_metadata:
                     raise ValueError("HiSparse P/D prompt, generation or layout mismatch")
-                self._offer.parent._checked_record(self._offer.gate, self._gate)
+                self._offer.record(self._offer.gate, self._gate)
                 self._private = private
                 self.metadata = metadata
                 self.shards = shards if isinstance(shards, _SliceTable) else MappingProxyType(shards)
@@ -5635,7 +5764,7 @@ class _RequestClaim:
             if verdict == "aborted" and self._adoption:
                 self._adoption._resolve(False)
             self._verdict = verdict
-            self._offer.parent._checked_record(self._offer.end, dict(self._gate, state=verdict))
+            self._offer.record(self._offer.end, dict(self._gate, state=verdict))
             if verdict == "acked":
                 self._adoption._resolve(True)
             self._registry.remove(self)

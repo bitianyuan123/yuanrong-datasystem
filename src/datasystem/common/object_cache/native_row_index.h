@@ -204,18 +204,42 @@ public:
             }
             grantSlot = grant->Slot(offset);
         }
-        const auto id = page / WIDTH;
-        auto &chunk = chunks_[id];
-        chunk.Put(page % WIDTH, { grant, offset, mask }, *domain);
-        if (grant) {
-            grant->live.set(grantSlot);
+        PublishOnExit change{ *this };
+        PutLocked(page, grant, offset, mask, grantSlot);
+    }
+
+    // Initial publication only. The caller owns the logical table and discards this index on allocation failure.
+    void InstallSlices(const std::shared_ptr<Grant> &grant, const std::vector<uint64_t> &pages,
+                       const std::vector<uint64_t> &offsets, const std::vector<uint64_t> &masks)
+    {
+        if (!grant || pages.empty() || pages.size() > grant->live.size() || pages.size() != offsets.size()
+            || pages.size() != masks.size() || grant->scope->domain != domain) {
+            throw std::invalid_argument("Invalid native history batch");
         }
-        PublishRevision();
-        if (domain->clientIndex && id < DirectLimit() && id <= 2 * chunks_.size()) {
-            if (id >= direct_.size()) {
-                direct_.resize(id + 1);
+        const bool ordered = std::is_sorted(pages.begin(), pages.end(), std::less<uint64_t>());
+        if ((ordered && std::adjacent_find(pages.begin(), pages.end()) != pages.end())
+            || (!ordered && std::unordered_set<uint64_t>(pages.begin(), pages.end()).size() != pages.size())) {
+            throw std::invalid_argument("Duplicate native history page");
+        }
+        for (size_t i = 0; i < pages.size(); ++i) {
+            grant->Slot(offsets[i]);
+            if (!masks[i] || (pageRows < 64 && (masks[i] >> pageRows))) {
+                throw std::invalid_argument("Invalid native history mask");
             }
-            direct_[id] = &chunk;
+        }
+        Domain::Update lock(*domain);
+        if (grant->scope->closed || grant->retired) {
+            throw std::invalid_argument("Invalid native history authority");
+        }
+        uint64_t offset;
+        for (auto page : pages) {
+            if (FindLocked(page, offset)) {
+                throw std::invalid_argument("Native history page already installed");
+            }
+        }
+        PublishOnExit change{ *this };
+        for (size_t i = 0; i < pages.size(); ++i) {
+            PutLocked(pages[i], grant, offsets[i], masks[i], offsets[i] / grant->pageBytes);
         }
     }
 
@@ -338,6 +362,28 @@ public:
     const uint64_t pageRows;
 
 private:
+    struct PublishOnExit {
+        Table &table;
+        ~PublishOnExit() { table.PublishRevision(); }
+    };
+
+    void PutLocked(uint64_t page, const std::shared_ptr<Grant> &grant, uint64_t offset, uint64_t mask,
+                   size_t grantSlot)
+    {
+        const auto id = page / WIDTH;
+        auto &chunk = chunks_[id];
+        chunk.Put(page % WIDTH, { grant, offset, mask }, *domain);
+        if (grant) {
+            grant->live.set(grantSlot);
+        }
+        if (domain->clientIndex && id < DirectLimit() && id <= 2 * chunks_.size()) {
+            if (id >= direct_.size()) {
+                direct_.resize(id + 1);
+            }
+            direct_[id] = &chunk;
+        }
+    }
+
     void PublishRevision()
     {
         // Domain::Update serializes writers. A queued reader only needs a change detector.

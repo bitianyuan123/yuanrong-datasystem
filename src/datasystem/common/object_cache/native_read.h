@@ -1111,6 +1111,7 @@ public:
 
 private:
     std::vector<NativeReadSpan> spans_;
+    urma_read::ReadVectorCache<NativeReadSpan> scratch_{ &spans_ };
     uint64_t total_ = 0;
 };
 

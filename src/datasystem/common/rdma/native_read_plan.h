@@ -18,6 +18,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <charconv>
+#include <cstdlib>
+#include <string_view>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -253,6 +256,61 @@ struct Endpoint {
     bool wrTemplate = false;
     bool scope = false;
     bool queueStats = false;
+};
+
+inline size_t ScratchBytes()
+{
+    static const size_t bytes = [] {
+        const char *setting = std::getenv("DS_NATIVE_READ_SCRATCH_KIB");
+        if (!setting) {
+            return size_t{ 0 };
+        }
+        const auto end = setting + std::string_view(setting).size();
+        size_t kib = 0;
+        const auto parsed = std::from_chars(setting, end, kib);
+        return parsed.ec == std::errc{} && parsed.ptr == end && kib <= 4096 ? kib * 1024 : size_t{ 0 };
+    }();
+    return bytes;
+}
+
+// One bounded, empty vector set per issuer thread and descriptor type. Never cache a live grant or window.
+template <class T, size_t N = 1>
+class ReadVectorCache {
+public:
+    explicit ReadVectorCache(std::vector<T> *rows, size_t bytes = ScratchBytes()) : rows_(rows), limit_(bytes)
+    {
+        if (limit_) {
+            for (size_t i = 0; i < N; ++i) {
+                rows_[i].swap(cache_[i]);
+            }
+        }
+    }
+
+    ~ReadVectorCache()
+    {
+        if (!limit_) {
+            return;
+        }
+        size_t remaining = limit_ / sizeof(T);
+        for (size_t i = 0; i < N; ++i) {
+            if (rows_[i].capacity() > remaining || cache_[i].capacity()) {
+                return;
+            }
+            remaining -= rows_[i].capacity();
+        }
+        for (size_t i = 0; i < N; ++i) {
+            rows_[i].clear();
+            rows_[i].swap(cache_[i]);
+        }
+    }
+
+    ReadVectorCache(const ReadVectorCache &) = delete;
+    ReadVectorCache &operator=(const ReadVectorCache &) = delete;
+
+private:
+    std::vector<T> *rows_;
+    const size_t limit_;
+    inline static thread_local std::array<std::vector<T>, N> cache_{};
 };
 
 struct Piece {

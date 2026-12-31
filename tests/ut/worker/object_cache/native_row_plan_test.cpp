@@ -28,6 +28,70 @@ const Layout linear{ 1, 584, { { 0, 576, 576 }, { 576, 8, 8 } } };
 
 const Layout interleaved{ 64, 37376, { { 0, 584, 576 }, { 576, 584, 8 } } };
 
+TEST(NativeRows, InstallSlicesChecksAllEntriesBeforeChangingTheDerivedTable)
+{
+    auto d = std::make_shared<Domain>(true, nullptr, true, true, true, true, true);
+    auto scope = std::make_shared<Scope>(d);
+    auto g = std::make_shared<Grant>(scope, "immutable", 4 * 256, 256);
+    Table table(d, 4);
+    const auto before = table.Revision();
+    uint64_t offset = 0;
+    for (auto bad : { 257U, 1024U }) {
+        EXPECT_THROW(table.InstallSlices(g, { 64, 65 }, { 0, bad }, { 1, 1 }), std::invalid_argument);
+    }
+    EXPECT_THROW(table.InstallSlices(g, { 64, 64 }, { 0, 256 }, { 1, 1 }), std::invalid_argument);
+    EXPECT_THROW(table.InstallSlices(g, { 64, 63 }, { 0, 256 }, { 1, 16 }), std::invalid_argument);
+    EXPECT_THROW(table.InstallSlices(g, { 64 }, {}, { 1 }), std::invalid_argument);
+    EXPECT_EQ(table.Revision(), before);
+    EXPECT_FALSE(g->live.any());
+    table.InstallSlices(g, { 64, 63, 67 }, { 0, 512, 768 }, { 1, 3, 7 });
+    EXPECT_EQ(table.Revision(), before + 1);
+    ASSERT_TRUE(table.FindLocked(63, offset));
+    EXPECT_EQ(offset, 512U);
+    EXPECT_EQ(table.FindLocked(67, offset)->mask, 7U);
+    EXPECT_FALSE(g->live.test(1));
+    EXPECT_THROW(table.InstallSlices(g, { 70, 64 }, { 256, 0 }, { 1, 1 }), std::invalid_argument);
+    EXPECT_FALSE(table.FindLocked(70, offset));
+    EXPECT_FALSE(g->live.test(1));
+    ASSERT_TRUE(scope->Close());
+    EXPECT_THROW(table.InstallSlices(g, { 70 }, { 256 }, { 1 }), std::invalid_argument);
+}
+
+TEST(NativeRows, BindingOverflowRejectsRetiredKeysEvenAfterPrimaryInvalidation)
+{
+    using Bindings = std::unordered_map<std::string, unsigned>;
+    Bindings bindings;
+    BindingIndex<Bindings> index;
+    ParentNames names;
+    for (size_t n = 0; names.size() < 4 && n < 8192; ++n) {
+        auto name = std::make_shared<ParentName>(std::to_string(n));
+        if (name->keyHash % 64 == 0) {
+            bindings.emplace(name->key, names.size());
+            names.push_back(name);
+        }
+    }
+    ASSERT_EQ(names.size(), 4U);
+    size_t hits;
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        auto bound = index.Resolve(bindings, names, hits);
+        ASSERT_EQ(bound.size(), names.size());
+        for (size_t i = 0; i < bound.size(); ++i) {
+            EXPECT_EQ(*bound[i], i);
+        }
+    }
+    index.Invalidate(names[0]->key);
+    bindings.erase(names[0]->key);
+    const auto last = names.back();
+    index.Invalidate(last->key);
+    bindings.erase(last->key);
+    EXPECT_TRUE(index.Resolve(bindings, { last }, hits).empty());
+    bindings.emplace(last->key, 177);
+    ASSERT_EQ(*index.Resolve(bindings, { last }, hits).at(0), 177U);
+    index.Clear();
+    bindings.clear();
+    EXPECT_TRUE(index.Resolve(bindings, names, hits).empty());
+}
+
 TEST(NativeRows, ExactLinearRowsMatchWidePlanIncludingLastBlockPadding)
 {
     auto rows = std::vector<Row>{};
