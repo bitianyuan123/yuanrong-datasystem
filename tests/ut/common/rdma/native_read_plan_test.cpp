@@ -663,6 +663,74 @@ TEST(NativeReadPlan, SqPipelineUsesImmutablePartitionsAndIndependentRefill)
     EXPECT_TRUE(std::all_of(coverage.begin(), coverage.end(), [](auto n) { return n == 1; }));
 }
 
+TEST(NativeReadPlan, RailPullKeepsPrivateFirstWindowsAndCoversSkewedTailOnce)
+{
+    for (auto chunk : { 1U, 4U, 64U }) {
+        Plan plan;
+        plan.sqRing = true;
+        plan.ringPull = chunk;
+        plan.fanout = plan.ports = 2;
+        plan.parallelRails = true;
+        plan.submitters = 4;
+        plan.rails[0].resize(1031);
+        plan.rails[1].resize(24);
+        plan.Schedule(2, 8, 4, 1, 0, 0, 0);
+        const auto cfg = PipelineConfig::Select(plan, 4);
+        ASSERT_EQ(cfg.posters, 4U);
+        std::array<std::vector<int>, 2> sent;
+        sent[0].resize(plan.rails[0].size());
+        sent[1].resize(plan.rails[1].size());
+        std::array<size_t, 4> received{};
+        size_t inflight = 0;
+        bool stalled = false;
+        auto launch = [](size_t n, auto work) {
+            for (size_t i = 0; i < n; ++i) {
+                work(i, i);
+            }
+        };
+        auto post = [&](NativeReadStats &part, size_t rank, size_t rail, const Piece *data, size_t n, Submitted &out) {
+            EXPECT_EQ(rail, rank % 2);
+            EXPECT_TRUE(out.strictWindow);
+            EXPECT_EQ(out.laneBase, rank / 2);
+            EXPECT_EQ(out.laneCount, 1U);
+            if (!rank && !stalled && part.posts == 2) {
+                stalled = true;
+                out.blockedCredits = n;
+                return Result{ false };
+            }
+            for (size_t i = 0; i < n; ++i) {
+                ++sent[rail].at(data - plan.rails[rail].data() + i);
+            }
+            received[rank] += n;
+            out.jettyId = out.laneBase;
+            out.count = n;
+            ++part.posts;
+            ++inflight;
+            EXPECT_LE(inflight, 2U);
+            return Result{};
+        };
+        auto wait = [&](NativeReadStats &, size_t, size_t, const Submitted &out, uint64_t &done) {
+            --inflight;
+            done += out.count;
+            return Result{};
+        };
+        NativeReadStats stats;
+        EXPECT_TRUE(RunPipelines<Result>(plan, cfg, stats, launch, post, wait, nullptr).IsOk());
+        EXPECT_TRUE(stalled);
+        EXPECT_TRUE(stats.drained);
+        EXPECT_EQ(stats.completed, plan.PieceCount());
+        EXPECT_EQ(stats.sqRingPullPieces, 1031U - 32);
+        EXPECT_EQ(stats.sqRingPulls, (stats.sqRingPullPieces + chunk * 8 - 1) / (chunk * 8));
+        EXPECT_EQ(received[2], 16U);
+        EXPECT_EQ(received[0], 1031U - 16);
+        EXPECT_EQ(received[1] + received[3], 24U);
+        EXPECT_EQ(inflight, 0U);
+        for (const auto &rail : sent) {
+            EXPECT_TRUE(std::all_of(rail.begin(), rail.end(), [](int count) { return count == 1; }));
+        }
+    }
+}
+
 TEST(NativeReadPlan, IndependentRingRefillsBeforeBurstReapAndRetriesOnlyEmptyStalls)
 {
     Plan plan;
@@ -835,8 +903,9 @@ TEST(NativeReadPlan, SqPipelineCancelsUnissuedSlicesAndDrainsPartialPosts)
             task(i, i);
         }
     };
-    for (bool ring : { false, true }) {
-        plan.sqRing = ring;
+    for (unsigned mode : { 0U, 1U, 2U }) {
+        plan.sqRing = mode != 0;
+        plan.ringPull = mode == 2;
         for (bool failWait : { false, true }) {
             NativeReadStats stats;
             auto post = [](NativeReadStats &part, size_t rank, size_t, const Piece *, size_t count, Submitted &out) {

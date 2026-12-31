@@ -217,7 +217,7 @@ public:
         if (it == chunks_.end() || !(it->second.present & (uint64_t{ 1 } << slot))) {
             return;
         }
-        if (it->second.Erase(slot)) {
+        if (it->second.Erase(slot, domain->compactChunks)) {
             if (it->first < direct_.size()) {
                 direct_[it->first] = nullptr;
             }
@@ -342,8 +342,21 @@ private:
             return true;
         }
 
+        void Repack()
+        {
+            Chunk runs;
+            for (auto bits = present; bits; bits &= bits - 1) {
+                const auto slot = static_cast<size_t>(__builtin_ctzll(bits));
+                if (!runs.PutRun(slot, (*dense)[slot], true)) {
+                    return;
+                }
+            }
+            *this = std::move(runs);
+        }
+
         void Put(uint64_t slot, const Entry &entry, bool compact)
         {
+            const bool retry = compact && dense && (present & (uint64_t{ 1 } << slot));
             if (!dense) {
                 if (PutRun(slot, entry, compact)) {
                     return;
@@ -362,14 +375,19 @@ private:
             }
             (*dense)[slot] = entry;
             present |= uint64_t{ 1 } << slot;
+            if (retry) {
+                Repack();
+            }
         }
 
-        bool Erase(uint64_t slot)
+        bool Erase(uint64_t slot, bool compact)
         {
             present &= ~(uint64_t{ 1 } << slot);
             if (dense) {
                 (*dense)[slot] = {};
-                if (present && !(present & (present - 1))) {
+                if (compact && present) {
+                    Repack();
+                } else if (present && !(present & (present - 1))) {
                     const auto last = static_cast<size_t>(__builtin_ctzll(present));
                     base = std::move((*dense)[last]);
                     base.offset -= Delta(base, last);

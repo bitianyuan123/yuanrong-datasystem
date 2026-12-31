@@ -29,6 +29,7 @@
 #include "datasystem/kv_client.h"
 #include "datasystem/client/mmap/shm_mmap_table_entry.h"
 #include "datasystem/common/object_cache/native_row_index.h"
+#include "datasystem/common/object_cache/native_seal_batch.h"
 #include "datasystem/common/object_cache/native_row_pipeline.h"
 #include "datasystem/client/object_cache/object_client_impl.h"
 #include "datasystem/common/log/log.h"
@@ -92,9 +93,10 @@ std::vector<std::pair<Status, bool>> SetImmutableBatchAndBind(
     return results;
 }
 
-std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmedGroups(
+std::vector<std::tuple<Status, bool, bool>> WriteConfirmedEntries(
     ObjectClientImpl &client, const std::vector<std::string> &keys, const std::vector<py::buffer> &values,
-    WriteMode mode, const std::string &host, int port, const std::vector<std::string> &groups)
+    WriteMode mode, const std::string &host, int port, const std::vector<std::string> &groups,
+    native_rows::SealWriters *writers)
 {
     if (groups.size() != keys.size()) {
         throw py::value_error("One grant group per immutable key is required");
@@ -105,19 +107,44 @@ std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmedGroups(
             throw py::value_error("SetImmutableBatchConfirmed requires read-only buffers");
         }
     }
-    std::vector<std::tuple<Status, bool, bool>> results;
-    results.reserve(keys.size());
+    std::vector<std::tuple<Status, bool, bool>> results(keys.size());
     const HostPort owner(host, port);
     py::gil_scoped_release release;
-    for (size_t i = 0; i < keys.size(); ++i) {
+    auto write = [&](size_t i) {
         const auto &group = groups[i];
         object_cache::CommitGrantTarget grant{ group };
         bool created = false;
         auto rc = SetImmutableEntry(client, keys[i], buffers[i], mode, owner, {}, group.empty() ? nullptr : &grant,
                                     &created);
-        results.emplace_back(std::move(rc), created, grant.installed);
+        results[i] = std::make_tuple(std::move(rc), created, grant.installed);
+    };
+    if (writers != nullptr) {
+        writers->Run(keys.size(), write);
+    } else {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            write(i);
+        }
     }
     return results;
+}
+
+std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmedGroups(
+    ObjectClientImpl &client, const std::vector<std::string> &keys, const std::vector<py::buffer> &values,
+    WriteMode mode, const std::string &host, int port, const std::vector<std::string> &groups)
+{
+    return WriteConfirmedEntries(client, keys, values, mode, host, port, groups, nullptr);
+}
+
+std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmedParallel(
+    ObjectClientImpl &client, const std::vector<std::string> &keys, const std::vector<py::buffer> &values,
+    WriteMode mode, const std::string &host, int port, const std::vector<std::string> &groups,
+    native_rows::SealWriters &writers)
+{
+    if (mode != WriteMode::NONE_L2_CACHE || keys.size() > MAX_IMMUTABLE_BATCH_SIZE
+        || std::unordered_set<std::string>(keys.begin(), keys.end()).size() != keys.size()) {
+        throw py::value_error("Parallel immutable writes require distinct in-memory keys");
+    }
+    return WriteConfirmedEntries(client, keys, values, mode, host, port, groups, &writers);
 }
 
 std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmed(
@@ -709,10 +736,23 @@ public:
             return std::make_pair(unpinned - start, RowClock(CLOCK_MONOTONIC) - unpinned);
         };
         if (owner) {
-            retiring_ = lane_->Post(std::move(dispose));
+            retiring_ = lane_->Post(std::move(dispose), true);
         } else {
             times_ = dispose();
         }
+    }
+
+    bool Ready()
+    {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        return lock && pending_.valid() && pending_.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }
+
+    bool RetireReady()
+    {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        return lock && !pending_.valid()
+               && (!retiring_.valid() || retiring_.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
     }
 
     std::pair<uint64_t, uint64_t> Drain()
@@ -879,6 +919,9 @@ PybindDefineRegisterer g_pybind_define_f_ReadOnlyMemoryViewBuffer(
             .def("table", [](std::shared_ptr<Domain> domain, uint64_t rows) {
                 return std::make_shared<Table>(domain, rows);
             });
+        (void)py::class_<native_rows::SealWriters>(*m, "_SealWriters")
+            .def(py::init<const std::vector<int> &, size_t>())
+            .def("stats", &native_rows::SealWriters::Stats);
         (void)py::class_<Scope, std::shared_ptr<Scope>>(*m, "_RowScope")
             .def("close", &Scope::Close)
             .def("parent", [](std::shared_ptr<Scope> scope, std::string key, uint64_t size, uint64_t pageBytes) {
@@ -894,9 +937,12 @@ PybindDefineRegisterer g_pybind_define_f_ReadOnlyMemoryViewBuffer(
             .def("storage_stats", &Table::StorageStats)
             .def_property_readonly("storage_bytes", &Table::StorageBytes);
         (void)py::class_<ReadLanes>(*m, "_IndexedReaders")
-            .def(py::init<const std::vector<int> &>());
+            .def(py::init<const std::vector<int> &>())
+            .def("stats", &ReadLanes::Stats);
         (void)py::class_<RowTicket>(*m, "_IndexedTicket")
             .def("wait", &RowTicket::Wait, py::call_guard<py::gil_scoped_release>())
+            .def("ready", &RowTicket::Ready)
+            .def("retire_ready", &RowTicket::RetireReady)
             .def("retire", &RowTicket::Retire, py::call_guard<py::gil_scoped_release>())
             .def("drain", &RowTicket::Drain, py::call_guard<py::gil_scoped_release>());
         (void)py::class_<Indexed, std::shared_ptr<Indexed>>(*m, "_IndexedRows")
@@ -993,6 +1039,7 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
         .def("SetImmutableBatchAndBind", &SetImmutableBatchAndBind)
         .def("SetImmutableBatchConfirmed", &SetImmutableBatchConfirmed)
         .def("SetImmutableBatchConfirmedGroups", &SetImmutableBatchConfirmedGroups)
+        .def("SetImmutableBatchConfirmedParallel", &SetImmutableBatchConfirmedParallel)
         .def("ChangeReferences",
              [](ObjectClientImpl &client, const std::vector<std::string> &keys, bool increase) {
                  py::gil_scoped_release release;
@@ -1168,7 +1215,11 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
         .def("PlanIndexedRowsExact", &PlanIndexedRows<true>)
         .def("PlanIndexedPairs", &PlanIndexedRows<false, true>)
         .def("PlanIndexedPairsExact", &PlanIndexedRows<true, true>)
-        .def("NewIndexedReaders", [](ObjectClientImpl &, const std::vector<int> &cpus) {
+        .def("NewIndexedReaders", [](ObjectClientImpl &client, const std::vector<int> &cpus) {
+            py::gil_scoped_release release;
+            if (!client.PrepareReadIssuers()) {
+                throw std::runtime_error("Invalid READ issuer CPUs, parent affinity or pipeline configuration");
+            }
             return std::make_unique<native_rows::ReadLanes>(cpus);
         })
         .def("SubmitIndexedPairs", &SubmitIndexedPairs)

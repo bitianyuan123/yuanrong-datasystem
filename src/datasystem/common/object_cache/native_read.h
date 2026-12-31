@@ -234,6 +234,11 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
     reply.set_sq_ring_batches(stats.sqRingBatches);
     reply.set_sq_ring_posts(stats.sqRingPosts);
     reply.set_sq_ring_refills(stats.sqRingRefills);
+    reply.set_sq_ring_pulls(stats.sqRingPulls);
+    reply.set_sq_ring_pull_pieces(stats.sqRingPullPieces);
+    reply.set_issuer_team_batches(stats.issuerTeamBatches);
+    reply.set_issuer_team_dedicated(stats.issuerTeamDedicated);
+    reply.set_issuer_team_busy(stats.issuerTeamBusy);
     reply.set_burst_batches(stats.burstBatches);
     reply.set_burst_reaps(stats.burstReaps);
     reply.set_metric_batch_calls(stats.metricBatchCalls);
@@ -336,6 +341,11 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
     total.set_sq_ring_batches(total.sq_ring_batches() + part.sq_ring_batches());
     total.set_sq_ring_posts(total.sq_ring_posts() + part.sq_ring_posts());
     total.set_sq_ring_refills(total.sq_ring_refills() + part.sq_ring_refills());
+    total.set_sq_ring_pulls(total.sq_ring_pulls() + part.sq_ring_pulls());
+    total.set_sq_ring_pull_pieces(total.sq_ring_pull_pieces() + part.sq_ring_pull_pieces());
+    total.set_issuer_team_batches(total.issuer_team_batches() + part.issuer_team_batches());
+    total.set_issuer_team_dedicated(total.issuer_team_dedicated() + part.issuer_team_dedicated());
+    total.set_issuer_team_busy(total.issuer_team_busy() + part.issuer_team_busy());
     total.set_burst_batches(total.burst_batches() + part.burst_batches());
     total.set_burst_reaps(total.burst_reaps() + part.burst_reaps());
     total.set_metric_batch_calls(total.metric_batch_calls() + part.metric_batch_calls());
@@ -685,6 +695,13 @@ struct Session {
             counters["sq_ring_batches"] += stats.sq_ring_batches();
             counters["sq_ring_posts"] += stats.sq_ring_posts();
             counters["sq_ring_refills"] += stats.sq_ring_refills();
+            counters["sq_ring_pulls"] += stats.sq_ring_pulls();
+            counters["sq_ring_pull_pieces"] += stats.sq_ring_pull_pieces();
+        }
+        if (stats.issuer_team_batches()) {
+            counters["issuer_team_batches"] += stats.issuer_team_batches();
+            counters["issuer_team_dedicated"] += stats.issuer_team_dedicated();
+            counters["issuer_team_busy"] += stats.issuer_team_busy();
         }
         if (stats.burst_batches()) {
             counters["burst_batches"] += stats.burst_batches();

@@ -389,6 +389,7 @@ public:
     Status ReadNativePlan(const std::string &mode, const native_rows::Plan &plan, native_read::Window &window);
     Status ReadNativeIntervals(const std::string &mode, const std::vector<ReadParam> &intervals,
                                native_read::Window &window);
+    bool PrepareReadIssuers() const;
     Status PrepareNativeReads(const std::string &mode, const std::string &group, const std::vector<std::string> &keys);
     Status ReleaseNativeGrants(const std::string &group, const std::vector<std::string> &keys = {});
     Status ReleaseNativeKeys(const std::vector<std::string> &keys);

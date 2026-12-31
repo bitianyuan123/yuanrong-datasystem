@@ -182,6 +182,32 @@ Status UrmaWritePayload(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &localS
     return Status::OK();
 }
 
+#ifdef USE_URMA
+namespace {
+urma_read::PipelineWorkers *ReadIssuers()
+{
+    static const auto cpus = GetStringFromEnv("DS_NATIVE_READ_PIPELINE_CPUS", "");
+    static const auto submitters = GetUint32FromEnv("DS_NATIVE_READ_SUBMITTERS", 1);
+    static const auto teams = urma_read::PipelineWorkers::TeamCount(std::getenv("DS_NATIVE_READ_PIPELINE_TEAMS"));
+    static const auto spin = GetStringFromEnv("DS_NATIVE_READ_PIPELINE_SPIN_US", "32");
+    static const auto poll = GetStringFromEnv("DS_URMA_POLL_CPUS", "");
+    static urma_read::IssuerPool pool;
+    return pool.Get(cpus.c_str(), submitters, spin.c_str(), poll.c_str(), teams);
+}
+}  // namespace
+#endif
+
+bool PrepareNativeReadIssuers()
+{
+#ifdef USE_URMA
+    // Create issuer threads on the controller, before ReadLane narrows its private affinity.
+    if (std::getenv("DS_NATIVE_READ_PIPELINE_CPUS")) {
+        return GetUint32FromEnv("DS_NATIVE_READ_SQ_PIPELINE", 0) == 1 && ReadIssuers() != nullptr;
+    }
+#endif
+    return true;
+}
+
 Status CheckNativeReadImports(const std::vector<NativeReadSpan> &spans)
 {
 #ifdef USE_URMA
@@ -267,6 +293,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                              K_INVALID, "Native post burst requires parallel submitters and 1..8 chains");
     static const auto pipeline = GetUint32FromEnv("DS_NATIVE_READ_SQ_PIPELINE", 0);
     static const auto sqRing = GetUint32FromEnv("DS_NATIVE_READ_SQ_RING", 0);
+    static const auto ringPull = GetUint32FromEnv("DS_NATIVE_READ_RING_PULL", 0);
     static const auto crossRail = GetUint32FromEnv("DS_NATIVE_READ_RAIL_PARALLEL", 0);
     CHECK_FAIL_RETURN_STATUS(crossRail <= 1 && (!crossRail || (count > 1 && jetties)), K_INVALID,
                              "Parallel rails require explicit devices and Jetty configuration");
@@ -305,7 +332,8 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
                              "READ timing requires DS_NATIVE_READ_QUEUE_STATS=1");
     endpoint.scope = scopeEnabled != 0;
     endpoint.queueStats = queueStats != 0;
-    CHECK_FAIL_RETURN_STATUS(sqRing <= pipeline, K_INVALID, "READ SQ ring requires independent pipelines");
+    CHECK_FAIL_RETURN_STATUS(sqRing <= pipeline && (!ringPull || (sqRing && ringPull <= 64)), K_INVALID,
+                             "READ SQ ring requires independent pipelines; ring pull needs 1..64 chains");
     CHECK_FAIL_RETURN_STATUS(queueStats <= 1 && (!queueStats || endpoint.trace), K_INVALID,
                              "READ queue statistics require DS_NATIVE_READ_TRACE=1");
     CHECK_FAIL_RETURN_STATUS(pipeline <= 1 && (!pipeline || (minPieces <= urma_read::MAX_WR
@@ -348,6 +376,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     plan.postBurst = postBurst;
     plan.reapBurst = reapBurst;
     plan.sqRing = sqRing != 0;
+    plan.ringPull = ringPull;
     if (jetties) {
         static urma_read::RailCursor nextQueue;
         plan.Schedule(jetties, chain, boundedDepth, jettyAuto ? pressure.Active() : 1, jettyAuto ? runTarget : 0,
@@ -515,17 +544,14 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     if (pinned) {
         CHECK_FAIL_RETURN_STATUS(pipeline && (count == 1 || crossRail), K_INVALID,
                                  "Pinned issuers require independent READ pipelines");
-        static urma_read::PipelineWorkers pool(std::getenv("DS_NATIVE_READ_PIPELINE_CPUS"), submitters,
-                                               std::getenv("DS_NATIVE_READ_PIPELINE_SPIN_US"),
-                                               std::getenv("DS_URMA_POLL_CPUS"), teams);
-        CHECK_FAIL_RETURN_STATUS(pool.Valid(), K_INVALID, "Invalid READ issuer CPUs or pinning failed");
-        configured = &pool;
+        configured = ReadIssuers();
+        CHECK_FAIL_RETURN_STATUS(configured, K_INVALID, "Invalid READ issuer CPUs or pinning failed");
         bool stable = independent && cfg.posters == submitters && cfg.rails == count;
         for (size_t rank = 0; stable && rank < cfg.posters; ++rank) {
             stable = cfg.routes[rank].rail == rank % count;
         }
         if (stable) {
-            team = &pool;
+            team = configured;
         }
     }
     bool dedicated = false;
@@ -547,6 +573,16 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         LOG_EVERY_N(INFO, 128) << "[URMA_NATIVE_READ_BATCH_PIN] active=" << (pinnedSources != 0)
                                << " rails=" << plan.fanout << " sources=" << pinnedSources
                                << " pieces=" << plan.PieceCount() << " posts=" << stats.posts;
+    }
+    if (configured) {
+        stats.issuerTeamBatches = 1;
+        stats.issuerTeamDedicated = dedicated;
+        stats.issuerTeamBusy = team && !dedicated;
+    }
+    if (ringPull && endpoint.trace) {
+        LOG(INFO) << "[URMA_NATIVE_READ_RING_PULL] chains=" << ringPull << " pulls=" << stats.sqRingPulls
+                  << " pieces=" << stats.sqRingPullPieces << " rank_min_wr=" << stats.rankMinWr
+                  << " rank_max_wr=" << stats.rankMaxWr;
     }
     if (configured && (teams > 1 || scope || endpoint.trace)) {
         const auto totals = configured->Record(team != nullptr, dedicated);

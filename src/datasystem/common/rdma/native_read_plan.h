@@ -60,6 +60,13 @@ struct NativeReadStats {
     uint64_t sqRingBatches = 0;
     uint64_t sqRingPosts = 0;
     uint64_t sqRingRefills = 0;
+    uint64_t sqRingPulls = 0;
+    uint64_t sqRingPullPieces = 0;
+    uint64_t issuerTeamBatches = 0;
+    uint64_t issuerTeamDedicated = 0;
+    uint64_t issuerTeamBusy = 0;
+    uint64_t rankMinWr = 0;
+    uint64_t rankMaxWr = 0;
     uint64_t burstBatches = 0;
     uint64_t burstReaps = 0;
     uint64_t metricBatchCalls = 0;
@@ -777,6 +784,7 @@ struct Plan {
     size_t postBurst = 1;
     size_t reapBurst = 1;
     bool sqRing = false;
+    size_t ringPull = 0;
     size_t laneBase = 0;
     uint32_t sqWrLimit = 0;
     std::array<size_t, MAX_PACKED_RAILS> lanes{};
@@ -1110,11 +1118,21 @@ struct PostTask {
     bool skipped = false;
 };
 
+// One cursor per rail. A claim transfers only source descriptors, never SQ/CQ ownership.
+struct alignas(128) RailPull {
+    std::atomic<size_t> next{ 0 };
+    const Piece *first = nullptr;
+    size_t count = 0;
+    size_t chunk = 0;
+    size_t initial = 0;
+};
+
 struct QueueSlice {
     const Piece *first = nullptr;
     size_t count = 0;
     size_t rail = 0;
     const std::atomic<bool> *cancel = nullptr;
+    RailPull *pull = nullptr;
 };
 
 // Keep at most depth chains per rail. A failed post can still own a prefix of its chain.
@@ -1240,21 +1258,34 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         }
         return out;
     };
-    // This poster owns one immutable slice. Refill the freed slot before reaping another ready chain.
+    // Refill a free SQ slot before reaping another ready chain. A credit stall keeps the same source.
     if (slice && plan.sqRing) {
         const auto rail = slice->rail;
         const auto width = widths[rail];
+        const Piece *data = slice->first;
+        size_t left = slice->count;
         size_t cursor = 0;
         bool refillSlot = false;
-        while (cursor < slice->count && result.IsOk() && !slice->cancel->load(std::memory_order_relaxed)) {
+        while ((left || slice->pull) && result.IsOk() && !slice->cancel->load(std::memory_order_relaxed)) {
             if (size == capacity) {
                 drain();
                 refillSlot = true;
                 continue;
             }
-            const auto count = std::min(width, slice->count - cursor);
+            if (!left) {
+                auto *pull = slice->pull;
+                const auto offset = pull->next.fetch_add(pull->chunk, std::memory_order_relaxed);
+                if (offset >= pull->count) {
+                    break;
+                }
+                data = pull->first + offset;
+                left = std::min(pull->chunk, pull->count - offset);
+                ++stats.sqRingPulls;
+                stats.sqRingPullPieces += left;
+            }
+            const auto count = std::min(width, left);
             auto &out = prepare(rail, wrap(first + size), cursor, size != 0);
-            auto rc = post(rail, slice->first + cursor, count, out);
+            auto rc = post(rail, data, count, out);
             if (out.blockedCredits && !out.count) {
                 ++stats.creditStalls;
                 if (size) {
@@ -1272,6 +1303,8 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
                 refillSlot = false;
             }
             cursor += count;
+            data += count;
+            left -= count;
         }
         while (size) {
             drain();
