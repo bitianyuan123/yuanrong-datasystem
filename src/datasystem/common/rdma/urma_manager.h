@@ -834,6 +834,7 @@ private:
         std::unordered_map<uint64_t, int> failed;
         uint64_t lastStartUs = 0;
         uint64_t lastEndUs = 0;
+        uint64_t expectedIdleUs = 0;
         std::unique_ptr<Thread> thread;
     };
 

@@ -343,6 +343,12 @@ Status UrmaManager::Stop()
         std::lock_guard<std::mutex> lock(orphanSweepMutex_);
         serverStop_ = true;
     }
+    if (pollControl_.config.idleUs) {
+        pollControl_.doorbell.Kick();
+        for (auto &poll : extraPollers_) {
+            poll->doorbell.Kick();
+        }
+    }
     orphanSweepCv_.notify_all();
     if (orphanSweepThread_ && orphanSweepThread_->joinable()) {
         orphanSweepThread_->join();
@@ -1531,7 +1537,7 @@ Status UrmaManager::ServerEventHandleThreadMain(size_t shard)
               << " ordered=" << config.ordered << " order_bits=" << config.orderBits
               << " stats=" << config.stats << " cqe_runs=" << config.runs
               << " chain_routes=" << nativeChainRoutes_ << " wait_spin_us=" << nativeWaitSpinUs_
-              << " pid=" << getpid();
+              << " pid=" << getpid() << " idle_us=" << config.idleUs;
     auto report = [&] {
         const auto &s = poll.stats;
         LOG(INFO) << "[URMA_POLL_TOTAL] rail=" << poll.index << " shard=" << shard
@@ -1543,6 +1549,13 @@ Status UrmaManager::ServerEventHandleThreadMain(size_t shard)
                   << " fold_cqes=" << s.foldCqes << " fold_locks=" << s.foldLocks
                   << " fold_publishes=" << s.foldPublishes
                   << " dispatch_ns=" << s.dispatchNs;
+        LOG(INFO) << "[URMA_POLL_PARK] rail=" << poll.index << " shard=" << shard
+                  << " pid=" << getpid() << " tid=" << syscall(SYS_gettid)
+                  << " stamp_ns=" << urma_read::TraceNowNs() << " thread_cpu_ns=" << urma_read::ThreadTimeNs()
+                  << " cqes=" << s.cqes << " poll_errors=" << s.errors << " rests=" << s.rests
+                  << " idle_rests=" << s.idleRests << " idle_ns=" << s.idleNs
+                  << " futex_waits=" << s.futexWaits << " futex_timeouts=" << s.futexTimeouts
+                  << " futex_again=" << s.futexAgain << " idle_timeouts=" << s.idleTimeouts;
     };
     uint64_t lastReport = 0;
     // Run this method until serverStop is called.
@@ -2707,7 +2720,9 @@ Status UrmaManager::PollJfcWait(CompletionPoller &poll, urma_jfc_t *urmaJfc, con
         const auto pollStartUs = static_cast<uint64_t>(GetSteadyClockTimeStampUs());
         const auto pollGapAfterLastEndUs = poll.lastEndUs == 0 ? 0 : pollStartUs - poll.lastEndUs;
         const auto pollStartIntervalUs = poll.lastStartUs == 0 ? 0 : pollStartUs - poll.lastStartUs;
-        if (pollGapAfterLastEndUs > logThresholdUs || pollStartIntervalUs > logThresholdUs) {
+        const auto gapLimitUs = static_cast<uint64_t>(logThresholdUs) + poll.expectedIdleUs;
+        poll.expectedIdleUs = 0;
+        if (pollGapAfterLastEndUs > gapLimitUs || pollStartIntervalUs > gapLimitUs) {
             LOG(INFO) << "[URMA_ELAPSED_THREAD_SHED]: urma_poll_jfc loop gap, lastPollEndToThisPollStart "
                       << pollGapAfterLastEndUs << "us, lastPollStartToThisPollStart " << pollStartIntervalUs
                       << "us, cpuid: " << sched_getcpu() << ", suggest: " << URMA_ELAPSED_THREAD_SCHED_SUGGEST;
@@ -2732,20 +2747,24 @@ Status UrmaManager::PollJfcWait(CompletionPoller &poll, urma_jfc_t *urmaJfc, con
             // Note that it takes on average 50us to wake up with usleep(0), due to OS timerslack settings.
             Timer sleepTimer;
             const struct timespec ts{ 0, 1000 };
-            if (InflightEvents()) {
+            const bool idle = InflightEvents() == 0;
+            if (idle) {
+                poll.Rest(ts, true);
+            } else {
                 METRIC_TIMER(metrics::KvMetricId::URMA_NANOSLEEP_LATENCY);
                 poll.Rest(ts);
-            } else {
-                poll.Rest(ts);
             }
+            const uint32_t idleUs = idle ? poll.config.idleUs : 0;
             sleepTimer.Stop();
             auto sleepElapsedUs = sleepTimer.ElapsedMicroSecond();
             // Preserve this across PollJfcWait invocations so a completion
             // observed by a later invocation still reports the latest sleep.
             pollTrace.sleepStartUs = sleepTimer.GetStartTimeStampUs();
             pollTrace.sleepEndUs = sleepTimer.GetEndTimeStampUs();
-            LOG_IF(INFO, sleepElapsedUs > logThresholdUs)
-                << "[URMA_ELAPSED_THREAD_SHED]: urma_poll_jfc thread wake up after nanosleep(1us) cost "
+            poll.expectedIdleUs = std::min<uint64_t>(idleUs, pollTrace.sleepEndUs - pollTrace.sleepStartUs);
+            LOG_IF(INFO, sleepElapsedUs > static_cast<uint64_t>(logThresholdUs) + idleUs)
+                << "[URMA_ELAPSED_THREAD_SHED]: urma_poll_jfc thread wake up after wait("
+                << (idleUs ? idleUs : 1) << "us) cost "
                 << sleepElapsedUs << "us, cpuid: " << sched_getcpu()
                 << ", suggest: " << URMA_ELAPSED_THREAD_SCHED_SUGGEST;
         } else if (cnt < 0) {
@@ -3306,6 +3325,9 @@ Status UrmaManager::UrmaWriteImpl(const UrmaWriteArgs &args, std::vector<uint64_
         request.srcChipId = srcChipId;
         request.dstChipId = args.dstChipId;
         const auto post = PostJettyRw(*urmaResource_, jetty, request, args.localBufferOwner, reservation.TakeOne());
+        if (pollControl_.config.idleUs) {
+            Poller(jetty->CompletionShard()).doorbell.Kick();
+        }
         if (post.status.IsError()) {
             if (failure != nullptr && !failure->providerStatus.has_value() && post.providerStatus != URMA_SUCCESS) {
                 failure->providerStatus = static_cast<int>(post.providerStatus);
@@ -4188,6 +4210,9 @@ Status UrmaManager::UrmaRead(const UrmaRemoteAddrPb &urmaInfo, const uint64_t &l
         request.flag = flag;
         request.requestId = key;
         const auto post = PostJettyRw(*urmaResource_, jetty, request, localBufferOwner, reservation.TakeOne());
+        if (pollControl_.config.idleUs) {
+            Poller(jetty->CompletionShard()).doorbell.Kick();
+        }
         if (post.status.IsError()) {
             if (post.submittedCount == 0) {
                 LOG_IF_ERROR(urmaResource_->CancelActiveSendLane(laneLease),
@@ -4535,6 +4560,9 @@ Status UrmaManager::PostGatherWriteRequests(const RemoteSegInfo &remoteInfo, Urm
     const auto post = urmaResource_->PostSendWrWithAdmissionRetry(context.jetty, &context.wrList.front().base,
                                                                   static_cast<uint32_t>(context.wrList.size()),
                                                                   context.localBufferOwner);
+    if (pollControl_.config.idleUs) {
+        Poller(context.jetty->CompletionShard()).doorbell.Kick();
+    }
     if (postAttempted != nullptr) {
         *postAttempted = post.providerAttempted;
     }

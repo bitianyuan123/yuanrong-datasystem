@@ -195,6 +195,72 @@ TEST(NativeRowIndex, ParallelSnapshotPinsEachGrantAndRejectsRevocation)
     }
 }
 
+TEST(NativeRowIndex, AppendLocalPublishesAllMasksOnceOrLeavesTableUnchanged)
+{
+    auto domain = std::make_shared<Domain>(true, nullptr, true, true, true, true, true);
+    Table table(domain, 8);
+    for (auto page : { 1U, 2U, 71U }) {
+        table.Set(page, nullptr, 0, 1);
+    }
+    auto initial = table.Revision();
+    EXPECT_THROW(table.AppendLocal({}, {}), std::invalid_argument);
+    EXPECT_THROW(table.AppendLocal({ 1 }, { 3, 3 }), std::invalid_argument);
+    EXPECT_FALSE(table.AppendLocal({ 71, 2 }, { 3, 3 }));     // Missing a shared slot.
+    EXPECT_FALSE(table.AppendLocal({ 1, 2 }, { 3, 5 }));      // Would split a compact run.
+    EXPECT_FALSE(table.AppendLocal({ 1, 2, 1 }, { 3, 3, 3 }));
+    for (auto invalid : { 0U, 1U, 2U, 7U, 257U }) {
+        EXPECT_FALSE(table.AppendLocal({ 1, 2, 71 }, { 3, 3, invalid }));
+    }
+    EXPECT_FALSE(table.AppendLocal({ 1, 2, 72 }, { 3, 3, 3 }));
+    EXPECT_EQ(table.Revision(), initial);
+    auto check = [&](uint64_t first, uint64_t last) {
+        Domain::Update lock(*domain);
+        uint64_t offset;
+        EXPECT_EQ(table.FindLocked(1, offset)->mask, first);
+        EXPECT_EQ(table.FindLocked(2, offset)->mask, first);
+        EXPECT_EQ(table.FindLocked(71, offset)->mask, last);
+    };
+    check(1, 1);
+    EXPECT_TRUE(table.AppendLocal({ 71, 2, 1 }, { 5, 3, 3 }));
+    EXPECT_EQ(table.Revision(), initial + 1);
+    check(3, 5);
+    table.Erase(2);
+    EXPECT_TRUE(table.AppendLocal({ 1, 71 }, { 7, 7 }));
+    table.Clear();
+    EXPECT_FALSE(table.AppendLocal({ 1, 71 }, { 15, 15 }));
+}
+
+TEST(NativeRowIndex, AppendLocalKeepsRemoteAndRetiredEntriesOutOfBatches)
+{
+    for (const bool compact : { false, true }) {
+        auto domain = std::make_shared<Domain>(true, nullptr, compact, true, true, true, true);
+        auto scope = std::make_shared<Scope>(domain);
+        auto first = std::make_shared<Grant>(scope, "head", 128, 64);
+        auto second = std::make_shared<Grant>(scope, "next", 128, 64);
+        Table table(domain, 64);
+        table.Set(0, first, 0, 1);
+        table.Set(1, second, 0, 1);
+        table.Set(2, nullptr, 0, 1);
+        table.Set(3, nullptr, 0, 1);
+        auto before = table.StorageStats();
+        EXPECT_EQ(before.at(compact ? "tail_chunks" : "dense_chunks"), 1U);
+        EXPECT_FALSE(table.AppendLocal({ 2, 0 }, { 3, 3 }));
+        first->Revoke(0);
+        EXPECT_TRUE(first->Retire());
+        EXPECT_FALSE(table.AppendLocal({ 2, 0 }, { 3, 3 }));
+        EXPECT_TRUE(table.AppendLocal({ 2, 3 }, { 3, (uint64_t{ 1 } << 63) | 1 }));
+        EXPECT_EQ(table.StorageStats(), before);
+        EXPECT_FALSE(first->live.test(0));
+        EXPECT_TRUE(second->live.test(0));
+        Domain::Update lock(*domain);
+        uint64_t offset;
+        EXPECT_EQ(table.FindLocked(0, offset)->grant, first);
+        EXPECT_EQ(table.FindLocked(1, offset)->grant, second);
+        EXPECT_EQ(table.FindLocked(2, offset)->mask, 3U);
+        EXPECT_EQ(table.FindLocked(3, offset)->mask, (uint64_t{ 1 } << 63) | 1);
+    }
+}
+
 TEST(NativeRowIndex, SparseSealsPreservePinnedHistoryAndRevokeIndependently)
 {
     const auto domain = std::make_shared<Domain>(true, nullptr, true, true, true, true, true);

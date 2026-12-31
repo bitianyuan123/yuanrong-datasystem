@@ -746,7 +746,8 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
         if (scope || endpoint.trace || totals.Calls() % 128 == 1) {
             LOG(INFO) << "[URMA_NATIVE_READ_TEAM_POOL] teams=" << teams << " ranks=" << submitters
                       << " calls=" << totals.Calls() << " dedicated=" << totals.dedicated
-                      << " busy=" << totals.busy << " ineligible=" << totals.ineligible;
+                      << " busy=" << totals.busy << " ineligible=" << totals.ineligible
+                      << " team_join=" << configured->Joined();
         }
     }
     if (pinned && !dedicated) {

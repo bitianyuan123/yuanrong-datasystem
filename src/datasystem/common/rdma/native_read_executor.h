@@ -60,11 +60,14 @@ public:
     {
 #ifdef __linux__
         uint32_t handshake = 0;
+        uint32_t join = 0;
         if (!Option(std::getenv("DS_NATIVE_READ_TEAM_HANDSHAKE"), 1, handshake)
+            || !Option(std::getenv("DS_NATIVE_READ_TEAM_JOIN"), 1, join)
             || !cpus || count < 2 || count > MAX_RANKS || !teams || teams > MAX_TEAMS
             || teams * count > MAX_THREADS || !Option(spinUs, 1000, spinUs_)) {
             return;
         }
+        joinEnabled_ = join;
         if (teams > 1) {
             std::array<std::string, MAX_TEAMS> lists;
             for (size_t i = 0; i < teams * count; ++i) {
@@ -112,6 +115,7 @@ public:
             }
             slot.spinUs = spinUs_;
             slot.handshake = handshake;
+            slot.group = joinEnabled_ ? &completion_ : nullptr;
             slot.rank = i;
         }
         while (started_ < count) {
@@ -147,6 +151,11 @@ public:
             Stop();
         }
 #endif
+    }
+
+    bool Joined() const
+    {
+        return joinEnabled_;
     }
 
     bool Valid() const
@@ -188,16 +197,28 @@ public:
         if (!lock.owns_lock()) {
             return false;
         }
+        if (joinEnabled_) {
+            completion_.remaining.store(static_cast<uint32_t>(count), std::memory_order_relaxed);
+        }
         for (size_t i = 0; i < count; ++i) {
             auto &slot = slots_[i];
             slot.job = &work;
             slot.invoke = [](void *ptr, size_t rank) { (*static_cast<Work *>(ptr))(rank); };
             Publish(slot);
         }
+        if (joinEnabled_) {
+            auto ready = [&] { return completion_.remaining.load(std::memory_order_acquire) == 0; };
+            Spin(ready, spinUs_);
+            while (!ready()) {
+                completion_.done.Park({ 1, 0 });
+            }
+        }
         std::exception_ptr error;
         for (size_t i = 0; i < count; ++i) {
             auto &slot = slots_[i];
-            Wait(slot, false, slot.done);
+            if (!joinEnabled_) {
+                Wait(slot, false, slot.done);
+            }
             if (slot.error) {
                 error = std::exchange(slot.error, nullptr);
             }
@@ -210,7 +231,21 @@ public:
     }
 
 private:
+    struct alignas(128) TeamCompletion {
+        std::atomic<uint32_t> remaining{ 0 };
+        PollDoorbell done;
+
+        void Arrive()
+        {
+            // The RMW chain publishes every rank's result, even when one of the jobs throws.
+            if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                done.Kick();
+            }
+        }
+    };
+
     struct alignas(128) Slot {
+        TeamCompletion *group = nullptr;
         std::atomic<uint32_t> running{ 1 };
         bool handshake = false;
         void *job = nullptr;
@@ -248,15 +283,12 @@ private:
         bell.Kick();
     }
 
-    static void Wait(Slot &slot, bool active, PollDoorbell &bell)
+    template <class Ready>
+    static void Spin(Ready ready, uint32_t spinUs)
     {
-        auto ready = [&] { return (slot.running.load(std::memory_order_acquire) & 1U) == active; };
-        if (ready()) {
-            return;
-        }
         using Clock = std::chrono::steady_clock;
-        if (slot.spinUs) {
-            const auto end = Clock::now() + std::chrono::microseconds(slot.spinUs);
+        if (spinUs && !ready()) {
+            const auto end = Clock::now() + std::chrono::microseconds(spinUs);
             do {
                 for (unsigned i = 0; i < 16; ++i) {
                     if (ready()) {
@@ -270,6 +302,12 @@ private:
                 }
             } while (Clock::now() < end);
         }
+    }
+
+    static void Wait(Slot &slot, bool active, PollDoorbell &bell)
+    {
+        auto ready = [&] { return (slot.running.load(std::memory_order_acquire) & 1U) == active; };
+        Spin(ready, slot.spinUs);
         while (!ready()) {
 #ifdef __linux__
             if (slot.handshake) {
@@ -302,8 +340,8 @@ private:
         auto &slot = *static_cast<Slot *>(context);
         pthread_setname_np(pthread_self(), "DSReadPipeline");
         slot.pinned = slot.affinity.Pin();
+        Signal(slot, false, slot.done);
         for (;;) {
-            Signal(slot, false, slot.done);
             Wait(slot, true, slot.start);
             if (slot.stop) {
                 return nullptr;
@@ -313,6 +351,12 @@ private:
             } catch (...) {
                 slot.error = std::current_exception();
             }
+            if (slot.group) {
+                slot.running.store(0, std::memory_order_release);
+                slot.group->Arrive();
+            } else {
+                Signal(slot, false, slot.done);
+            }
         }
     }
 
@@ -321,6 +365,8 @@ private:
     std::array<std::unique_ptr<PipelineWorkers>, MAX_TEAMS> pool_{};
     uint32_t teamCount_ = 0;
     bool preferPrevious_ = false;
+    bool joinEnabled_ = false;
+    TeamCompletion completion_;
     std::atomic<uint64_t> dedicated_{0};
     std::atomic<uint64_t> busy_{0};
     std::atomic<uint64_t> ineligible_{0};

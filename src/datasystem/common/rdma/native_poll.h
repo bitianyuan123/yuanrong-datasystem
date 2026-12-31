@@ -15,6 +15,7 @@
 #define DATASYSTEM_COMMON_RDMA_NATIVE_POLL_H
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -66,6 +67,7 @@ struct PollOptions {
     static constexpr uint32_t MAX_BATCH = 64;
     uint32_t spin = 0;
     uint32_t spinUs = 32;
+    uint32_t idleUs = 0;
     uint32_t batch = 0;
     uint32_t stats = 0;
     uint32_t strict = 0;
@@ -83,6 +85,7 @@ struct PollOptions {
         if (!Option(std::getenv("DS_NATIVE_READ_CHAIN_CQE"), 0, tail)
             || !Option(std::getenv("DS_URMA_POLL_SPIN"), 2, spin)
             || !Option(std::getenv("DS_URMA_POLL_SPIN_US"), 1000, spinUs) || !spinUs
+            || !Option(std::getenv("DS_URMA_POLL_IDLE_US"), 1000, idleUs) || (idleUs && spin != 2)
             || !Option(std::getenv("DS_URMA_POLL_BATCH"), bond ? 16 : MAX_BATCH, batch)
             || !Option(std::getenv("DS_URMA_POLL_STATS"), 1, stats)
             || !Option(std::getenv("DS_URMA_STRICT_DEVICE"), 1, strict)
@@ -185,8 +188,11 @@ public:
     }
 
     // The compare before sleeping and the kernel's value check cover both sides of a racing post.
-    bool Park(const timespec &delay)
+    bool Park(const timespec &delay, int *outcome = nullptr)
     {
+        if (outcome) {
+            *outcome = -1;
+        }
         uint32_t expected = IDLE;
         if (!word_.compare_exchange_strong(expected, PARKED, std::memory_order_acq_rel)) {
             word_.exchange(IDLE, std::memory_order_acq_rel);
@@ -194,7 +200,10 @@ public:
         }
 #ifdef __linux__
         static_assert(std::atomic<uint32_t>::is_always_lock_free && sizeof(word_) == sizeof(uint32_t));
-        syscall(SYS_futex, &word_, FUTEX_WAIT_PRIVATE, PARKED, &delay, nullptr, 0);
+        const long rc = syscall(SYS_futex, &word_, FUTEX_WAIT_PRIVATE, PARKED, &delay, nullptr, 0);
+        if (outcome) {
+            *outcome = rc < 0 ? errno : 0;
+        }
 #else
         nanosleep(&delay, nullptr);
 #endif
@@ -215,6 +224,12 @@ struct PollStats {
     uint64_t rests = 0;
     uint64_t kicks = 0;
     uint64_t restNs = 0;
+    uint64_t idleRests = 0;
+    uint64_t idleNs = 0;
+    uint64_t futexWaits = 0;
+    uint64_t futexTimeouts = 0;
+    uint64_t futexAgain = 0;
+    uint64_t idleTimeouts = 0;
     uint64_t errors = 0;
     uint64_t runCqes = 0;
     uint64_t foldCqes = 0;
@@ -255,12 +270,20 @@ public:
         return busy;
     }
 
-    void Rest(const timespec &delay)
+    void Rest(const timespec &delay, bool idle = false)
     {
         auto begin = config.stats ? Clock::now() : Clock::time_point{};
         bool posted = false;
         if (config.spin == 2) {
-            posted = doorbell.Park(delay);
+            const timespec idleDelay{ 0, static_cast<long>(config.idleUs) * 1000 };
+            int outcome = -1;
+            posted = doorbell.Park(idle && config.idleUs ? idleDelay : delay, config.stats ? &outcome : nullptr);
+            if (config.stats && outcome >= 0) {
+                ++stats.futexWaits;
+                stats.futexTimeouts += outcome == ETIMEDOUT;
+                stats.futexAgain += outcome == EAGAIN;
+                stats.idleTimeouts += idle && outcome == ETIMEDOUT;
+            }
             if (posted) {
                 budgetEnd_ = Clock::now() + std::chrono::microseconds(config.spinUs);
             }
@@ -270,7 +293,12 @@ public:
         if (config.stats) {
             ++stats.rests;
             stats.kicks += posted;
-            stats.restNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
+            stats.restNs += ns;
+            if (idle) {
+                ++stats.idleRests;
+                stats.idleNs += ns;
+            }
         }
     }
 

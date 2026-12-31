@@ -30,6 +30,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -39,10 +40,14 @@
 #include <utility>
 #include <ctime>
 #include <vector>
+#include "datasystem/common/rdma/native_poll.h"
 
 namespace datasystem::native_rows {
 struct LaneStats {
     uint64_t jobs = 0;
+    uint64_t directJobs = 0;
+    uint64_t directWakes = 0;
+    uint64_t doorbellJobs = 0;
     uint64_t retireJobs = 0;
     uint64_t wakes = 0;
     uint64_t spins = 0;
@@ -53,11 +58,89 @@ struct LaneStats {
     uint64_t retireQueueNs = 0;
 };
 
+// RowTicket serializes every consumer. The producer and the ticket hold independent references.
+template <typename T>
+class LaneFuture {
+public:
+    struct Result {
+        enum : uint32_t { PENDING, WAITING, DONE };
+        std::atomic<uint32_t> phase{ PENDING };
+        std::optional<T> value;
+        std::exception_ptr error;
+
+        bool Ready() const { return phase.load(std::memory_order_acquire) == DONE; }
+
+        void Wait()
+        {
+            uint32_t expected = PENDING;
+            if (Ready() || (!phase.compare_exchange_strong(expected, WAITING, std::memory_order_acq_rel)
+                            && expected == DONE)) {
+                return;
+            }
+            while (!Ready()) {
+#ifdef __linux__
+                const timespec delay{ 0, 100000000 };
+                syscall(SYS_futex, &phase, FUTEX_WAIT_PRIVATE, WAITING, &delay, nullptr, 0);
+#else
+                std::this_thread::yield();
+#endif
+            }
+        }
+
+        bool Publish()
+        {
+            const bool wake = phase.exchange(DONE, std::memory_order_release) == WAITING;
+#ifdef __linux__
+            if (wake) {
+                syscall(SYS_futex, &phase, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+            }
+#endif
+            return wake;
+        }
+    };
+
+    LaneFuture() = default;
+    explicit LaneFuture(std::future<T> pending) : pending_(std::move(pending)) {}
+    explicit LaneFuture(std::shared_ptr<Result> result) : result_(std::move(result)) {}
+    bool valid() const { return result_ || pending_.valid(); }
+    bool Ready() const
+    {
+        return result_ ? result_->Ready() : pending_.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }
+
+    void wait() const
+    {
+        if (result_) {
+            result_->Wait();
+        } else {
+            pending_.wait();
+        }
+    }
+
+    T get()
+    {
+        if (!result_) {
+            return pending_.get();
+        }
+        auto result = std::move(result_);
+        result->Wait();
+        if (result->error) {
+            std::rethrow_exception(result->error);
+        }
+        return std::move(*result->value);
+    }
+
+private:
+    std::future<T> pending_;
+    std::shared_ptr<Result> result_;
+};
+
 // A lane never calls Python. It drains queued work before destruction, including owner-side retirement.
 class alignas(64) ReadLane final {
 public:
-    explicit ReadLane(int cpu, bool profile = false, bool balance = false, uint32_t spinUs = 0)
-        : profile_(profile), balance_(balance), spinUs_(spinUs)
+    explicit ReadLane(int cpu, bool profile = false, bool balance = false, uint32_t spinUs = 0,
+                      bool notify = false, bool ticket = false)
+        : profile_(profile), balance_(balance), spinUs_(spinUs), notify_(notify), ticket_(ticket)
     {
         cpu_set_t allowed;
         if (spinUs > MAX_SPIN_US || cpu < -1 || cpu >= CPU_SETSIZE
@@ -87,7 +170,9 @@ public:
     LaneStats Stats()
     {
         std::lock_guard<std::mutex> guard(mutex_);
-        return counters_;
+        auto result = counters_;
+        result.directWakes = directWakes_.load(std::memory_order_relaxed);
+        return result;
     }
 
     template <typename F>
@@ -96,6 +181,27 @@ public:
         using Result = std::invoke_result_t<F>;
         auto work = std::make_unique<Job<Result>>(std::forward<F>(fn));
         auto ready = work->task.get_future();
+        Submit(std::move(work), retire, false);
+        return ready;
+    }
+
+    template <typename F>
+    auto PostTicket(F &&fn, bool retire = false)
+    {
+        using Future = LaneFuture<std::invoke_result_t<F>>;
+        if (!ticket_) {
+            return Future(Post(std::forward<F>(fn), retire));
+        }
+        auto result = std::make_shared<typename Future::Result>();
+        auto work = std::make_unique<DirectJob<std::decay_t<F>>>(std::forward<F>(fn), result);
+        Submit(std::move(work), retire, true);
+        return Future(std::move(result));
+    }
+
+private:
+    struct WorkItem;
+    void Submit(std::unique_ptr<WorkItem> work, bool retire, bool direct)
+    {
         bool wake;
         {
             std::unique_lock<std::mutex> guard(mutex_);
@@ -114,6 +220,8 @@ public:
                 work->queued = Now();
                 work->retire = retire;
                 ++counters_.jobs;
+                counters_.directJobs += direct;
+                counters_.doorbellJobs += notify_;
                 counters_.retireJobs += retire;
                 counters_.wakes += wake;
                 counters_.highWatermark = std::max<uint64_t>(counters_.highWatermark, size_ + 1);
@@ -128,12 +236,19 @@ public:
             }
         }
         if (wake) {
-            pending_.notify_one();
+            Notify();
         }
-        return ready;
     }
 
-private:
+    void Notify()
+    {
+        if (notify_) {
+            doorbell_.Kick();
+        } else {
+            pending_.notify_one();
+        }
+    }
+
     static uint64_t Now()
     {
         using namespace std::chrono;
@@ -144,15 +259,36 @@ private:
         uint64_t queued = 0;
         bool retire = false;
         virtual ~WorkItem() = default;
-        virtual void Run() = 0;
+        virtual bool Run() = 0;
     };
 
     template <typename T>
     struct Job final : WorkItem {
         template <typename F>
         explicit Job(F &&fn) : task(std::forward<F>(fn)) {}
-        void Run() override { task(); }
+        bool Run() override
+        {
+            task();
+            return false;
+        }
         std::packaged_task<T()> task;
+    };
+
+    template <typename F>
+    struct DirectJob final : WorkItem {
+        using Result = typename LaneFuture<std::invoke_result_t<F>>::Result;
+        DirectJob(F fn, std::shared_ptr<Result> output) : run(std::move(fn)), result(std::move(output)) {}
+        bool Run() override
+        {
+            try {
+                result->value.emplace(run());
+            } catch (...) {
+                result->error = std::current_exception();
+            }
+            return result->Publish();
+        }
+        F run;
+        std::shared_ptr<Result> result;
     };
 
     // A hint only. The predicate is always rechecked under mutex_ before parking.
@@ -197,7 +333,15 @@ private:
                     }
                     if (!size_ && !closing_) {
                         sleeping_ = true;
-                        pending_.wait(guard, [this] { return size_ || closing_; });
+                        if (notify_) {
+                            do {
+                                guard.unlock();
+                                doorbell_.Park({ 0, 100000000 });
+                                guard.lock();
+                            } while (!size_ && !closing_);
+                        } else {
+                            pending_.wait(guard, [this] { return size_ || closing_; });
+                        }
                     }
                 }
                 if (!size_) {
@@ -219,7 +363,9 @@ private:
             if (notify) {
                 space_.notify_one();
             }
-            work->Run();
+            if (work->Run() && profile_) {
+                directWakes_.fetch_add(1, std::memory_order_relaxed);
+            }
             warm = true;
         }
     }
@@ -230,7 +376,7 @@ private:
             std::lock_guard<std::mutex> guard(mutex_);
             closing_ = true;
         }
-        pending_.notify_one();
+        Notify();
         space_.notify_all();
         thread_.join();
     }
@@ -244,6 +390,10 @@ private:
     const bool profile_;
     const bool balance_;
     const uint32_t spinUs_;
+    const bool notify_;
+    const bool ticket_;
+    std::atomic<uint64_t> directWakes_{ 0 };
+    urma_read::PollDoorbell doorbell_;
     bool sleeping_ = false;
     bool busy_ = false;
     size_t blocked_ = 0;
@@ -272,8 +422,10 @@ public:
                 throw std::invalid_argument("Expected reader spin budget of 0..100 us");
             }
         }
+        const bool notify = Enabled("DS_NATIVE_READ_LANE_NOTIFY");
+        const bool ticket = Enabled("DS_NATIVE_READ_LANE_TICKET");
         for (auto cpu : cpus) {
-            lanes_.emplace_back(std::make_shared<ReadLane>(cpu, profile, balance_, spinUs));
+            lanes_.emplace_back(std::make_shared<ReadLane>(cpu, profile, balance_, spinUs, notify, ticket));
         }
     }
 
@@ -304,6 +456,9 @@ public:
         for (auto &lane : lanes_) {
             const auto s = lane->Stats();
             all.jobs += s.jobs;
+            all.doorbellJobs += s.doorbellJobs;
+            all.directJobs += s.directJobs;
+            all.directWakes += s.directWakes;
             all.retireJobs += s.retireJobs;
             all.wakes += s.wakes;
             all.spins += s.spins;
@@ -314,6 +469,9 @@ public:
             all.retireQueueNs += s.retireQueueNs;
         }
         return { { "read_index_lane_jobs", all.jobs }, { "read_index_lane_retire_jobs", all.retireJobs },
+                 { "read_index_lane_notify_jobs", all.doorbellJobs },
+                 { "read_index_lane_ticket_jobs", all.directJobs },
+                 { "read_index_lane_ticket_wakes", all.directWakes },
                  { "read_index_lane_spins", all.spins }, { "read_index_lane_spin_hits", all.spinHits },
                  { "read_index_lane_wakes", all.wakes }, { "read_index_lane_backpressure", all.backpressure },
                  { "read_index_lane_high_watermark", all.highWatermark }, { "read_index_lane_queue_ns", all.queueNs },

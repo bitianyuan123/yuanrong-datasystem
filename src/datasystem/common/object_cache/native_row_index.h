@@ -219,6 +219,58 @@ public:
         }
     }
 
+    // Only existing private entries may grow. A compact run can share one mask across slots.
+    bool AppendLocal(const std::vector<uint64_t> &pages, const std::vector<uint64_t> &masks)
+    {
+        if (pages.empty() || pages.size() != masks.size() || pages.size() > MAX_SPANS) {
+            throw std::invalid_argument("Invalid native local append batch");
+        }
+        struct Pending {
+            uint64_t missing;
+            uint64_t mask;
+        };
+        std::unordered_map<Entry *, Pending> changes;
+        changes.reserve(pages.size());
+        Domain::Update lock(*domain);
+        for (size_t i = 0; i < pages.size(); ++i) {
+            const auto id = pages[i] / WIDTH;
+            const auto slot = pages[i] % WIDTH;
+            auto *chunk = id < direct_.size() ? direct_[id] : nullptr;
+            if (!chunk) {
+                auto it = chunks_.find(id);
+                if (it == chunks_.end()) {
+                    return false;
+                }
+                chunk = &it->second;
+            }
+            const auto bit = uint64_t{ 1 } << slot;
+            uint64_t slots;
+            Entry *entry = chunk->LocalRun(bit, slot, slots);
+            if (!entry || entry->grant || (pageRows < 64 && (masks[i] >> pageRows))) {
+                return false;
+            }
+            const auto added = masks[i] ^ entry->mask;
+            if (!added || (added & (added - 1)) || (added & entry->mask)) {
+                return false;
+            }
+            auto &pending = changes.try_emplace(entry, Pending{ slots, masks[i] }).first->second;
+            if (pending.mask != masks[i] || !(pending.missing & bit)) {
+                return false;
+            }
+            pending.missing &= ~bit;
+        }
+        for (const auto &change : changes) {
+            if (change.second.missing) {
+                return false;
+            }
+        }
+        for (const auto &change : changes) {
+            change.first->mask = change.second.mask;
+        }
+        PublishRevision();
+        return true;
+    }
+
     void Erase(uint64_t page)
     {
         Domain::Update lock(*domain);
@@ -332,6 +384,23 @@ private:
             const auto &run = second & bit ? alternate : base;
             offset = run.offset + Delta(run, slot);
             return &run;
+        }
+
+        Entry *LocalRun(uint64_t bit, size_t slot, uint64_t &slots)
+        {
+            if (!(present & bit)) {
+                return nullptr;
+            }
+            if (exceptions & bit) {
+                slots = bit;
+                return &extra[Dense() ? slot : TailIndex(bit)];
+            }
+            if (second & bit) {
+                slots = second;
+                return &alternate;
+            }
+            slots = present & ~second & ~exceptions;
+            return &base;
         }
 
         bool PutRun(uint64_t slot, const Entry &entry, bool compact)
@@ -539,7 +608,7 @@ private:
     static constexpr size_t MAX_WIDE_DIRECT = 65536;
     std::atomic<uint64_t> revision_{ 1 };
     std::unordered_map<uint64_t, Chunk> chunks_;
-    std::vector<const Chunk *> direct_;
+    std::vector<Chunk *> direct_;
 };
 
 using Tables = std::vector<std::unordered_map<uint64_t, std::shared_ptr<Table>>>;
