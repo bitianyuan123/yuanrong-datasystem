@@ -16,6 +16,7 @@
 State cache client python interface.
 """
 from __future__ import absolute_import
+import os
 import re
 from enum import Enum
 from typing import List
@@ -484,6 +485,32 @@ class KVClient:
     def supports_immutable_groups(self):
         return self.supports_immutable_confirmed and callable(getattr(self._client, "SetImmutableBatchConfirmedGroups", None))
 
+    def _parallel_seals(self, keys):
+        config = getattr(self, "_seal_config", None)
+        if config is None:
+            writers = int(os.getenv("DS_NATIVE_SEAL_WRITERS", "0"))
+            minimum = int(os.getenv("DS_NATIVE_SEAL_MIN_KEYS", "4"))
+            chunk = int(os.getenv("DS_NATIVE_SEAL_CHUNK", "1"))
+            if not 0 <= writers <= 16 or not 2 <= minimum <= 256 or not 1 <= chunk <= 256:
+                raise ValueError("invalid seal writers, minimum batch size or chunk")
+            config = self._seal_config = (writers, minimum, chunk)
+        writers, minimum, chunk = config
+        if not writers or len(keys) < minimum:
+            return None
+        if not hasattr(self, "_seal_pool"):
+            configured = os.getenv("DS_NATIVE_SEAL_CPUS")
+            cpus = [int(c) for c in configured.split(",")] if configured else [-1] * writers
+            if configured and (len(cpus) != writers or min(cpus) < 0 or len(set(cpus)) != writers):
+                raise ValueError("expected one distinct CPU per native seal writer")
+            if not hasattr(ds, "_SealWriters") or not hasattr(self._client, "SetImmutableBatchConfirmedParallel"):
+                raise NotImplementedError("native seal writers require matching bindings")
+            self.__dict__.setdefault("_seal_pool", ds._SealWriters(cpus, chunk))
+        return self._seal_pool
+
+    def native_seal_stats(self):
+        """Return cumulative native writer activity for this KVClient."""
+        return self._seal_pool.stats() if hasattr(self, "_seal_pool") else {}
+
     def set_immutable_batch_confirmed(self, entries, *, durable=False, grant_set=None, trusted=False, frozen=False):
         """Return (created, installed) per independent NX write, in input order.
 
@@ -510,9 +537,14 @@ class KVClient:
             raise NotImplementedError("creation outcomes require a fixed owner and matching native bindings")
         keys, buffers = self._immutable_entries(entries, frozen=frozen)
         mode = WriteMode.WRITE_THROUGH_L2_CACHE if durable else WriteMode.NONE_L2_CACHE
-        if isinstance(grant_set, tuple):
-            if len(grant_set) != len(keys):
-                raise ValueError("one grant group per immutable key is required")
+        if isinstance(grant_set, tuple) and len(grant_set) != len(keys):
+            raise ValueError("one grant group per immutable key is required")
+        writers = self._parallel_seals(keys) if frozen and not durable and len(keys) > 1 else None
+        if writers is not None:
+            groups = grant_set if isinstance(grant_set, tuple) else (grant_set or "",) * len(keys)
+            replies = self._client.SetImmutableBatchConfirmedParallel(
+                keys, buffers, mode.value, *self._endpoint, groups, writers)
+        elif isinstance(grant_set, tuple):
             replies = self._client.SetImmutableBatchConfirmedGroups(keys, buffers, mode.value, *self._endpoint, grant_set)
         else:
             replies = self._client.SetImmutableBatchConfirmed(keys, buffers, mode.value, *self._endpoint, grant_set or "")

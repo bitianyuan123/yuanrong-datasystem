@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from yr.datasystem.kv_client import KVClient
 
@@ -76,6 +76,32 @@ class ConfirmedWritesTest(unittest.TestCase):
         self.ok = Mock()
         self.ok.is_error.return_value = False
         self.batch = [("a", b"data"), ("b", b"more")]
+
+    @patch.dict("os.environ", DS_NATIVE_SEAL_WRITERS="2", DS_NATIVE_SEAL_CPUS="3,4",
+                DS_NATIVE_SEAL_MIN_KEYS="2", DS_NATIVE_SEAL_CHUNK="1")
+    def test_parallel_frozen_writes_reuse_pool_and_keep_group_order(self):
+        self.client._client = Mock(spec=["SetImmutableBatchConfirmed", "SetImmutableBatchConfirmedGroups",
+                                         "SetImmutableBatchConfirmedParallel"])
+        backend = self.client._client
+        batch = self.client.set_immutable_batch_confirmed
+        with patch("yr.datasystem.kv_client.ds._SealWriters", create=True) as new:
+            backend.SetImmutableBatchConfirmed.return_value = [(self.ok, True, False)] * 2
+            batch(self.batch, frozen=False)
+            batch(self.batch, durable=True, frozen=True)
+            new.assert_not_called()
+            send = backend.SetImmutableBatchConfirmedParallel
+            send.return_value = [(self.ok, True, True), (self.ok, False, False)]
+            flags = dict(frozen=True, trusted=True, grant_set=("aa", "bb"))
+            self.assertEqual(batch(self.batch, **flags), [(True, True), (False, False)])
+            self.assertEqual(send.call_args[0][-2:], (("aa", "bb"), new.return_value))
+            send.return_value = [(self.ok, True, False)] * 2
+            batch(self.batch, frozen=True)
+            self.assertEqual(send.call_args[0][-2:], (("", ""), new.return_value))
+            new.assert_called_once_with([3, 4], 1)
+            self.assertIs(self.client.native_seal_stats(), new.return_value.stats.return_value)
+            send.return_value = [(self.ok, True, False)]
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                batch(self.batch, frozen=True)
 
     def test_create_and_grant_are_independent(self):
         bits = [(True, True), (False, True), (True, False), (False, False)]
