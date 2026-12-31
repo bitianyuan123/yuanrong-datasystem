@@ -189,6 +189,14 @@
 
 ## HiSparse immutable pages
 
+- Optional `DS_NATIVE_SEAL_WRITERS=1..16` (default 0) uses one bounded native pool per Python KVClient for
+  frozen, in-memory confirmed NX batches of distinct keys. `DS_NATIVE_SEAL_MIN_KEYS` defaults to 4,
+  `DS_NATIVE_SEAL_CHUNK` to 1 and `DS_NATIVE_SEAL_CPUS` can pin one distinct core per writer.
+  The pool borrows read-only exports through the last completion, preserves input order in replies and
+  drains partial submissions before raising. Individual keys may have committed after an error.
+  `KVClient.native_seal_stats()` reports cumulative pool activity. `DS_NATIVE_SEAL_PROFILE=1` adds
+  submit latency, cumulative queue time and thread CPU time. No wire format or durability change.
+
 - Private standard writes may use `KVClient.set_immutable_batch_confirmed` with frozen buffers.
   Only a positive per-key creation result or a verified grant skips the payload check. Setting
   `HISPARSE_CONFIRM_CREATED=0` restores legacy confirmation. Terminal identity-only decode pages
