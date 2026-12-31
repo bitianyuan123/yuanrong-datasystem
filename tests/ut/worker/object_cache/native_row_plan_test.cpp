@@ -52,7 +52,7 @@ TEST(NativeRows, ExactLinearRowsMatchWidePlanIncludingLastBlockPadding)
             auto ref = BuildSorted<Piece>(*selected, lengths, slices, source, target, { end });
             ASSERT_TRUE(plan && ref);
             EXPECT_EQ(plan->linearPlan, DensePlanEnabled() && FastRowsEnabled() && LinearPlanEnabled());
-            EXPECT_EQ(plan->maskedJoined, plan->linearPlan && pages == 64 && RowMaskEnabled());
+            EXPECT_EQ(plan->maskedJoined, plan->linearPlan && pages == 64 && (RowMaskEnabled() || SparseMaskEnabled()));
             EXPECT_EQ(plan->spans, ref->spans);
             EXPECT_EQ(plan->sizes, ref->sizes);
             EXPECT_EQ(plan->copied, rows.size() * width);
@@ -776,7 +776,8 @@ TEST(NativeRows, LinearBucketOrderPreservesSparseParentsRepeatedRowsAndPadding)
             const auto plan = Build(*selection, lengths, slices, src, dst, bounds);
             const auto wide = BuildSorted<Piece>(*selection, lengths, slices, src, dst, bounds);
             ASSERT_TRUE(plan && wide);
-            const bool fast = plan->linearPlan && RowSortEnabled() && RadixSortEnabled() && !tooLarge && width != 704;
+            const bool fast = plan->linearPlan && !plan->maskedJoined && RowSortEnabled()
+                              && RadixSortEnabled() && !tooLarge && width != 704;
             EXPECT_EQ(plan->rowSortStride, fast ? width : 0);
             EXPECT_EQ(plan->spans, wide->spans);
             EXPECT_EQ(plan->sizes, wide->sizes);
@@ -813,7 +814,8 @@ TEST(NativeRows, LargePackedScatterMatchesWidePlanWithDuplicateSources)
     auto packed = Build(*selection, lengths, slices, interleaved, linear, bounds);
     auto wide = BuildSorted<Piece>(*selection, lengths, slices, interleaved, linear, bounds);
     ASSERT_TRUE(packed && wide);
-    const bool masked = RowMaskEnabled() && DensePlanEnabled() && FastRowsEnabled() && !C4PlanesEnabled();
+    const bool masked = (RowMaskEnabled() || SparseMaskEnabled()) && DensePlanEnabled()
+                        && FastRowsEnabled() && !C4PlanesEnabled();
     EXPECT_EQ(packed->maskedJoined, masked);
     EXPECT_EQ(packed->rowSortStride, !masked && RadixSortEnabled() && RowSortEnabled() ? 584 : 0);
     EXPECT_EQ(wide->rowSortStride, 0);
@@ -1448,11 +1450,48 @@ TEST(NativeRows, MaskedRowsRequireBoundedTightExtentsAndExactReads)
                 auto plan = Build(*selection, { width * src.bytes }, slices, src, linear, bounds, policy);
                 auto wide = BuildSorted<Piece>(*selection, { width * src.bytes }, slices, src, linear, bounds, policy);
                 ASSERT_TRUE(plan && wide);
-                EXPECT_EQ(plan->maskedJoined, RowMaskEnabled() && FastRowsEnabled() && DensePlanEnabled()
-                                               && !C4PlanesEnabled() && width <= 64 && stride == 584 && !gap);
+                EXPECT_EQ(plan->maskedJoined, (RowMaskEnabled() || SparseMaskEnabled()) && FastRowsEnabled()
+                                               && DensePlanEnabled() && !C4PlanesEnabled() && width <= 64
+                                               && stride == 584 && !gap);
                 EXPECT_EQ(plan->spans, wide->spans);
                 EXPECT_EQ(plan->size, wide->size);
                 EXPECT_EQ(plan->ranges.size(), wide->ranges.size());
+            }
+        }
+    }
+}
+
+TEST(NativeRows, SparseMaskPreservesPhysicalOrderDuplicatesAndPartialLastBlock)
+{
+    for (const uint64_t keys : { 32, 64, 65 }) {
+        std::vector<Row> rows;
+        for (int64_t i = 0; i < 512; ++i) {
+            const auto k = (511 - i) % static_cast<int64_t>(keys);
+            const auto pos = (i / keys) % 3 == 0 ? 4095 : i * 137 % 4096;
+            rows.push_back({ k, static_cast<int64_t>(pos), i });
+        }
+        auto selected = Select(rows, 64, rows.size());
+        for (uint64_t width : { 584, 656 }) {
+            const Layout src{ 64, width * 64, { { 0, width, width } } };
+            const Layout dst{ 32, width * 32 + 128, { { 0, width, width } } };
+            const std::vector<uint64_t> bounds{ 16 * dst.bytes - 128 };
+            const std::vector<uint64_t> lengths(keys, 64 * src.bytes);
+            std::vector<Slice> slices;
+            for (const auto &page : selected->pages) {
+                slices.push_back({ std::get<0>(page), std::get<1>(page) * src.bytes });
+            }
+            auto plan = Build(*selected, lengths, slices, src, dst, bounds);
+            auto ref = BuildSorted<Piece>(*selected, lengths, slices, src, dst, bounds);
+            ASSERT_TRUE(plan && ref);
+            EXPECT_EQ(plan->maskedJoined, plan->linearPlan && keys <= 64 && SparseMaskEnabled());
+            EXPECT_EQ(plan->spans, ref->spans);
+            EXPECT_EQ(plan->size, ref->size);
+            EXPECT_EQ(plan->sizes, ref->sizes);
+            ASSERT_EQ(plan->ranges.size(), ref->ranges.size());
+            for (size_t i = 0; i < ref->ranges.size(); ++i) {
+                EXPECT_EQ(plan->ranges[i].key, ref->ranges[i].key);
+                EXPECT_EQ(plan->ranges[i].offset, ref->ranges[i].offset);
+                EXPECT_EQ(plan->ranges[i].length, ref->ranges[i].length);
             }
         }
     }
@@ -1501,7 +1540,8 @@ TEST(NativeRowIndex, SharedMasksReadEachPhysicalRowOnceButPinBothScopes)
     auto lease = lookup();
     ASSERT_TRUE(lease);
     const auto &plan = *lease->plan;
-    EXPECT_EQ(plan.maskedJoined, RowMaskEnabled() && FastRowsEnabled() && DensePlanEnabled() && !C4PlanesEnabled());
+    EXPECT_EQ(plan.maskedJoined, (RowMaskEnabled() || SparseMaskEnabled()) && FastRowsEnabled()
+                                      && DensePlanEnabled() && !C4PlanesEnabled());
     ASSERT_TRUE(ValidReadPlan(plan));
     ASSERT_EQ(plan.ranges.size(), 1U);
     EXPECT_EQ(plan.ranges[0].length, 2 * interleaved.bytes);

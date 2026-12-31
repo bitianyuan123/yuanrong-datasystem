@@ -124,6 +124,26 @@ inline bool RowMaskEnabled()
     return enabled;
 }
 
+inline bool SparseMaskEnabled()
+{
+    static const bool enabled = [] {
+        const char *setting = std::getenv("DS_NATIVE_READ_SPARSE_MASK");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return enabled;
+}
+
+inline bool UsePageMasks(size_t rows, const std::vector<uint64_t> &lengths, uint64_t page)
+{
+    if (rows < 128 || lengths.empty() || lengths.size() > 64) {
+        return false;
+    }
+    const auto bins = lengths.size() * 64;
+    const bool dense = RowMaskEnabled() && bins <= rows * 2;
+    return (dense || (SparseMaskEnabled() && bins <= rows * 8))
+           && std::all_of(lengths.begin(), lengths.end(), [page](auto n) { return n <= page * 64; });
+}
+
 struct PageGrid {
     uint64_t owner = 0;
     uint64_t first = 0;
@@ -962,22 +982,26 @@ inline bool MaskedJoined(const Selection &selection, const Slice *pages, uint64_
         const auto &[key, base] = pages[i];
         ids.push_back(static_cast<uint16_t>(key * WIDTH + base / page));
     }
+    // One bit per occupied page lets sparse batches skip empty pages without sorting rows.
+    const bool sparse = SparseMaskEnabled();
+    std::array<uint64_t, WIDTH> occupied{};
     std::vector<uint64_t> masks(bins);
     for (const auto &item : selection.items) {
         if (item.page >= ids.size() || item.row >= WIDTH || item.target >= capacity) {
             throw std::invalid_argument("Invalid interleaved row");
         }
-        masks[ids[item.page]] |= uint64_t{ 1 } << item.row;
+        const auto id = ids[item.page];
+        masks[id] |= uint64_t{ 1 } << item.row;
+        if (sparse) {
+            occupied[id / WIDTH] |= uint64_t{ 1 } << (id % WIDTH);
+        }
     }
     const auto grouped = out.times.Now();
     out.times.sort = grouped - begin;
     std::vector<uint32_t> starts(bins);
     JoinedMerge merge(width);
-    for (size_t i = 0; i < bins; ++i) {
+    const auto append = [&](size_t i) {
         auto bits = masks[i];
-        if (!bits) {
-            continue;
-        }
         starts[i] = static_cast<uint32_t>(out.size);
         const auto base = (i % WIDTH) * page;
         do {
@@ -986,6 +1010,22 @@ inline bool MaskedJoined(const Selection &selection, const Slice *pages, uint64_
             }
             bits &= bits - 1;
         } while (bits);
+        return true;
+    };
+    if (sparse) {
+        for (size_t k = 0; k < out.sizes.size(); ++k) {
+            for (auto pagesLeft = occupied[k]; pagesLeft; pagesLeft &= pagesLeft - 1) {
+                if (!append(k * WIDTH + __builtin_ctzll(pagesLeft))) {
+                    return false;
+                }
+            }
+        }
+    } else {
+        for (size_t i = 0; i < bins; ++i) {
+            if (masks[i] && !append(i)) {
+                return false;
+            }
+        }
     }
     for (size_t i = 0; i < selection.items.size(); ++i) {
         const auto &item = selection.items[i];
@@ -1081,9 +1121,7 @@ inline bool LinearRows(const Selection &selection, const std::vector<uint64_t> &
     }
     out.linearPlan = true;
     const bool contiguous = dst.bytes == dst.rows * width;
-    const bool mask = RowMaskEnabled() && selection.items.size() >= 128 && lengths.size() <= 64
-                      && lengths.size() * 64 <= selection.items.size() * 2
-                      && std::all_of(lengths.begin(), lengths.end(), [&](auto n) { return n <= src.bytes * 64; });
+    const bool mask = UsePageMasks(selection.items.size(), lengths, src.bytes);
     std::vector<PackedPiece> pieces;
     if (!mask) {
         pieces.reserve(selection.items.size());
@@ -1184,9 +1222,7 @@ inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::
                     break;
                 }
                 // Keep masks and prefix offsets within 48 KiB. Sparse wide batches prefer radix sort.
-                if (RowMaskEnabled() && stride == 584 && selection.items.size() >= 128 && lengths.size() <= 64
-                    && lengths.size() * 64 <= selection.items.size() * 2
-                    && std::all_of(lengths.begin(), lengths.end(), [bytes](auto n) { return n <= bytes * 64; })) {
+                if (stride == 584 && UsePageMasks(selection.items.size(), lengths, bytes)) {
                     if (!MaskedJoined(selection, pages, lastBlock, *result)) {
                         return nullptr;
                     }

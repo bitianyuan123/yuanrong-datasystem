@@ -4172,5 +4172,24 @@ class RequestLeaseTest(unittest.TestCase):
         self.assertNotIn(self.tail.key, self.kv.values)
 
 
+class IndexedStatsTest(unittest.TestCase):
+    def test_direct_and_counter_stats_are_equivalent_under_concurrent_updates(self):
+        from yr.datasystem.hisparse import _Profile
+
+        def publish(stats):
+            for n in range(128):
+                stats.add(rows=3, waits=n, retries=-1, skipped=0)
+
+        for direct in ("0", "1"):
+            with patch.dict("os.environ", DS_NATIVE_READ_DIRECT_STATS=direct):
+                profile = _Profile()
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(publish, [profile] * 4))
+            snapshot = profile.snapshot()
+            profile.add(rows=1)
+            self.assertEqual(snapshot, dict(rows=1536, waits=32512, retries=-512, skipped=0))
+            self.assertEqual(profile.snapshot()["rows"], 1537)
+
+
 if __name__ == "__main__":
     unittest.main()
