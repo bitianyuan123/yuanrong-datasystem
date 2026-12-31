@@ -2201,6 +2201,14 @@ class HiSparseStore:
         self._pd_bitmap = os.getenv("DS_NATIVE_PD_BITMAP") == "1"
         self._pd_index = os.getenv("DS_NATIVE_PD_INDEX") == "1"
         self._pd_profile = os.getenv("DS_NATIVE_PD_PROFILE") == "1"
+        self._pd_extents = int(os.getenv("DS_NATIVE_PD_EXTENTS", "0"))
+        self._pd_hash_workers = int(os.getenv("DS_NATIVE_PD_HASH_WORKERS", "0"))
+        if not 0 <= self._pd_hash_workers <= 8:
+            raise ValueError("DS_NATIVE_PD_HASH_WORKERS must be in [0,8]")
+        if not 0 <= self._pd_extents <= 32:
+            raise ValueError("DS_NATIVE_PD_EXTENTS must be in [0,32]")
+        self._seal_pairs = os.getenv("DS_NATIVE_SEAL_PAIRS") == "1"
+        self._seal_timing = os.getenv("HISPARSE_SEAL_TIMING") == "1"
         self._seal_phase = os.getenv("DS_NATIVE_SEAL_PHASE", "all")
         if self._seal_phase not in ("all", "metadata", "data"):
             raise ValueError("expected DS_NATIVE_SEAL_PHASE=all, metadata or data")
@@ -2229,7 +2237,7 @@ class HiSparseStore:
                 "_expected_owner_id", "_device_read_provider", "_host_cache_provider", "rh2d_mode",
                 "_packed_singletons", "_ds_packed", "_pair_read", "_span_view", "_plan_trace", "_private_confirm",
                 "_private_data_receipts", "_decode_data_receipts", "_seal_phase",
-                "_pd_batch", "_pd_bitmap", "_pd_confirm", "_pd_index", "_pd_profile",
+                "_pd_batch", "_pd_bitmap", "_pd_confirm", "_pd_index", "_pd_profile", "_pd_extents", "_pd_hash_workers", "_seal_pairs", "_seal_timing",
                 "durable", "integrity_mode", "integrity_sample_bps",
                 "sparse_chunk_bytes", "sparse_index_max_bps",
             )
@@ -2413,14 +2421,28 @@ class HiSparseStore:
                 drop(keys[start:start + _NATIVE_GET_LIMIT])
 
     def _delete_existing(self, keys):
+        trace = self._profile if self._pd_profile else None
+        if trace:
+            start = perf_counter_ns()
         present = self._present(self._writer, keys)
+        if trace:
+            trace.add(pd_delete_lookup_ns=perf_counter_ns() - start, pd_delete_lookup_calls=1,
+                      pd_delete_lookup_keys=len(keys))
         if len(present) != len(keys):
             raise RuntimeError("incomplete cleanup lookup")
         found = [key for key, ok in zip(keys, present) if ok]
         self._delete_known(found)
 
     def _delete_known(self, keys):
-        if keys and self._writer.delete(keys):
+        if not keys:
+            return
+        trace = self._profile if self._pd_profile else None
+        if trace:
+            start = perf_counter_ns()
+        failed = self._writer.delete(keys)
+        if trace:
+            trace.add(pd_delete_ns=perf_counter_ns() - start, pd_delete_calls=1, pd_delete_keys=len(keys))
+        if failed:
             raise RuntimeError("partial object cleanup")
 
     def purge_offline(self, op_ids):
@@ -2697,12 +2719,19 @@ class HiSparseStore:
                        write_chunk_count=raw // _DIGEST_BYTES, write_chunk_table_bytes=raw,
                        write_chunk_base64_bytes=encoded, write_record_bytes=copies * sum(map(len, records)))
 
-    def _commit_group(self, pending, executor, *, batch=True, decode_ref=None):
+    def _commit_group(self, pending, executor, *, batch=True, decode_ref=None, hash_workers=0):
         profile = self._profile
         samples = Counter() if profile else None
         start = perf_counter_ns() if profile else 0
-        refs = ([decode_ref] if decode_ref is not None else
-                [self._payload_ref(op_id, data) for op_id, data in pending.items()])
+        if decode_ref is not None:
+            refs = [decode_ref]
+        elif hash_workers > 1:
+            with ThreadPoolExecutor(hash_workers, thread_name_prefix="kv-parent") as hashes:
+                refs = list(hashes.map(self._payload_ref, pending.keys(), pending.values()))
+            if profile:
+                samples.update(pd_parallel_hash_groups=1, pd_parallel_hash_parents=len(refs))
+        else:
+            refs = [self._payload_ref(op_id, data) for op_id, data in pending.items()]
         hashed = perf_counter_ns() if profile else 0
         records = [_encode({"type": "object", "ref": ref.to_dict()}) for ref in refs]
         intents = [(self._key("intent", op_id), record) for op_id, record in zip(pending, records)]
@@ -4099,6 +4128,8 @@ class _PrivateStore(HiSparseStore):
                                 and not data_receipt)
         self.extent_pages = parent.extent_pages
         self.request_index_format = parent.request_index_format
+        self.extent_batch = (parent._pd_extents if self.confirm_created and self.request_index_format == "compact"
+                             and self.extent_pages > 1 else 0)
         self._extents = {}
         self._indexed_scope = self._indexed_parents = None
         self.native_commit_bind = parent.native_commit_bind
@@ -4301,6 +4332,61 @@ class _PrivateStore(HiSparseStore):
             raise
 
 
+    def put_extents(self, items, page_bytes):
+        """Borrow frozen HSP4 parents through synchronous acknowledgement, return slices in input order.
+
+        Do not mutate aliases before return. On partial failure retry identical IDs and bytes, or
+        close the private scope. Each parent has its own receipt. Only publish_request exposes the root.
+        """
+        items = tuple(items)
+        if (not 0 < len(items) <= self.extent_batch or type(page_bytes) is not int or page_bytes <= 0):
+            raise ValueError("invalid or disabled extent batch")
+        pending, counts = {}, []
+        for op_id, data in items:
+            _identifier(op_id)
+            if (op_id in pending or not isinstance(data, memoryview) or not data.readonly
+                    or not data.c_contiguous or data.format not in ("B", "b", "c") or data.nbytes > _PACKED_BYTES):
+                raise ValueError("expected distinct frozen byte extents")
+            count, extra = divmod(data.nbytes, page_bytes)
+            if extra or not 2 <= count <= self.extent_pages:
+                raise ValueError("invalid extent page count")
+            pending[op_id] = data.cast("B")
+            counts.append(count)
+        size = sum(counts) * page_bytes
+        if size > _PACKED_BYTES:
+            raise ValueError("extent batch exceeds byte limit")
+        with ExitStack() as active:
+            self._window.reserve(size)
+            active.callback(self._window.release, size)
+            for op_id in pending:
+                self._enter_op(op_id, writing=True)
+                active.callback(self._leave_op, op_id)
+            try:
+                workers = min(len(items), self._pd_hash_workers) if size >= 2 << 20 else 0
+                if workers > 1:
+                    parents = self._commit_group(pending, None, hash_workers=workers)
+                else:
+                    parents = self._commit_group(pending, None)
+            except CommitConflict:
+                raise
+            except (OSError, RuntimeError):
+                parents = [self.query_commit(op_id) for op_id in pending]
+                if any(ref is None or ref.size != len(data) or ref.digest != _digest(data)
+                       for ref, data in zip(parents, pending.values(), strict=True)):
+                    raise
+            states = {ref: (page_bytes, None, (1 << count) - 1)
+                      for ref, count in zip(parents, counts, strict=True)}
+            with self._lock:
+                if any(self._extents.get(ref, state) != state for ref, state in states.items()):
+                    raise CommitConflict("different or partially retired extent")
+                self._extents.update(states)
+            if self._profile:
+                self._profile.add(extents_written=len(parents), extent_pages_written=sum(counts),
+                                  extent_bytes_written=size, pd_extent_groups=1, pd_extent_parents=len(parents),
+                                  pd_extent_borrowed_bytes=size, write_sealed_borrowed_bytes=size)
+            return tuple(PageSlice(parent, i * page_bytes, page_bytes, None)
+                         for parent, count in zip(parents, counts, strict=True) for i in range(count))
+
     def commit_decode_batch(self, leases):
         """Commit independent frozen pages in order. Retry open leases individually after failure."""
         pages = tuple(leases)
@@ -4338,13 +4424,26 @@ class _PrivateStore(HiSparseStore):
             self._write_group(entries, None, kind, samples)
 
         try:
+            encoded = perf_counter_ns() if self._seal_timing and profile else 0
             metadata("intent")
             sending = perf_counter_ns() if profile else 0
             groups = None
             if self.native_commit_bind:
                 groups = tuple(w.store._reserve_grants([ref]) for w, ref in zip(pages, refs))
             entries = [(ref.key, w.view) for w, ref in zip(pages, refs)]
-            outcomes = self._confirmed_set(entries, grant_set=groups)
+            paired = NotImplemented
+            if self._seal_pairs and not self._data_receipt and self._seal_phase == "all":
+                pair = getattr(type(self._writer), "_seal_pairs", None)
+                if callable(pair):
+                    receipts = [(w.store._key("receipt", w.op_id), rec) for w, rec in zip(pages, records)]
+                    frozen = [(key, value.toreadonly()) for key, value in entries]
+                    paired = pair(self._writer, frozen, receipts, groups)
+            if paired is NotImplemented:
+                outcomes = self._confirmed_set(entries, grant_set=groups)
+            else:
+                if len(paired) != len(entries):
+                    raise RuntimeError("incomplete seal pair results")
+                outcomes = [(v[0], v[1]) for v in paired]
             sent = perf_counter_ns() if profile else 0
             for w, ref, (created, bound) in zip(pages, refs, outcomes):
                 if ref.digest is None and bound and not created:
@@ -4352,13 +4451,29 @@ class _PrivateStore(HiSparseStore):
                 if not (created or bound):
                     w.store._verify_memory_commit([ref], {ref.op_id: w.view})
             received = perf_counter_ns() if profile else 0
-            if not self._data_receipt:
+            if paired is not NotImplemented:
+                retry = [entry for entry, v in zip(receipts, paired) if not v[2]]
+                if retry:
+                    self._write_group(retry, None, "receipt", samples)
+                if profile:
+                    samples.update(write_pair_groups=1, write_pair_keys=len(entries),
+                                   write_pair_receipts=len(entries) - len(retry), write_pair_retry_keys=len(retry),
+                                   write_pair_wall_ns=sent - sending,
+                                   write_pair_data_service_ns=sum(v[3] for v in paired),
+                                   write_pair_receipt_service_ns=sum(v[4] for v in paired))
+            elif not self._data_receipt:
                 metadata("receipt")
         except BaseException:
             if profile:
                 profile.add(write_failed_groups=1, **samples)
             raise
         if profile:
+            if self._seal_timing:
+                pages[0]._seal_stages = dict(
+                    begin=start, hashed=hashed, encoded=encoded, intents=sending, data=sent,
+                    verified=received, done=perf_counter_ns(), paired=paired is not NotImplemented,
+                    pairs=samples["write_pair_receipts"], data_service_ns=samples["write_pair_data_service_ns"],
+                    receipt_service_ns=samples["write_pair_receipt_service_ns"])
             self._record_created(samples, "data", entries, [created for created, _ in outcomes])
             self._record_write_sizes(samples, refs, records)
             samples.update(write_decode_batch_calls=1, write_decode_batch_pages=len(pages),
@@ -4366,7 +4481,7 @@ class _PrivateStore(HiSparseStore):
                            write_decode_identity_keys=sum(w.decode_ref is not None for w in pages),
                            write_decode_identity_bytes=sum(w.size for w in pages if w.decode_ref is not None),
                            write_owner_ns=received - sending, write_metadata_ns=sending - hashed + perf_counter_ns() - received,
-                           write_native_batch_calls=1, write_data_set_ns=sent - sending,
+                           write_native_batch_calls=1, write_data_set_ns=sent - sending if paired is NotImplemented else 0,
                            write_data_set_calls=1, write_data_set_keys=len(pages))
             if groups:
                 bound = sum(installed for _, installed in outcomes)
@@ -4721,6 +4836,9 @@ class PrivateRequest:
 
     def put_extent(self, op_id, pages):
         return self.store.put_extent(op_id, pages)
+
+    def put_extents(self, items, page_bytes):
+        return self.store.put_extents(items, page_bytes)
 
     def close(self, *, batch_size=1):
         """Call after handoff and all local and remote consumers have drained."""

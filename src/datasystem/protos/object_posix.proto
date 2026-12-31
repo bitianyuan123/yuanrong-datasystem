@@ -308,6 +308,10 @@ message NativeReadReplyPb {
   uint64 issuer_team_batches = 111;
   uint64 issuer_team_dedicated = 112;
   uint64 issuer_team_busy = 113;
+  uint64 caller_sq_batches = 114;
+  uint64 caller_sq_shared = 115;
+  uint64 caller_sq_lanes = 116;
+  uint64 caller_sq_fallbacks = 117;
 }
 
 message GetReqPb {

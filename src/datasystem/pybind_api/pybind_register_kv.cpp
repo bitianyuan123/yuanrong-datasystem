@@ -17,6 +17,7 @@
 /**
  * Description: Register function to python.
  */
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -133,6 +134,51 @@ std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmedGroups(
     WriteMode mode, const std::string &host, int port, const std::vector<std::string> &groups)
 {
     return WriteConfirmedEntries(client, keys, values, mode, host, port, groups, nullptr);
+}
+
+using SealResult = std::tuple<Status, bool, bool, bool, uint64_t, uint64_t>;
+
+std::vector<SealResult> SetImmutableSealPairs(
+    ObjectClientImpl &client, const std::vector<std::string> &keys, const std::vector<py::buffer> &values,
+    const std::vector<std::string> &receipts, const std::vector<py::buffer> &records, const std::string &host,
+    int port, const std::vector<std::string> &groups, native_rows::SealWriters &writers, bool profile)
+{
+    const auto n = keys.size();
+    std::unordered_set<std::string> distinct(keys.begin(), keys.end());
+    distinct.insert(receipts.begin(), receipts.end());
+    if (receipts.size() != n || groups.size() != n || distinct.size() != 2 * n) {
+        throw py::value_error("Expected one distinct receipt and one grant group per object");
+    }
+    auto data = ImmutableBuffers(keys, values);
+    auto meta = ImmutableBuffers(receipts, records);
+    for (size_t i = 0; i < n; ++i) {
+        if (!data[i].readonly || !meta[i].readonly) {
+            throw py::value_error("Expected frozen objects and receipts");
+        }
+    }
+    std::vector<SealResult> results(n);
+    const HostPort owner(host, port);
+    py::gil_scoped_release release;
+    auto timestamp = [profile]() -> uint64_t {
+        using namespace std::chrono;
+        return profile ? duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count() : 0;
+    };
+    writers.Run(n, [&](size_t i) {
+        object_cache::CommitGrantTarget grant{ groups[i] };
+        bool created = false;
+        bool confirmed = false;
+        const auto start = timestamp();
+        auto rc = SetImmutableEntry(client, keys[i], data[i], WriteMode::NONE_L2_CACHE, owner, {},
+                                    groups[i].empty() ? nullptr : &grant, &created);
+        const auto end = timestamp();
+        // Only an unambiguous first creation may bypass reconciliation on the owner.
+        if (rc.IsOk() && created) {
+            rc = SetImmutableEntry(client, receipts[i], meta[i], WriteMode::NONE_L2_CACHE, owner, {}, nullptr,
+                                   &confirmed);
+        }
+        results[i] = std::make_tuple(std::move(rc), created, grant.installed, confirmed, end - start, timestamp() - end);
+    });
+    return results;
 }
 
 std::vector<std::tuple<Status, bool, bool>> SetImmutableBatchConfirmedParallel(
@@ -1042,6 +1088,7 @@ PybindDefineRegisterer g_pybind_define_f_KVClient("KVClient", PRIORITY_LOW, [](c
         .def("SetImmutableBatchConfirmed", &SetImmutableBatchConfirmed)
         .def("SetImmutableBatchConfirmedGroups", &SetImmutableBatchConfirmedGroups)
         .def("SetImmutableBatchConfirmedParallel", &SetImmutableBatchConfirmedParallel)
+        .def("SetImmutableSealPairs", &SetImmutableSealPairs)
         .def("ChangeReferences",
              [](ObjectClientImpl &client, const std::vector<std::string> &keys, bool increase) {
                  py::gil_scoped_release release;

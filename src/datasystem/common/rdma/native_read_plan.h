@@ -68,6 +68,10 @@ struct NativeReadStats {
     uint64_t issuerTeamBatches = 0;
     uint64_t issuerTeamDedicated = 0;
     uint64_t issuerTeamBusy = 0;
+    uint64_t callerSqBatches = 0;
+    uint64_t callerSqShared = 0;
+    uint64_t callerSqLanes = 0;
+    uint64_t callerSqFallbacks = 0;
     uint64_t rankMinWr = 0;
     uint64_t rankMaxWr = 0;
     uint64_t burstBatches = 0;
@@ -842,6 +846,7 @@ struct Plan {
     size_t postBurst = 1;
     size_t reapBurst = 1;
     bool sqRing = false;
+    bool callerWindow = false;
     size_t ringPull = 0;
     size_t laneBase = 0;
     uint32_t sqWrLimit = 0;
@@ -1309,7 +1314,7 @@ Result Execute(const Plan &plan, NativeReadStats &stats, Post post, Wait wait, s
         out.canDrain = canDrain;
         out.sqWrLimit = plan.sqWrLimit;
         if (plan.jettyLimit) {
-            out.strictWindow = slice != nullptr;
+            out.strictWindow = slice != nullptr || plan.callerWindow;
             out.laneCount = plan.lanes[rail];
             out.laneBase = plan.laneBase;
             out.lane = (offset / widths[rail]) % out.laneCount;

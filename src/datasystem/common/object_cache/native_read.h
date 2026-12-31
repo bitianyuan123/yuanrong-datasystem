@@ -239,6 +239,10 @@ inline void RecordSchedule(const NativeReadStats &stats, NativeReadReplyPb &repl
     reply.set_issuer_team_batches(stats.issuerTeamBatches);
     reply.set_issuer_team_dedicated(stats.issuerTeamDedicated);
     reply.set_issuer_team_busy(stats.issuerTeamBusy);
+    reply.set_caller_sq_batches(stats.callerSqBatches);
+    reply.set_caller_sq_shared(stats.callerSqShared);
+    reply.set_caller_sq_lanes(stats.callerSqLanes);
+    reply.set_caller_sq_fallbacks(stats.callerSqFallbacks);
     reply.set_burst_batches(stats.burstBatches);
     reply.set_burst_reaps(stats.burstReaps);
     reply.set_metric_batch_calls(stats.metricBatchCalls);
@@ -346,6 +350,10 @@ inline void MergeSchedule(const NativeReadReplyPb &part, NativeReadReplyPb &tota
     total.set_issuer_team_batches(total.issuer_team_batches() + part.issuer_team_batches());
     total.set_issuer_team_dedicated(total.issuer_team_dedicated() + part.issuer_team_dedicated());
     total.set_issuer_team_busy(total.issuer_team_busy() + part.issuer_team_busy());
+    total.set_caller_sq_batches(total.caller_sq_batches() + part.caller_sq_batches());
+    total.set_caller_sq_shared(total.caller_sq_shared() + part.caller_sq_shared());
+    total.set_caller_sq_lanes(total.caller_sq_lanes() + part.caller_sq_lanes());
+    total.set_caller_sq_fallbacks(total.caller_sq_fallbacks() + part.caller_sq_fallbacks());
     total.set_burst_batches(total.burst_batches() + part.burst_batches());
     total.set_burst_reaps(total.burst_reaps() + part.burst_reaps());
     total.set_metric_batch_calls(total.metric_batch_calls() + part.metric_batch_calls());
@@ -697,6 +705,12 @@ struct Session {
             counters["sq_ring_refills"] += stats.sq_ring_refills();
             counters["sq_ring_pulls"] += stats.sq_ring_pulls();
             counters["sq_ring_pull_pieces"] += stats.sq_ring_pull_pieces();
+        }
+        if (stats.caller_sq_batches() || stats.caller_sq_fallbacks()) {
+            counters["caller_sq_batches"] += stats.caller_sq_batches();
+            counters["caller_sq_shared"] += stats.caller_sq_shared();
+            counters["caller_sq_lanes"] += stats.caller_sq_lanes();
+            counters["caller_sq_fallbacks"] += stats.caller_sq_fallbacks();
         }
         if (stats.issuer_team_batches()) {
             counters["issuer_team_batches"] += stats.issuer_team_batches();

@@ -58,6 +58,114 @@ struct Result {
     bool IsError() const { return !ok; }
 };
 
+TEST(NativeReadPlan, CallerGroupsDoNotAliasWhileFreeAndReleaseOnAllReturns)
+{
+    Plan plan;
+    plan.rails[0].resize(4096);
+    plan.submitters = 4;
+    plan.Schedule(4, 64, 16, 1, 0, 0, 3);
+    EXPECT_FALSE(CallerWindow::Eligible(plan, 3, 8));
+    EXPECT_FALSE(CallerWindow::Eligible(plan, 2, 4097));
+    plan.ports = 2;
+    EXPECT_FALSE(CallerWindow::Eligible(plan, 2, 8));
+    plan.ports = 1;
+    plan.sqRing = true;
+    EXPECT_FALSE(CallerWindow::Eligible(plan, 2, 8));
+    plan.sqRing = false;
+    ASSERT_TRUE(CallerWindow::Eligible(plan, 2, 8));
+    std::atomic<uint64_t> loads{ 0 };
+    NativeReadStats a, b, c;
+    auto other = plan;
+    auto busy = plan;
+    {
+        CallerWindow first(loads, plan, 2, a);
+        EXPECT_EQ(plan.laneBase, 2U);
+        EXPECT_EQ(plan.submitters, 1U);
+        EXPECT_EQ(a.callerSqShared, 0U);
+        {
+            CallerWindow second(loads, other, 2, b);
+            EXPECT_EQ(other.laneBase, 0U);
+            EXPECT_EQ(b.callerSqShared, 0U);
+            CallerWindow third(loads, busy, 2, c);
+            EXPECT_EQ(c.callerSqShared, 1U);
+            EXPECT_EQ(c.callerSqLanes, 2U);
+            EXPECT_EQ(loads.load(), 0x201U);
+        }
+        EXPECT_EQ(loads.load(), 0x100U);
+    }
+    EXPECT_EQ(loads.load(), 0U);
+    loads.store(UINT64_MAX);
+    NativeReadStats saturated;
+    {
+        CallerWindow full(loads, plan, 2, saturated);
+        EXPECT_EQ(saturated.callerSqShared, 1U);
+    }
+    EXPECT_EQ(loads.load(), UINT64_MAX);
+}
+
+TEST(NativeReadPlan, ConcurrentCallerWindowsKeepPhysicalCreditRetryAndFailedPrefixSemantics)
+{
+    std::atomic<uint64_t> loads{ 0 };
+    std::atomic<size_t> arrived{ 0 };
+    std::array<std::future<size_t>, 4> windows;
+    for (size_t rank = 0; rank < windows.size(); ++rank) {
+        windows[rank] = std::async(std::launch::async, [&, rank]() {
+            Plan plan;
+            plan.rails[0].resize(4096);
+            plan.submitters = 4;
+            plan.Schedule(8, 64, 16, 1, 0, 0, 1);
+            NativeReadStats stats;
+            CallerWindow window(loads, plan, 2, stats);
+            ++arrived;
+            while (arrived.load() != windows.size()) {
+                std::this_thread::yield();
+            }
+            EXPECT_EQ(stats.callerSqBatches, 1U);
+            EXPECT_EQ(stats.callerSqShared, 0U);
+            bool stalled = false;
+            size_t accepted = 0;
+            auto post = [&](size_t, const Piece *pieces, size_t n, Submitted &out) {
+                EXPECT_EQ(pieces, plan.rails[0].data() + accepted);
+                EXPECT_EQ(out.laneCount, 2U);
+                EXPECT_TRUE(out.strictWindow);
+                EXPECT_EQ(out.laneBase, plan.laneBase);
+                EXPECT_EQ(out.lane, (accepted / 64) % 2);
+                if (out.canDrain && !stalled) {
+                    stalled = true;
+                    out.blockedCredits = n;
+                    return Result{ false };
+                }
+                out.jettyId = out.laneBase + out.lane;
+                out.count = rank == 0 && accepted == 128 ? 7 : n;
+                accepted += out.count;
+                return Result{ out.count == n };
+            };
+            auto wait = [rank](size_t, const Submitted &out, uint64_t &completed) {
+                if (rank == 1) {
+                    return Result{ false };
+                }
+                completed += out.count;
+                return Result{};
+            };
+            auto ready = [](const Submitted &) { return true; };
+            auto rc = Execute<Result>(plan, stats, post, wait, 64, 4, true, +ready);
+            EXPECT_EQ(rc.IsError(), rank < 2);
+            EXPECT_EQ(stats.drained, rank != 1);
+            EXPECT_EQ(stats.creditStalls, 1U);
+            EXPECT_EQ(stats.wrs, accepted);
+            EXPECT_EQ(stats.peakJetties, rank == 1 ? 1U : 2U);
+            EXPECT_EQ(stats.wrs, rank == 0 ? 135U : rank == 1 ? 64U : 4096U);
+            return plan.laneBase;
+        });
+    }
+    std::unordered_set<size_t> lanes;
+    for (auto &window : windows) {
+        lanes.insert(window.get());
+    }
+    EXPECT_EQ(lanes.size(), windows.size());
+    EXPECT_EQ(loads.load(), 0U);
+}
+
 TEST(NativeReadPlan, ScratchReusesCapacityOnlyAndCapsAllRailsTogether)
 {
     using Vectors = std::array<std::vector<std::shared_ptr<int>>, 2>;
