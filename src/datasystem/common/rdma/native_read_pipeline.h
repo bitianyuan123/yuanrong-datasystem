@@ -14,6 +14,7 @@
 #ifndef DATASYSTEM_COMMON_RDMA_NATIVE_READ_PIPELINE_H
 #define DATASYSTEM_COMMON_RDMA_NATIVE_READ_PIPELINE_H
 
+#include <optional>
 #include <ostream>
 #include "datasystem/common/rdma/native_poll.h"
 #include "datasystem/common/rdma/native_read_plan.h"
@@ -259,6 +260,8 @@ inline void MergePipeline(NativeReadStats &stats, const NativeReadStats &part)
     stats.sqRingBatches |= part.sqRingBatches;
     stats.sqRingPosts += part.sqRingPosts;
     stats.sqRingRefills += part.sqRingRefills;
+    stats.sqRingPulls += part.sqRingPulls;
+    stats.sqRingPullPieces += part.sqRingPullPieces;
     stats.burstBatches |= part.burstBatches;
     stats.burstReaps += part.burstReaps;
     stats.completionGroups += part.completionGroups;
@@ -285,11 +288,29 @@ Result RunPipelines(const Plan &plan, const PipelineConfig &cfg, NativeReadStats
         Result result;
         uint64_t done = 0;
     };
-    auto parts = std::make_unique<Task[]>(cfg.posters);
+    std::array<std::optional<Task>, MAX_READ_JETTIES> parts;
+    std::array<RailPull, MAX_PACKED_RAILS> pulls;
+    if (plan.sqRing && plan.ringPull) {
+        for (size_t r = 0; r < cfg.windows.size(); ++r) {
+            const auto &window = cfg.windows[r];
+            if (window.posters < 2) {
+                continue;
+            }
+            const auto initial = PipelineSplit::At(window.depth, window.posters, 0).count * window.width;
+            const auto reserved = initial * window.posters;
+            if (plan.rails[r].size() > reserved) {
+                auto &pull = pulls[r];
+                pull.first = plan.rails[r].data() + reserved;
+                pull.count = plan.rails[r].size() - reserved;
+                pull.chunk = plan.ringPull * window.width;
+                pull.initial = initial;
+            }
+        }
+    }
     PipelineProgress progress;
     stats.drained = false;
     launch(cfg.posters, [&](size_t rank, const auto &remaining) {
-        auto &task = parts[rank];
+        auto &task = parts[rank].emplace();
         auto &part = task.stats;
         if (stats.trace) {
             part.trace = std::make_shared<BatchTrace>();
@@ -300,9 +321,11 @@ Result RunPipelines(const Plan &plan, const PipelineConfig &cfg, NativeReadStats
         const auto chains = (pieces.size() + window.width - 1) / window.width;
         auto split = [&](size_t total) { return PipelineSplit::At(total, window.posters, route.local); };
         const auto slice = split(chains);
-        const auto start = slice.first * window.width;
-        const auto length = std::min(pieces.size() - start, slice.count * window.width);
-        QueueSlice source{ pieces.data() + start, length, route.rail, &progress.cancel };
+        auto &pull = pulls[route.rail];
+        const auto start = pull.initial ? route.local * pull.initial : slice.first * window.width;
+        const auto length = pull.initial ? pull.initial : std::min(pieces.size() - start, slice.count * window.width);
+        QueueSlice source{ pieces.data() + start, length, route.rail, &progress.cancel,
+                           pull.initial ? &pull : nullptr };
         Plan local;
         local.jettyLimit = plan.jettyLimit;
         local.reapBurst = plan.reapBurst;
@@ -345,7 +368,9 @@ Result RunPipelines(const Plan &plan, const PipelineConfig &cfg, NativeReadStats
     uint64_t last = 0;
     std::array<bool, MAX_PACKED_RAILS> used{};
     for (size_t i = 0; i < cfg.posters; ++i) {
-        auto &task = parts[i];
+        auto &task = *parts[i];
+        stats.rankMinWr = i ? std::min(stats.rankMinWr, task.stats.wrs) : task.stats.wrs;
+        stats.rankMaxWr = std::max(stats.rankMaxWr, task.stats.wrs);
         if (task.result.IsError() && result.IsOk()) {
             result = task.result;
         }

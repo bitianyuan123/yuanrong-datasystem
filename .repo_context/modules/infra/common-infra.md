@@ -272,6 +272,23 @@ MADV_HUGEPAGE)` to the shared-memory memfd mapping after `mmap` succeeds when th
     No thread pool is created by default. Every WR retains its own completion. Stop and
     drain accepted work on error. Use TRACE and QUEUE_STATS together to inspect
     URMA_NATIVE_READ_ROUTES and URMA_NATIVE_READ_QUEUE. Disable both for scoring.
+  - NewIndexedReaders prepares configured issuer teams on the control thread before pinning readers.
+    Reader CPUs must be inside the caller's allowed mask. A failed initial validation does not publish
+    a pool. After fork the parent pool remains unusable. issuer_team_batches counts calls with pinned
+    issuers configured. Subtract issuer_team_dedicated and issuer_team_busy for ineligible calls.
+    DS_NATIVE_READ_LANE_BALANCE=1 selects the least loaded reader, with round-robin ties. Only the
+    submitter chooses a lane. Deferred retirement stays on the original owner. DS_NATIVE_READ_LANE_STATS=1
+    measures queue occupancy, wake requests, full queues and enqueue-to-dequeue delays separately for
+    READ and retirement. ready() and retire_ready() are advisory nonblocking probes. wait() and drain()
+    alone consume the outcomes. A probe never authorizes window reuse.
+  - DS_NATIVE_READ_RING_PULL=1..64 needs SQ_RING=1. Each active rail reserves the first window for
+    each issuer, then grants contiguous blocks of that many chains from a private per-rail cursor.
+    One-poster or small rails remain static. A credit stall retries the same descriptors. Failed
+    submissions cancel unissued work and drain posted prefixes as in the static ring. sq_ring_pulls
+    and sq_ring_pull_pieces count extra claims and their input pieces, excluding private windows.
+    Neither counter measures completed WRs or wire bytes. TRACE includes rank_min_wr and rank_max_wr.
+    The default 0 keeps static slices. Compact page tables can return from dense storage to two runs
+    after a private tail is overwritten or removed.
   - DS_NATIVE_READ_SQ_RING=1 requires SQ_PIPELINE=1. Each independent poster refills one
     reclaimed slot immediately, even when REAP_BURST is larger. Ineligible small batches retain
     the regular scheduler. Compare sq_ring_batches and sq_ring_posts with the measured batches

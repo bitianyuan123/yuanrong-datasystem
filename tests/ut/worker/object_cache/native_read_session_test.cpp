@@ -351,6 +351,11 @@ TEST_F(NativeReadSessionTest, CreditSharingAndStallTraceSurviveProxyReply)
     stats.sqRingBatches = 5;
     stats.sqRingPosts = 52;
     stats.sqRingRefills = 17;
+    stats.sqRingPulls = 9;
+    stats.sqRingPullPieces = 355;
+    stats.issuerTeamBatches = 4;
+    stats.issuerTeamDedicated = 2;
+    stats.issuerTeamBusy = 1;
     stats.burstBatches = 7;
     stats.burstReaps = 8;
     stats.metricBatchCalls = 9;
@@ -387,6 +392,11 @@ TEST_F(NativeReadSessionTest, CreditSharingAndStallTraceSurviveProxyReply)
     EXPECT_EQ(session.counters.at("sq_ring_batches"), 10U);
     EXPECT_EQ(session.counters.at("sq_ring_posts"), 104U);
     EXPECT_EQ(session.counters.at("sq_ring_refills"), 34U);
+    EXPECT_EQ(session.counters.at("sq_ring_pulls"), 18U);
+    EXPECT_EQ(session.counters.at("sq_ring_pull_pieces"), 710U);
+    EXPECT_EQ(session.counters.at("issuer_team_batches"), 8U);
+    EXPECT_EQ(session.counters.at("issuer_team_dedicated"), 4U);
+    EXPECT_EQ(session.counters.at("issuer_team_busy"), 2U);
     EXPECT_EQ(session.counters.at("burst_batches"), 14U);
     EXPECT_EQ(session.counters.at("burst_reaps"), 16U);
     EXPECT_EQ(session.counters.at("metric_batch_calls"), 18U);

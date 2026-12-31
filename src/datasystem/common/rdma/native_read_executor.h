@@ -276,5 +276,30 @@ private:
     size_t started_ = 0;
     std::array<Slot, MAX_RANKS> slots_;
 };
+
+// A failed validation on a restricted caller must not poison subsequent control-thread admission.
+class IssuerPool final {
+public:
+    PipelineWorkers *Get(const char *cpus, size_t ranks, const char *spinUs, const char *poll, uint32_t teams)
+    {
+        if (!ready_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!ready_.load(std::memory_order_relaxed)) {
+                auto pool = std::make_unique<PipelineWorkers>(cpus, ranks, spinUs, poll, teams);
+                if (!pool->Valid()) {
+                    return nullptr;
+                }
+                workers_ = std::move(pool);
+                ready_.store(true, std::memory_order_release);
+            }
+        }
+        return workers_->Valid() ? workers_.get() : nullptr;
+    }
+
+private:
+    std::mutex mutex_;
+    std::unique_ptr<PipelineWorkers> workers_;
+    std::atomic<bool> ready_{ false };
+};
 }  // namespace datasystem::urma_read
 #endif

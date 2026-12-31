@@ -19,6 +19,7 @@
 #include <thread>
 #include "datasystem/common/rdma/native_read_plan.h"
 #include "datasystem/common/object_cache/native_row_index.h"
+#include "datasystem/common/object_cache/native_seal_batch.h"
 
 namespace datasystem::native_rows {
 namespace {
@@ -192,6 +193,34 @@ TEST(NativeRowIndex, ParallelSnapshotPinsEachGrantAndRejectsRevocation)
         plan->parents[0].reset();
         EXPECT_FALSE(ValidReadPlan(*plan));
     }
+}
+
+TEST(NativeRowIndex, CompactAfterPrivateTailReplacementOrEviction)
+{
+    auto domain = std::make_shared<Domain>(true, nullptr, true, true, true);
+    auto scope = std::make_shared<Scope>(domain);
+    auto a = std::make_shared<Grant>(scope, "head", 64 * 512, 512);
+    auto b = std::make_shared<Grant>(scope, "next", 64 * 512, 512);
+    Table table(domain, 64);
+    table.Set(0, a, 63 * 512, UINT64_MAX);
+    for (uint64_t i = 1; i < 64; ++i) {
+        table.Set(i, b, (i - 1) * 512, UINT64_MAX);
+    }
+    table.Set(45, nullptr, 0, 7);
+    ASSERT_EQ(table.StorageStats().at("dense_chunks"), 1U);
+    table.Set(45, b, 44 * 512, UINT64_MAX);
+    ASSERT_EQ(table.StorageStats().at("two_run_chunks"), 1U);
+    EXPECT_EQ(table.StorageStats().at("dense_chunks"), 0U);
+    table.Set(2, b, 512, 1);
+    ASSERT_EQ(table.StorageStats().at("dense_chunks"), 1U);
+    table.Erase(2);
+    EXPECT_EQ(table.StorageStats().at("dense_chunks"), 0U);
+    uint64_t offset = 0;
+    EXPECT_EQ(table.FindLocked(2, offset), nullptr);
+    ASSERT_EQ(table.FindLocked(45, offset)->grant, b);
+    EXPECT_EQ(offset, 44U * 512);
+    ASSERT_EQ(table.FindLocked(0, offset)->grant, a);
+    EXPECT_EQ(offset, 63U * 512);
 }
 
 TEST(NativeRowIndex, SplitChunksPreserveMisalignedExtentsMasksAndPrivateTails)
@@ -1421,4 +1450,51 @@ TEST(NativeRowIndex, DistinctReadScopesDeduplicateBytesOnly)
     EXPECT_TRUE(b->Close());
 }
 }  // namespace
+}  // namespace datasystem::native_rows
+
+namespace datasystem::native_rows {
+TEST(SealWritersTest, ConcurrentBatchesPreserveEachInputOnce)
+{
+    SealWriters pool({ -1, -1, -1 }, 3);
+    auto write = [&pool] {
+        std::array<std::atomic<unsigned>, 253> visits{};
+        pool.Run(visits.size(), [&](size_t i) { ++visits.at(i); });
+        for (auto &count : visits) {
+            EXPECT_EQ(count.load(), 1U);
+        }
+    };
+    auto first = std::async(std::launch::async, write);
+    write();
+    first.get();
+    auto stats = pool.Stats();
+    EXPECT_EQ(stats.at("seal_native_active"), 0U);
+    EXPECT_EQ(stats.at("seal_native_keys"), 506U);
+    EXPECT_EQ(stats.at("seal_native_batches"), 2U);
+}
+
+TEST(SealWritersTest, FailureDrainsOutstandingBorrowersAndAllowsRetry)
+{
+    SealWriters pool({ -1, -1 }, 1);
+    std::promise<void> entered;
+    auto ready = entered.get_future();
+    std::atomic<bool> finished{ false };
+    auto write = [&](size_t key) {
+        if (key == 0) {
+            if (ready.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+                throw std::logic_error("no parallel writer");
+            }
+            throw std::runtime_error("injected");
+        }
+        entered.set_value();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        finished = true;
+    };
+    EXPECT_THROW(pool.Run(2, write), std::runtime_error);
+    EXPECT_TRUE(finished);
+    EXPECT_EQ(pool.Stats().at("seal_native_active"), 0U);
+    EXPECT_EQ(pool.Stats().at("seal_native_peak"), 2U);
+    EXPECT_NO_THROW(pool.Run(1, [](size_t) {}));
+    EXPECT_THROW(SealWriters({}, 1), std::invalid_argument);
+    EXPECT_THROW(SealWriters({ -1 }, 0), std::invalid_argument);
+}
 }  // namespace datasystem::native_rows

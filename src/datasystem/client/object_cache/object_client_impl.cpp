@@ -3701,6 +3701,11 @@ Status ObjectClientImpl::WarmNativeGrants(const std::vector<std::string> &keys)
     return status;
 }
 
+bool ObjectClientImpl::PrepareReadIssuers() const
+{
+    return PrepareNativeReadIssuers();
+}
+
 Status ObjectClientImpl::PrepareNativeReads(const std::string &mode, const std::string &group,
                                            const std::vector<std::string> &keys)
 {

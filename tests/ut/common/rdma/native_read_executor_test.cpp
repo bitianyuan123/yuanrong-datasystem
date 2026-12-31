@@ -15,6 +15,7 @@
 #include <future>
 #include <stdexcept>
 #include <string>
+#include "datasystem/common/object_cache/native_row_pipeline.h"
 #include "datasystem/common/rdma/native_read_executor.h"
 
 namespace datasystem::urma_read {
@@ -81,6 +82,94 @@ TEST(NativeReadExecutor, ReusesPinnedRanksAndJoinsBeforeRethrowing)
             EXPECT_EQ(cores, cpus);
         }
     }
+}
+
+TEST(NativeReadExecutor, RetryOnControllerAfterNarrowFirstUseWithoutChangingAffinity)
+{
+    std::array<int, 2> cpus{};
+    auto mask = TwoCpus(cpus);
+    if (mask.empty()) {
+        GTEST_SKIP();
+    }
+    cpu_set_t before, after;
+    ASSERT_EQ(sched_getaffinity(0, sizeof(before), &before), 0);
+    IssuerPool pool;
+    auto get = [&] { return pool.Get(mask.c_str(), 2, "0", nullptr, 1); };
+    native_rows::ReadLane reader(cpus[0]);
+    EXPECT_EQ(reader.Post(get).get(), nullptr);
+    auto *team = get();
+    ASSERT_NE(team, nullptr);
+    std::array<int, 2> seen{};
+    EXPECT_TRUE(reader.Post([&] {
+        auto run = [&](size_t i) { seen[i] = sched_getcpu(); };
+        cpu_set_t child;
+        return get() == team && team->TryRun(2, run) && !sched_getaffinity(0, sizeof(child), &child)
+               && CPU_COUNT(&child) == 1 && CPU_ISSET(cpus[0], &child);
+    }).get());
+    EXPECT_EQ(seen, cpus);
+    EXPECT_THROW(reader.Post([&] { native_rows::ReadLane denied(cpus[1]); }).get(), std::invalid_argument);
+    ASSERT_EQ(sched_getaffinity(0, sizeof(after), &after), 0);
+    EXPECT_TRUE(CPU_EQUAL(&before, &after));
+}
+
+TEST(NativeReadExecutor, BalancedLaneSkipsBusyReaderAndPreservesRetirementOrder)
+{
+    native_rows::ReadLanes lanes({ -1, -1 }, true, true);
+    auto first = lanes.Next();
+    std::promise<void> resume, started;
+    auto pause = resume.get_future();
+    auto read = first->Post([&] {
+        started.set_value();
+        pause.wait();
+        return pthread_self();
+    });
+    started.get_future().wait();
+    auto returned = first->Post([] { return pthread_self(); }, true);
+    auto second = lanes.Next();
+    EXPECT_NE(first, second);
+    EXPECT_EQ(second, lanes.Next());
+    EXPECT_EQ(second->Post([] { return 42; }).get(), 42);
+    EXPECT_EQ(returned.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    resume.set_value();
+    EXPECT_TRUE(pthread_equal(read.get(), returned.get()));
+    const auto stats = lanes.Stats();
+    EXPECT_EQ(stats.at("read_index_lane_jobs"), 3U);
+    EXPECT_EQ(stats.at("read_index_lane_retire_jobs"), 1U);
+    EXPECT_GT(stats.at("read_index_lane_retire_queue_ns"), 0U);
+    EXPECT_LE(stats.at("read_index_lane_wakes"), 2U);
+    EXPECT_GE(stats.at("read_index_lane_high_watermark"), 1U);
+}
+
+TEST(NativeReadExecutor, ManyProducersKeepBoundedLaneLiveAfterFailures)
+{
+    native_rows::ReadLane lane(-1, true);
+    std::array<std::future<size_t>, 4> clients;
+    for (auto &client : clients) {
+        client = std::async(std::launch::async, [&lane] {
+            std::vector<std::future<int>> jobs;
+            for (int i = 0; i < 256; ++i) {
+                jobs.emplace_back(lane.Post([i] {
+                    if (i % 64 == 0) {
+                        throw std::logic_error("injected");
+                    }
+                    return i;
+                }));
+            }
+            size_t ok = 0;
+            for (auto &job : jobs) {
+                try {
+                    ok += job.get() != 0;
+                } catch (const std::logic_error &) {
+                }
+            }
+            return ok;
+        });
+    }
+    for (auto &client : clients) {
+        EXPECT_EQ(client.get(), 252U);
+    }
+    EXPECT_EQ(lane.Stats().jobs, 1024U);
+    EXPECT_LE(lane.Stats().highWatermark, 8U);
 }
 
 TEST(NativeReadExecutor, ConcurrentCallCanFallbackWithoutQueuing)

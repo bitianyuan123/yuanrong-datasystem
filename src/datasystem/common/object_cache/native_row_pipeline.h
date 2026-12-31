@@ -19,26 +19,45 @@
 
 #include <pthread.h>
 #include <sched.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstdint>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <type_traits>
 #include <utility>
 #include <ctime>
 #include <vector>
 
 namespace datasystem::native_rows {
+struct LaneStats {
+    uint64_t jobs = 0;
+    uint64_t retireJobs = 0;
+    uint64_t wakes = 0;
+    uint64_t backpressure = 0;
+    uint64_t highWatermark = 0;
+    uint64_t queueNs = 0;
+    uint64_t retireQueueNs = 0;
+};
+
 // A lane never calls Python. It drains queued work before destruction, including owner-side retirement.
 class alignas(64) ReadLane final {
 public:
-    explicit ReadLane(int cpu)
+    explicit ReadLane(int cpu, bool profile = false, bool balance = false) : profile_(profile), balance_(balance)
     {
-        if (cpu < -1 || cpu >= CPU_SETSIZE) {
+        cpu_set_t allowed;
+        if (cpu < -1 || cpu >= CPU_SETSIZE
+            || (cpu >= 0 && (sched_getaffinity(0, sizeof(allowed), &allowed) || !CPU_ISSET(cpu, &allowed)))) {
             throw std::invalid_argument("Invalid native reader CPU");
         }
         thread_ = std::thread([this] { Work(); });
@@ -57,27 +76,64 @@ public:
     ReadLane &operator=(const ReadLane &) = delete;
     ~ReadLane() { Stop(); }
 
+    size_t Load() const { return load_.load(std::memory_order_relaxed); }
+
+    LaneStats Stats()
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return counters_;
+    }
+
     template <typename F>
-    auto Post(F &&fn)
+    auto Post(F &&fn, bool retire = false)
     {
         using Result = std::invoke_result_t<F>;
         auto work = std::make_unique<Job<Result>>(std::forward<F>(fn));
         auto ready = work->task.get_future();
+        bool wake;
         {
             std::unique_lock<std::mutex> guard(mutex_);
-            space_.wait(guard, [this] { return size_ < DEPTH || closing_; });
+            if (size_ == DEPTH) {
+                counters_.backpressure += profile_;
+                ++blocked_;
+                space_.wait(guard, [this] { return size_ < DEPTH || closing_; });
+                --blocked_;
+            }
             if (closing_) {
                 throw std::runtime_error("Native reader closed");
             }
+            wake = sleeping_;
+            sleeping_ = false;
+            if (profile_) {
+                work->queued = Now();
+                work->retire = retire;
+                ++counters_.jobs;
+                counters_.retireJobs += retire;
+                counters_.wakes += wake;
+                counters_.highWatermark = std::max<uint64_t>(counters_.highWatermark, size_ + 1);
+            }
             jobs_[(head_ + size_) % DEPTH] = std::move(work);
             ++size_;
+            if (balance_) {
+                load_.store(size_ + busy_, std::memory_order_relaxed);
+            }
         }
-        pending_.notify_one();
+        if (wake) {
+            pending_.notify_one();
+        }
         return ready;
     }
 
 private:
+    static uint64_t Now()
+    {
+        using namespace std::chrono;
+        return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+    }
+
     struct WorkItem {
+        uint64_t queued = 0;
+        bool retire = false;
         virtual ~WorkItem() = default;
         virtual void Run() = 0;
     };
@@ -96,20 +152,35 @@ private:
         (void)pthread_setname_np(pthread_self(), "ds-row-reader");
         for (;;) {
             std::unique_ptr<WorkItem> work;
-            bool full;
+            bool notify;
             {
                 std::unique_lock<std::mutex> guard(mutex_);
-                pending_.wait(guard, [this] { return size_ || closing_; });
+                if (!size_ && !closing_) {
+                    if (balance_) {
+                        busy_ = false;
+                        load_.store(0, std::memory_order_relaxed);
+                    }
+                    sleeping_ = true;
+                    pending_.wait(guard, [this] { return size_ || closing_; });
+                }
                 if (!size_) {
                     return;
                 }
-                full = size_ == DEPTH;
+                notify = blocked_ != 0;
                 work = std::move(jobs_[head_]);
                 head_ = (head_ + 1) % DEPTH;
+                if (profile_) {
+                    auto &queued = work->retire ? counters_.retireQueueNs : counters_.queueNs;
+                    queued += Now() - work->queued;
+                }
+                if (balance_) {
+                    busy_ = true;
+                    load_.store(size_, std::memory_order_relaxed);
+                }
                 --size_;
             }
-            if (full) {
-                space_.notify_all();
+            if (notify) {
+                space_.notify_one();
             }
             work->Run();
         }
@@ -132,29 +203,83 @@ private:
     std::condition_variable space_;
     size_t head_ = 0;
     size_t size_ = 0;
+    const bool profile_;
+    const bool balance_;
+    bool sleeping_ = false;
+    bool busy_ = false;
+    size_t blocked_ = 0;
+    LaneStats counters_;
+    alignas(64) std::atomic<size_t> load_{ 0 };
     bool closing_ = false;
     std::thread thread_;
 };
 
 class ReadLanes final {
 public:
-    explicit ReadLanes(const std::vector<int> &cpus)
+    explicit ReadLanes(const std::vector<int> &cpus, bool profile = Enabled("DS_NATIVE_READ_LANE_STATS"),
+                       bool balance = Enabled("DS_NATIVE_READ_LANE_BALANCE"))
+        : balance_(balance && cpus.size() > 1)
     {
         constexpr size_t maxLanes = 8;
         if (cpus.empty() || cpus.size() > maxLanes) {
             throw std::invalid_argument("Expected 1..8 native readers");
         }
         for (auto cpu : cpus) {
-            lanes_.emplace_back(std::make_shared<ReadLane>(cpu));
+            lanes_.emplace_back(std::make_shared<ReadLane>(cpu, profile, balance_));
         }
     }
 
     std::shared_ptr<ReadLane> Next()
     {
-        return lanes_[next_.fetch_add(1, std::memory_order_relaxed) % lanes_.size()];
+        if (lanes_.size() == 1) {
+            return lanes_.front();
+        }
+        const auto first = next_.fetch_add(1, std::memory_order_relaxed) % lanes_.size();
+        auto target = first;
+        if (balance_) {
+            auto best = lanes_[first]->Load();
+            for (size_t i = 1; best && i < lanes_.size(); ++i) {
+                const auto candidate = (first + i) % lanes_.size();
+                const auto pending = lanes_[candidate]->Load();
+                if (pending < best) {
+                    target = candidate;
+                    best = pending;
+                }
+            }
+        }
+        return lanes_[target];
+    }
+
+    std::unordered_map<std::string, uint64_t> Stats() const
+    {
+        LaneStats all;
+        for (auto &lane : lanes_) {
+            const auto s = lane->Stats();
+            all.jobs += s.jobs;
+            all.retireJobs += s.retireJobs;
+            all.wakes += s.wakes;
+            all.backpressure += s.backpressure;
+            all.highWatermark = std::max(all.highWatermark, s.highWatermark);
+            all.queueNs += s.queueNs;
+            all.retireQueueNs += s.retireQueueNs;
+        }
+        return { { "read_index_lane_jobs", all.jobs }, { "read_index_lane_retire_jobs", all.retireJobs },
+                 { "read_index_lane_wakes", all.wakes }, { "read_index_lane_backpressure", all.backpressure },
+                 { "read_index_lane_high_watermark", all.highWatermark }, { "read_index_lane_queue_ns", all.queueNs },
+                 { "read_index_lane_retire_queue_ns", all.retireQueueNs } };
     }
 
 private:
+    static bool Enabled(const char *name)
+    {
+        const auto *v = std::getenv(name);
+        if (v && std::string_view(v) != "0" && std::string_view(v) != "1") {
+            throw std::invalid_argument(std::string("Expected 0 or 1 for ") + name);
+        }
+        return v && *v == '1';
+    }
+
+    const bool balance_;
     std::vector<std::shared_ptr<ReadLane>> lanes_;
     std::atomic<size_t> next_{ 0 };
 };

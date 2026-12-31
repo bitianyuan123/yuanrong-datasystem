@@ -388,6 +388,11 @@ message NativeReadReplyPb {
   uint64 sq_ring_batches = 106;
   uint64 sq_ring_posts = 107;
   uint64 sq_ring_refills = 108;
+  uint64 sq_ring_pulls = 109;
+  uint64 sq_ring_pull_pieces = 110;
+  uint64 issuer_team_batches = 111;
+  uint64 issuer_team_dedicated = 112;
+  uint64 issuer_team_busy = 113;
 }
 
 message GetReqPb {
