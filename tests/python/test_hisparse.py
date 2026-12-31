@@ -3869,6 +3869,52 @@ class RequestTransferTest(unittest.TestCase):
         claim.abort()
         offer.finish()
 
+    @patch.dict("os.environ", DS_NATIVE_READ_PURGE_BATCH="8")
+    def test_batched_cleanup_of_drained_requests_and_partial_retry(self):
+        for ticket in ("left", "right"):
+            private = self.p.private_request()
+            ref = private.put("kv", b"abc")
+            self.p.publish_request(ticket, {"kv": (private.store, ref)}, self.meta)
+            claim = self.d.claim_request(ticket, "receiver")
+            grant = claim.adopt()
+            claim.ack()
+            self.p.finish_request(ticket)
+            grant.close()
+        delete = self.p._delete_existing
+
+        def interrupted(keys):
+            if len(keys) == 2 and all("pd-retired" in k for k in keys):
+                delete(keys[:1])
+                raise TimeoutError()
+            delete(keys)
+
+        with patch.object(self.p, "_delete_existing", side_effect=interrupted):
+            with self.assertRaises(TimeoutError):
+                self.p.purge_requests_offline(["left", "right", "left"])
+        self.p.purge_requests_offline(["left", "right"])
+        self.p.purge_requests_offline(["left", "right"])
+        self.assertFalse(any(".pd-" in key or ".handoff." in key for key in self.kv.values))
+
+    def test_incremental_reap_preserves_pending_quota_and_drains_on_failure(self):
+        from yr.datasystem.hisparse import _ReadPool, _Window
+        with patch.dict("os.environ", DS_NATIVE_READ_RETIRE_DEPTH="2"):
+            pool = _ReadPool(_Window(32), None)
+        first, second = Mock(), Mock()
+        first.retire_ready.return_value = False
+        second.retire_ready.return_value = True
+        second.drain.return_value = (1, 2)
+        for job in first, second:
+            pool.reserve_plan(16)
+            pool.retire_indexed(16, job)
+        self.assertEqual(pool._window.used, 16)
+        first.drain.assert_not_called()
+        first.drain.side_effect = RuntimeError("failed")
+        with self.assertRaisesRegex(RuntimeError, "failed"):
+            pool.drain(None)
+        self.assertEqual(pool._window.used, 0)
+        self.assertEqual(pool._active_plans, 0)
+        pool.drain(None)
+
     def test_quiescent_control_cleanup_requires_both_sides(self):
         self.publish()
         claim = self.d.claim_request("ticket", "receiver")

@@ -1118,6 +1118,11 @@ class _IndexedTicket:
             job, self._job = self._job, None
             return job
 
+    def done(self):
+        """Non-blocking scheduling hint. The caller must still consume or close the ticket."""
+        with self._lock:
+            return self._job is None or self._job.ready()
+
     def result(self):
         job = self._take()
         if job is None:
@@ -1195,6 +1200,10 @@ class _ReadPool:
         self.row_domain = None
         self._lanes = None
         self._reap_lock = threading.Lock()
+        self.lane_stats = os.getenv("DS_NATIVE_READ_LANE_STATS") == "1"
+        self._retire_depth = int(os.getenv("DS_NATIVE_READ_RETIRE_DEPTH", "0"))
+        if not 0 <= self._retire_depth <= 64:
+            raise ValueError("Expected 0..64 queued retirements")
         self._retiring = []
         owner = os.getenv("DS_NATIVE_READ_OWNER_RETIRE", "1")
         if owner not in ("0", "1"):
@@ -1224,26 +1233,59 @@ class _ReadPool:
             raise
         with self._lock:
             self._retiring.append((size, job, abandoned))
-            drain = abandoned or len(self._retiring) >= len(self.async_cpus)
-        if drain:
-            self.reap()
+            depth = self._retire_depth or len(self.async_cpus)
+            pressure = len(self._retiring) >= depth
+        if abandoned or pressure:
+            self.reap(incremental=not abandoned and bool(self._retire_depth))
 
-    def reap(self):
+    def reap(self, *, incremental=False):
         with self._reap_lock:
             with self._lock:
                 pending, self._retiring = self._retiring, []
+            if not pending:
+                return
+            begin = perf_counter_ns() if self._profile else 0
+            deferred = []
             failure = None
+            waited = retired = unpin_ns = free_ns = released = 0
             for size, job, abandoned in pending:
+                if incremental and not abandoned and failure is None:
+                    ready = getattr(job, "retire_ready", None)
+                    try:
+                        if ready is not None and not ready():
+                            deferred.append((size, job, abandoned))
+                            continue
+                    except BaseException as exc:
+                        failure = exc
                 try:
                     unpin, free = job.drain()
-                    if self._profile:
-                        self._profile.add(read_index_async_retired=int(not abandoned),
-                                          read_index_async_unpin_ns=unpin, read_index_async_free_ns=free,
-                                          read_index_async_owner=int(self._owner_retire and not abandoned))
+                    retired += int(not abandoned)
+                    unpin_ns += unpin
+                    free_ns += free
+                except BaseException as exc:
+                    failure = failure or exc
+                released += size
+            # Back pressure must make progress even if every lane is still busy.
+            if deferred and not released:
+                size, job, abandoned = deferred.pop(0)
+                waited = 1
+                try:
+                    unpin_ns, free_ns = job.drain()
+                    retired = int(not abandoned)
                 except BaseException as exc:
                     failure = exc
-                finally:
-                    self._drop_plan(size, None, None)
+                released = size
+            with self._lock:
+                if deferred:
+                    self._retiring[:0] = deferred
+                self._window.release(released)
+                self._active_plans -= len(pending) - len(deferred)
+            if self._profile:
+                self._profile.add(read_index_async_retired=retired, read_index_async_unpin_ns=unpin_ns,
+                                  read_index_async_free_ns=free_ns, read_index_async_reaps=1,
+                                  read_index_async_reap_ns=perf_counter_ns() - begin,
+                                  read_index_async_deferred=len(deferred), read_index_async_pressure=waited,
+                                  read_index_async_owner=int(self._owner_retire) * retired)
             if failure is not None:
                 raise failure
 
@@ -2109,7 +2151,15 @@ class HiSparseStore:
             return self._window.peak
 
     def profile_snapshot(self):
-        return self._profile.snapshot() if self._profile is not None else {}
+        if self._profile is None:
+            return {}
+        result = self._profile.snapshot()
+        if callable(getattr(type(self._writer), "native_seal_stats", None)):
+            result.update(self._writer.native_seal_stats())
+        lanes = self._reads._lanes
+        if self._reads.lane_stats and lanes is not None and callable(getattr(type(lanes), "stats", None)):
+            result.update(lanes.stats())
+        return result
 
     @property
     def native_read_mode(self):
@@ -3083,14 +3133,15 @@ class HiSparseStore:
             return None
         size = int(shape[0]) * int(source[2][0][2])
         start = perf_counter_ns() if self._profile else 0
-        try:
-            pool.reserve_plan(size)
-        except ReadWindowFull:
-            pool.reap()
+        while True:
             try:
                 pool.reserve_plan(size)
+                break
             except ReadWindowFull:
-                return None
+                with pool._lock:
+                    if not pool._retiring:
+                        return None
+                pool.reap(incremental=bool(pool._retire_depth))
         job = None
         try:
             layers = [{slot: table._table for slot, table in indexes[0].items()}]
@@ -3756,8 +3807,41 @@ class HiSparseStore:
         """Only for quiesced namespaces. Permanently retire the tickets and all producer secrets."""
         if isinstance(tickets, (str, bytes)):
             raise TypeError("expected a collection of retired tickets")
-        for ticket in dict.fromkeys(tickets):
-            _RequestOffer(self, ticket).purge()
+        unique = list(dict.fromkeys(tickets))
+        width = int(os.getenv("DS_NATIVE_READ_PURGE_BATCH", "1"))
+        if not 1 <= width <= 64:
+            raise ValueError("expected 1..64 offline tickets per batch")
+        for first in range(0, len(unique), width):
+            offers = [_RequestOffer(self, t) for t in unique[first:first + width]]
+            if len(offers) == 1 or not self._purge_collected(offers):
+                for offer in offers:
+                    offer.purge()
+
+    def _purge_collected(self, offers):
+        # Only completed transfers can share a deletion phase. Keep the recovery marker last.
+        records = self._owner_records(*(key for o in offers for key in (o.retired, o.collected)))
+        if not all(records):
+            return False
+        owners = {}
+        for offer, retired in zip(offers, records[::2]):
+            for scope in offer._sources(retired["sources"]):
+                key = _PrivateStore(self, scope)._fence_key
+                if owners.setdefault(key, offer.identity) != offer.identity:
+                    raise CommitConflict("multiple transfers name the same scope")
+        fences = list(owners)
+        for i in range(0, len(fences), 500):
+            keys = fences[i:i + 500]
+            for key, value in zip(keys, self._owner_records(*keys)):
+                if value and value.get("ticket") != owners[key]:
+                    raise CommitConflict("scope belongs to a different transfer")
+        for i in range(0, len(fences), 500):
+            self._delete_existing(fences[i:i + 500])
+        self._delete_existing([key for o in offers for key in (o.gate, o.end, o.intent, o.released, o.collector)])
+        self._delete_existing([o.retired for o in offers])
+        self._delete_existing([o.collected for o in offers])
+        if self._profile:
+            self._profile.add(pd_offline_batches=1, pd_offline_tickets=len(offers))
+        return True
 
     def claim_request(self, ticket, claimant, *, expected_metadata=None):
         offer = _RequestOffer(self, ticket)
