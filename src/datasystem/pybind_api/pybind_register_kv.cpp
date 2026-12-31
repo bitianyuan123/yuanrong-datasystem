@@ -692,7 +692,7 @@ struct RowReadResult {
 
 class RowTicket final {
 public:
-    RowTicket(std::shared_ptr<native_rows::ReadLane> lane, std::future<RowReadResult> pending)
+    RowTicket(std::shared_ptr<native_rows::ReadLane> lane, native_rows::LaneFuture<RowReadResult> pending)
         : lane_(std::move(lane)), pending_(std::move(pending)) {}
     RowTicket(const RowTicket &) = delete;
     RowTicket &operator=(const RowTicket &) = delete;
@@ -736,7 +736,7 @@ public:
             return std::make_pair(unpinned - start, RowClock(CLOCK_MONOTONIC) - unpinned);
         };
         if (owner) {
-            retiring_ = lane_->Post(std::move(dispose), true);
+            retiring_ = lane_->PostTicket(std::move(dispose), true);
         } else {
             times_ = dispose();
         }
@@ -745,14 +745,14 @@ public:
     bool Ready()
     {
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
-        return lock && pending_.valid() && pending_.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        return lock && pending_.valid() && pending_.Ready();
     }
 
     bool RetireReady()
     {
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         return lock && !pending_.valid()
-               && (!retiring_.valid() || retiring_.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+               && (!retiring_.valid() || retiring_.Ready());
     }
 
     std::pair<uint64_t, uint64_t> Drain()
@@ -766,9 +766,9 @@ public:
 
 private:
     std::shared_ptr<native_rows::ReadLane> lane_;
-    std::future<RowReadResult> pending_;
+    native_rows::LaneFuture<RowReadResult> pending_;
     RowReadResult result_;
-    std::future<std::pair<uint64_t, uint64_t>> retiring_;
+    native_rows::LaneFuture<std::pair<uint64_t, uint64_t>> retiring_;
     std::pair<uint64_t, uint64_t> times_{};
     std::mutex mutex_;
 };
@@ -804,7 +804,7 @@ std::unique_ptr<RowTicket> SubmitIndexedPairs(
         result.end = RowClock(CLOCK_MONOTONIC);
         return result;
     };
-    auto pending = lane->Post(std::move(work));
+    auto pending = lane->PostTicket(std::move(work));
     try {
         return std::make_unique<RowTicket>(std::move(lane), std::move(pending));
     } catch (...) {
@@ -932,6 +932,7 @@ PybindDefineRegisterer g_pybind_define_f_ReadOnlyMemoryViewBuffer(
             .def("revoke", &Grant::Revoke);
         (void)py::class_<Table, std::shared_ptr<Table>>(*m, "_RowTable")
             .def("set", &Table::Set)
+            .def("append_local", &Table::AppendLocal)
             .def("erase", &Table::Erase)
             .def("clear", &Table::Clear)
             .def("storage_stats", &Table::StorageStats)

@@ -1090,6 +1090,11 @@ class _RowIndex:
     def set_local(self, page_id, valid_mask):
         self._table.set(page_id, None, 0, valid_mask)
 
+    def append_local(self, page_ids, valid_masks):
+        """Extend existing local masks atomically. False leaves the entire table unchanged."""
+        append = getattr(self._table, "append_local", None)
+        return append is not None and append(page_ids, valid_masks)
+
     def erase(self, page_id):
         self._table.erase(page_id)
 

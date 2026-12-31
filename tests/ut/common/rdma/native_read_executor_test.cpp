@@ -189,6 +189,101 @@ TEST(NativeReadExecutor, BoundedIdleSpinStillParksAndDrains)
     EXPECT_GE(stats.spins, stats.spinHits);
 }
 
+TEST(NativeReadExecutor, FuturePublicationAndLaneShutdown)
+{
+    for (bool notify : { false, true }) {
+        for (bool ticket : { false, true }) {
+            native_rows::LaneFuture<int> last;
+            {
+                native_rows::ReadLane lane(-1, true, false, 0, notify, ticket);
+                std::promise<void> release;
+                auto latch = release.get_future().share();
+                auto blocked = lane.PostTicket([latch] {
+                    latch.wait();
+                    return std::make_unique<int>(42);
+                });
+                EXPECT_FALSE(blocked.Ready());
+                release.set_value();
+                blocked.wait();
+                EXPECT_TRUE(blocked.Ready());
+                EXPECT_EQ(*blocked.get(), 42);
+                EXPECT_FALSE(blocked.valid());
+                EXPECT_THROW(blocked.get(), std::future_error);
+                auto failure = lane.PostTicket([]() -> int { throw std::logic_error("cancel"); }, true);
+                EXPECT_THROW(failure.get(), std::logic_error);
+                EXPECT_FALSE(failure.valid());
+                for (int i = 0; i < 128; ++i) {
+                    (void)lane.PostTicket([i] { return i; });
+                }
+                last = lane.PostTicket([] { return 999; }, true);
+                const auto counters = lane.Stats();
+                EXPECT_EQ(counters.jobs, 131u);
+                EXPECT_EQ(counters.doorbellJobs, notify ? counters.jobs : 0u);
+                EXPECT_EQ(counters.directJobs, ticket ? counters.jobs : 0u);
+            }
+            EXPECT_TRUE(last.Ready());
+            EXPECT_EQ(last.get(), 999);
+        }
+    }
+}
+
+TEST(NativeReadExecutor, ManyTicketPublishersAndConsumers)
+{
+    native_rows::ReadLane lane(-1, true, true, 2, true, true);
+    std::array<std::future<size_t>, 4> clients;
+    for (auto &client : clients) {
+        client = std::async(std::launch::async, [&lane] {
+            std::vector<native_rows::LaneFuture<size_t>> jobs;
+            for (size_t i = 0; i < 512; ++i) {
+                jobs.emplace_back(lane.PostTicket([i] {
+                    if (i % 64 == 0) {
+                        throw std::runtime_error("error");
+                    }
+                    return i;
+                }, i % 2 == 0));
+            }
+            size_t ok = 0;
+            for (size_t i = 0; i < jobs.size(); ++i) {
+                try {
+                    ok += jobs[i].get() == i;
+                } catch (const std::runtime_error &) {
+                    ok += (i % 64 == 0);
+                }
+            }
+            return ok;
+        });
+    }
+    for (auto &client : clients) {
+        EXPECT_EQ(client.get(), 512u);
+    }
+    EXPECT_EQ(lane.Stats().directJobs, 2048u);
+    EXPECT_EQ(lane.Stats().retireJobs, 1024u);
+    EXPECT_LE(lane.Stats().highWatermark, 8u);
+}
+
+TEST(NativeReadExecutor, IdleTimingsCountSyscallsNotPostedPermits)
+{
+    PollControl poll;
+    poll.config.stats = 1;
+    poll.config.spin = 2;
+    poll.config.idleUs = 256;
+    const timespec delay{ 0, 1000 };
+    poll.doorbell.Kick();
+    poll.Rest(delay, true);
+    EXPECT_EQ(poll.stats.futexWaits, 0u);
+    EXPECT_EQ(poll.stats.idleRests, 1u);
+    EXPECT_EQ(poll.stats.kicks, 1u);
+    poll.Rest(delay);
+    EXPECT_EQ(poll.stats.futexWaits, 1u);
+    EXPECT_EQ(poll.stats.idleTimeouts, 0u);
+    EXPECT_EQ(poll.stats.idleRests, 1u);
+    poll.Rest(delay, true);
+    EXPECT_EQ(poll.stats.futexWaits, 2u);
+    EXPECT_EQ(poll.stats.idleRests, 2u);
+    EXPECT_LE(poll.stats.idleTimeouts, 1u);
+    EXPECT_GE(poll.stats.restNs, poll.stats.idleNs);
+}
+
 TEST(NativeReadExecutor, TwoTeamsCanOverlapAndReuseAvailableRanks)
 {
     cpu_set_t mask;
