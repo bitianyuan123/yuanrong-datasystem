@@ -39,6 +39,7 @@
 namespace datasystem::native_rows {
 constexpr uint64_t MAX_BYTES = 64 * 1024 * 1024;
 constexpr size_t MAX_SPANS = 10000;
+constexpr size_t WIRE_RANGES_PER_KEY = 256;
 using Row = std::array<int64_t, 3>;
 using Segment = std::array<uint64_t, 3>;
 using Slice = std::array<uint64_t, 2>;
@@ -305,6 +306,7 @@ struct RowPolicy {
     uint32_t gapBytes = 0;
     uint32_t extraPercent = 0;
     RowTimings times;
+    bool directRanges = false;
 };
 
 inline bool ParentSlotsEnabled()
@@ -356,6 +358,7 @@ struct Plan {
     bool maskedJoined = false;
     bool linearPlan = false;
     size_t parallelShards = 0;
+    size_t rangesPerKey = WIRE_RANGES_PER_KEY;
 };
 
 // Client-only accelerator under SessionAccess. Map rehash preserves node addresses.
@@ -518,7 +521,9 @@ inline bool ValidReadPlan(const Plan &plan, size_t maxKeyBytes = SIZE_MAX)
             end = part.offset + part.length;
             total += part.length;
         }
-        if (cursor == begin || cursor - begin > 256 || total - previous != plan.sizes[i]) {
+        // A physical plan can only run on the client. All RPC plans keep the packed wire limit.
+        if (cursor == begin || (plan.parents.empty() && cursor - begin > WIRE_RANGES_PER_KEY)
+            || total - previous != plan.sizes[i]) {
             return false;
         }
     }
@@ -849,7 +854,6 @@ inline void ScatterC4(const std::vector<T> &pieces, Plan &out)
 class JoinedMerge {
 public:
     static constexpr uint64_t ROW_BYTES = 584;
-    static constexpr size_t MAX_RANGES = 256;
     static_assert(MAX_SPANS * ROW_BYTES <= MAX_BYTES);
 
     explicit JoinedMerge(uint64_t width = ROW_BYTES) : width_(width) {}
@@ -865,7 +869,7 @@ public:
         } else {
             if (!same) {
                 first_ = out.ranges.size();
-            } else if (out.ranges.size() - first_ == MAX_RANGES) {
+            } else if (out.ranges.size() - first_ >= out.rangesPerKey) {
                 return false;
             }
             out.ranges.push_back({ key, source, width_ });
@@ -1035,7 +1039,7 @@ inline bool Compact(std::vector<T> &pieces, Plan &out, uint64_t joinedStride = 0
             out.extraBytes += p.source - end;
             ++out.savedIntervals;
         } else if (newKey || p.source > end) {
-            if (++count > 256) {
+            if (++count > out.rangesPerKey) {
                 return false;
             }
             out.ranges.push_back({ p.key, p.source, 0 });
@@ -1127,6 +1131,7 @@ inline std::shared_ptr<Plan> BuildSorted(const Selection &selection, const std::
 {
     auto result = std::make_shared<Plan>();
     result->times = policy.times;
+    result->rangesPerKey = policy.directRanges ? MAX_SPANS : WIRE_RANGES_PER_KEY;
     std::vector<T> pieces;
     const size_t count = bounds.size() * selection.items.size() * src.segments.size();
     result->sizes.resize(lengths.size());

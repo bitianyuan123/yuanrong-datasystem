@@ -2106,6 +2106,18 @@ class HiSparseStore:
             raise ValueError("HISPARSE_CONFIRM_CREATED must be 0 or 1")
         self._private_confirm = (confirm == "1" and mode == "standard" and not durable
                                  and getattr(self._writer, "supports_immutable_confirmed", False) is True)
+        self._seal_phase = os.getenv("DS_NATIVE_SEAL_PHASE", "all")
+        if self._seal_phase not in ("all", "metadata", "data"):
+            raise ValueError("expected DS_NATIVE_SEAL_PHASE=all, metadata or data")
+        decode_receipts = os.getenv("HISPARSE_DECODE_DATA_RECEIPT", "0")
+        if decode_receipts not in ("0", "1"):
+            raise ValueError("HISPARSE_DECODE_DATA_RECEIPT must be 0 or 1")
+        self._decode_data_receipts = self._private_confirm and decode_receipts == "1"
+        if self._decode_data_receipts and os.getenv("HISPARSE_DECODE_IDENTITY") == "1":
+            raise ValueError("data receipts require a digest-bearing decode object")
+        if (self._private_confirm and os.getenv("DS_NATIVE_SEAL_WRITERS", "0") != "0"
+                and callable(getattr(type(self._writer), "prepare_native_seals", None))):
+            self._writer.prepare_native_seals()
         self.confirm_created = False
         self._data_receipt = False
         self._claim_registry = None
@@ -2121,7 +2133,8 @@ class HiSparseStore:
                 "_reader", "_writer", "_native_reader", "_native_read_mode", "_native_read_trusted",
                 "_expected_owner_id", "_device_read_provider", "_host_cache_provider", "rh2d_mode",
                 "_packed_singletons", "_ds_packed", "_pair_read", "_span_view", "_plan_trace", "_private_confirm",
-                "_private_data_receipts", "durable", "integrity_mode", "integrity_sample_bps",
+                "_private_data_receipts", "_decode_data_receipts", "_seal_phase",
+                "durable", "integrity_mode", "integrity_sample_bps",
                 "sparse_chunk_bytes", "sparse_index_max_bps",
             )
             self._private_config = {key: getattr(self, key) for key in shared}
@@ -2463,11 +2476,14 @@ class HiSparseStore:
         finally:
             ticket.append(perf_counter_ns())
 
-    def _confirmed_set(self, entries, *, durable=False, grant_set=None):
+    def _confirmed_set(self, entries, *, durable=False, grant_set=None, phase="data"):
         frozen = [(key, value if isinstance(value, bytes) else memoryview(value).toreadonly())
                   for key, value in entries]
+        controls = {}
+        if self._seal_phase not in ("all", phase) and callable(getattr(type(self._writer), "prepare_native_seals", None)):
+            controls["parallel"] = False
         reply = self._writer.set_immutable_batch_confirmed(
-            frozen, durable=durable, frozen=True, grant_set=grant_set, trusted=grant_set is not None)
+            frozen, durable=durable, frozen=True, grant_set=grant_set, trusted=grant_set is not None, **controls)
         if (not isinstance(reply, (tuple, list)) or len(reply) != len(entries)
                 or any(not isinstance(pair, (tuple, list)) or len(pair) != 2
                        or type(pair[0]) is not bool or type(pair[1]) is not bool
@@ -2489,6 +2505,8 @@ class HiSparseStore:
         results = []
         if native:
             write = self._confirmed_set if self.confirm_created else self._writer.set_immutable_batch
+            if self.confirm_created and stage != "data" and self._seal_phase != "all":
+                write = partial(write, phase="metadata")
             # Preserve caller-selected owner parallelism, including one-task-per-key.
             chunk = len(entries)
             if executor is not None:
@@ -3901,10 +3919,17 @@ class HiSparseStore:
                                    cleanup["retired"], cleanup["fence"]])
             self._delete_existing([journal])
 
+    def private_decode_request(self):
+        """Use the existing owner-confirmed receipt format only for newly allocated decode tails."""
+        return self._private_request(None, True) if self._decode_data_receipts else self.private_request()
+
     def private_request(self, request_secret=None):
+        return self._private_request(request_secret, self._private_data_receipts)
+
+    def _private_request(self, request_secret, use_data_receipt):
         restoring = request_secret is not None
         if not restoring:
-            request_secret = ("dr1-" if self._private_data_receipts else "") + uuid.uuid4().hex
+            request_secret = ("dr1-" if use_data_receipt else "") + uuid.uuid4().hex
         data_receipt = isinstance(request_secret, str) and bool(_DATA_RECEIPT_SECRET.fullmatch(request_secret))
         if isinstance(request_secret, str) and re.match(r"dr[0-9]+-", request_secret) and not data_receipt:
             raise ValueError("unsupported private request secret version")

@@ -59,7 +59,9 @@ public:
                     uint32_t teams = 1)
     {
 #ifdef __linux__
-        if (!cpus || count < 2 || count > MAX_RANKS || !teams || teams > MAX_TEAMS
+        uint32_t handshake = 0;
+        if (!Option(std::getenv("DS_NATIVE_READ_TEAM_HANDSHAKE"), 1, handshake)
+            || !cpus || count < 2 || count > MAX_RANKS || !teams || teams > MAX_TEAMS
             || teams * count > MAX_THREADS || !Option(spinUs, 1000, spinUs_)) {
             return;
         }
@@ -85,6 +87,7 @@ public:
             }
             pool_ = std::move(ready);
             teamCount_ = teams;
+            preferPrevious_ = handshake != 0;
             pid_ = getpid();
             return;
         }
@@ -108,6 +111,7 @@ public:
                 }
             }
             slot.spinUs = spinUs_;
+            slot.handshake = handshake;
             slot.rank = i;
         }
         while (started_ < count) {
@@ -161,9 +165,18 @@ public:
             if (!Valid()) {
                 return false;
             }
+            // Only a starting rank. No reservation or pointer survives this call.
+            static thread_local uint32_t preferred = 0;
+            uint32_t next = preferPrevious_ && preferred < teamCount_ ? preferred : 0;
             for (size_t i = 0; i < teamCount_; ++i) {
-                if (pool_[i]->TryRun(count, work)) {
+                if (pool_[next]->TryRun(count, work)) {
+                    if (preferPrevious_) {
+                        preferred = next;
+                    }
                     return true;
+                }
+                if (++next == teamCount_) {
+                    next = 0;
                 }
             }
             return false;
@@ -198,7 +211,8 @@ public:
 
 private:
     struct alignas(128) Slot {
-        std::atomic<bool> running{ true };
+        std::atomic<uint32_t> running{ 1 };
+        bool handshake = false;
         void *job = nullptr;
         void (*invoke)(void *, size_t) = nullptr;
         bool stop = false;
@@ -215,21 +229,60 @@ private:
 
     static void Publish(Slot &slot)
     {
-        slot.running.store(true, std::memory_order_release);
-        slot.start.Kick();
+        Signal(slot, true, slot.start);
+    }
+
+    // Exactly one caller and one rank alternate as publishers while owner_ is held.
+    static constexpr uint32_t PARKED = 2;
+    static void Signal(Slot &slot, bool active, PollDoorbell &bell)
+    {
+#ifdef __linux__
+        if (slot.handshake) {
+            if (slot.running.exchange(active, std::memory_order_release) & PARKED) {
+                syscall(SYS_futex, &slot.running, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+            }
+            return;
+        }
+#endif
+        slot.running.store(active, std::memory_order_release);
+        bell.Kick();
     }
 
     static void Wait(Slot &slot, bool active, PollDoorbell &bell)
     {
-        if (slot.running.load(std::memory_order_acquire) == active) {
+        auto ready = [&] { return (slot.running.load(std::memory_order_acquire) & 1U) == active; };
+        if (ready()) {
             return;
         }
         using Clock = std::chrono::steady_clock;
-        const auto end = Clock::now() + std::chrono::microseconds(slot.spinUs);
-        while (slot.running.load(std::memory_order_acquire) != active) {
-            if (!slot.spinUs || Clock::now() >= end) {
-                bell.Park({ 1, 0 });
+        if (slot.spinUs) {
+            const auto end = Clock::now() + std::chrono::microseconds(slot.spinUs);
+            do {
+                for (unsigned i = 0; i < 16; ++i) {
+                    if (ready()) {
+                        return;
+                    }
+#if defined(__aarch64__)
+                    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+                    __builtin_ia32_pause();
+#endif
+                }
+            } while (Clock::now() < end);
+        }
+        while (!ready()) {
+#ifdef __linux__
+            if (slot.handshake) {
+                uint32_t old = !active;
+                const auto parked = old | PARKED;
+                if (slot.running.compare_exchange_strong(old, parked, std::memory_order_acq_rel) || old == parked) {
+                    const timespec delay{ 1, 0 };
+                    syscall(SYS_futex, &slot.running, FUTEX_WAIT_PRIVATE, parked, &delay, nullptr, 0);
+                }
+                continue;
             }
+#endif
+            bell.Park({ 1, 0 });
         }
     }
 
@@ -250,8 +303,7 @@ private:
         pthread_setname_np(pthread_self(), "DSReadPipeline");
         slot.pinned = slot.affinity.Pin();
         for (;;) {
-            slot.running.store(false, std::memory_order_release);
-            slot.done.Kick();
+            Signal(slot, false, slot.done);
             Wait(slot, true, slot.start);
             if (slot.stop) {
                 return nullptr;
@@ -268,6 +320,7 @@ private:
 #endif
     std::array<std::unique_ptr<PipelineWorkers>, MAX_TEAMS> pool_{};
     uint32_t teamCount_ = 0;
+    bool preferPrevious_ = false;
     std::atomic<uint64_t> dedicated_{0};
     std::atomic<uint64_t> busy_{0};
     std::atomic<uint64_t> ineligible_{0};

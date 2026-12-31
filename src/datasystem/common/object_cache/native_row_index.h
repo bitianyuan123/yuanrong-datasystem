@@ -21,6 +21,7 @@
 #include <bitset>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <string_view>
 #include <unordered_set>
@@ -66,10 +67,13 @@ struct Domain {
                     bool compact = Enabled("DS_NATIVE_READ_COMPACT_CHUNKS"),
                     bool batch = Enabled("DS_NATIVE_READ_BATCH_SCOPE"),
                     bool shared = Enabled("DS_NATIVE_READ_SHARED_SNAPSHOT"),
-                    std::optional<bool> wide = std::nullopt)
+                    std::optional<bool> wide = std::nullopt,
+                    bool sparse = Enabled("DS_NATIVE_READ_SPARSE_TAIL"))
         : clientIndex(client), runJobs(run), compactChunks(client && compact), batchScope(client && batch),
           sharedSnapshot(client && shared),
-          wideDirectory(client && wide.value_or(Enabled("DS_NATIVE_READ_WIDE_DIRECTORY", compact)))
+          wideDirectory(client && wide.value_or(Enabled("DS_NATIVE_READ_WIDE_DIRECTORY", compact))),
+          sparseTail(compactChunks && sparse),
+          directRanges(client && Enabled("DS_NATIVE_READ_CLIENT_RANGES", true))
     {
     }
     const bool clientIndex;
@@ -78,6 +82,8 @@ struct Domain {
     const bool batchScope;
     const bool sharedSnapshot;
     const bool wideDirectory;
+    const bool sparseTail;
+    const bool directRanges;
     size_t Jobs(size_t count) const
     {
         return runJobs && count >= 2048 ? std::min(PlannerThreads(), count / 1024) : 1;
@@ -191,15 +197,19 @@ public:
         if (!mask || (pageRows < 64 && (mask >> pageRows)) || (!grant && offset)) {
             throw std::invalid_argument("Invalid native page entry");
         }
+        size_t grantSlot = 0;
         if (grant) {
             if (grant->scope->domain != domain || grant->scope->closed || grant->retired) {
                 throw std::invalid_argument("Invalid native row authority");
             }
-            grant->live.set(grant->Slot(offset));
+            grantSlot = grant->Slot(offset);
         }
         const auto id = page / WIDTH;
         auto &chunk = chunks_[id];
-        chunk.Put(page % WIDTH, { grant, offset, mask }, domain->compactChunks);
+        chunk.Put(page % WIDTH, { grant, offset, mask }, *domain);
+        if (grant) {
+            grant->live.set(grantSlot);
+        }
         PublishRevision();
         if (domain->clientIndex && id < DirectLimit() && id <= 2 * chunks_.size()) {
             if (id >= direct_.size()) {
@@ -217,7 +227,7 @@ public:
         if (it == chunks_.end() || !(it->second.present & (uint64_t{ 1 } << slot))) {
             return;
         }
-        if (it->second.Erase(slot, domain->compactChunks)) {
+        if (it->second.Erase(slot, *domain)) {
             if (it->first < direct_.size()) {
                 direct_[it->first] = nullptr;
             }
@@ -266,6 +276,8 @@ public:
         return { { "storage_bytes", stats.bytes }, { "chunks", stats.chunks }, { "dense_chunks", stats.dense },
                  { "two_run_chunks", stats.split }, { "direct_chunks", stats.direct }, { "direct_slots", stats.slots },
                  { "compact_chunks", domain->compactChunks }, { "batch_scope", domain->batchScope },
+                 { "client_ranges", domain->directRanges }, { "sparse_tail", domain->sparseTail }, { "tail_chunks", stats.tailChunks },
+                 { "tail_entries", stats.tailEntries },
                  { "shared_snapshot", domain->sharedSnapshot }, { "wide_directory", domain->wideDirectory },
                  { "direct_limit", domain->clientIndex ? DirectLimit() : 0 } };
     }
@@ -286,7 +298,20 @@ private:
         uint64_t present = 0;
         uint64_t second = 0;
         Entry alternate;
-        std::unique_ptr<std::array<Entry, WIDTH>> dense;
+        // Two independent sealed pages can share a chunk with two history runs.
+        static constexpr size_t TAIL_SLOTS = 2;
+        uint64_t exceptions = 0;
+        std::unique_ptr<Entry[]> extra;
+
+        bool Dense() const
+        {
+            return exceptions == UINT64_MAX;
+        }
+
+        size_t TailIndex(uint64_t bit) const
+        {
+            return (exceptions & (bit - 1)) != 0;
+        }
 
         static uint64_t Delta(const Entry &entry, uint64_t slot)
         {
@@ -299,8 +324,8 @@ private:
             if (!(present & bit)) {
                 return nullptr;
             }
-            if (dense) {
-                const auto &entry = (*dense)[slot];
+            if (exceptions & bit) {
+                const auto &entry = extra[Dense() ? slot : TailIndex(bit)];
                 offset = entry.offset;
                 return &entry;
             }
@@ -317,7 +342,7 @@ private:
             const auto fits = [&](const Entry &run) {
                 return run.grant == entry.grant && run.mask == entry.mask && run.offset == bias;
             };
-            const auto primary = present & ~second & ~bit;
+            const auto primary = present & ~second & ~exceptions & ~bit;
             const auto other = second & ~bit;
             if (fits(base) || (!primary && !(other && fits(alternate)))) {
                 if (!primary) {
@@ -342,66 +367,134 @@ private:
             return true;
         }
 
-        void Repack()
+        void RemoveTail(uint64_t bit)
+        {
+            if (!(exceptions & bit)) {
+                return;
+            }
+            const auto at = TailIndex(bit);
+            exceptions &= ~bit;
+            if (!exceptions) {
+                extra.reset();
+                return;
+            }
+            if (!at) {
+                extra[0] = std::move(extra[1]);
+            }
+            extra[1] = {};
+        }
+
+        bool PutTail(uint64_t bit, const Entry &entry)
+        {
+            if (exceptions & bit) {
+                extra[TailIndex(bit)] = entry;
+                return true;
+            }
+            if (exceptions & (exceptions - 1)) {
+                return false;
+            }
+            if (!exceptions) {
+                extra = std::make_unique<Entry[]>(TAIL_SLOTS);
+            } else if (bit < exceptions) {
+                extra[1] = std::move(extra[0]);
+            }
+            exceptions |= bit;
+            extra[TailIndex(bit)] = entry;
+            second &= ~bit;
+            present |= bit;
+            return true;
+        }
+
+        void Repack(bool sparse)
         {
             Chunk runs;
+            uint64_t tails = 0;
             for (auto bits = present; bits; bits &= bits - 1) {
                 const auto slot = static_cast<size_t>(__builtin_ctzll(bits));
-                if (!runs.PutRun(slot, (*dense)[slot], true)) {
+                if (!runs.PutRun(slot, extra[slot], true)) {
+                    if (!sparse || (tails & (tails - 1))) {
+                        return;
+                    }
+                    tails |= uint64_t{ 1 } << slot;
+                }
+            }
+            if (tails) {
+                runs.extra.reset(new (std::nothrow) Entry[TAIL_SLOTS]);
+                if (!runs.extra) {
                     return;
+                }
+                runs.exceptions = tails;
+                runs.present |= tails;
+                for (auto bits = tails; bits; bits &= bits - 1) {
+                    const auto slot = static_cast<size_t>(__builtin_ctzll(bits));
+                    runs.extra[runs.TailIndex(uint64_t{ 1 } << slot)] = extra[slot];
                 }
             }
             *this = std::move(runs);
         }
 
-        void Put(uint64_t slot, const Entry &entry, bool compact)
+        void Put(uint64_t slot, const Entry &entry, const Domain &policy)
         {
-            const bool retry = compact && dense && (present & (uint64_t{ 1 } << slot));
-            if (!dense) {
-                if (PutRun(slot, entry, compact)) {
+            const auto bit = uint64_t{ 1 } << slot;
+            const bool retry = policy.compactChunks && Dense() && (present & bit);
+            if (!Dense()) {
+                if (PutRun(slot, entry, policy.compactChunks)) {
+                    RemoveTail(bit);
                     return;
                 }
-                auto expanded = std::make_unique<std::array<Entry, WIDTH>>();
-                for (size_t i = 0; i < WIDTH; ++i) {
-                    uint64_t offset = 0;
-                    if (const auto *prior = Find(i, offset)) {
-                        (*expanded)[i] = { prior->grant, offset, prior->mask };
-                    }
+                if (policy.sparseTail && PutTail(bit, entry)) {
+                    return;
                 }
-                dense = std::move(expanded);
+                auto expanded = std::make_unique<Entry[]>(WIDTH);
+                for (auto bits = present; bits; bits &= bits - 1) {
+                    const auto i = static_cast<size_t>(__builtin_ctzll(bits));
+                    uint64_t offset = 0;
+                    const auto *prior = Find(i, offset);
+                    expanded[i] = { prior->grant, offset, prior->mask };
+                }
+                extra = std::move(expanded);
+                exceptions = UINT64_MAX;
                 second = 0;
                 base = {};
                 alternate = {};
             }
-            (*dense)[slot] = entry;
-            present |= uint64_t{ 1 } << slot;
+            extra[slot] = entry;
+            present |= bit;
             if (retry) {
-                Repack();
+                Repack(policy.sparseTail);
             }
         }
 
-        bool Erase(uint64_t slot, bool compact)
+        bool Erase(uint64_t slot, const Domain &policy)
         {
-            present &= ~(uint64_t{ 1 } << slot);
-            if (dense) {
-                (*dense)[slot] = {};
-                if (compact && present) {
-                    Repack();
+            const auto bit = uint64_t{ 1 } << slot;
+            present &= ~bit;
+            if (Dense()) {
+                extra[slot] = {};
+                if (policy.compactChunks && present) {
+                    Repack(policy.sparseTail);
                 } else if (present && !(present & (present - 1))) {
                     const auto last = static_cast<size_t>(__builtin_ctzll(present));
-                    base = std::move((*dense)[last]);
+                    base = std::move(extra[last]);
                     base.offset -= Delta(base, last);
-                    dense.reset();
+                    exceptions = 0;
+                    extra.reset();
                 }
             } else {
+                RemoveTail(bit);
                 second &= present;
                 if (!second) {
                     alternate = {};
                 }
-                if (second == present) {
+                if (second == (present & ~exceptions)) {
                     base = std::move(alternate);
                     alternate = {};
                     second = 0;
+                }
+                while (exceptions && !second) {
+                    const auto next = static_cast<size_t>(__builtin_ctzll(exceptions));
+                    (void)PutRun(next, extra[0], true);
+                    RemoveTail(uint64_t{ 1 } << next);
                 }
             }
             return !present;
@@ -412,6 +505,8 @@ private:
         size_t bytes = 0;
         size_t chunks = 0;
         size_t dense = 0;
+        size_t tailChunks = 0;
+        size_t tailEntries = 0;
         size_t split = 0;
         size_t direct = 0;
         size_t slots = 0;
@@ -425,8 +520,15 @@ private:
         result.slots = direct_.size();
         result.bytes = direct_.capacity() * sizeof(const Chunk *);
         for (const auto &[id, chunk] : chunks_) {
-            result.bytes += sizeof(Chunk) + (chunk.dense ? sizeof(*chunk.dense) : 0);
-            result.dense += bool(chunk.dense);
+            result.bytes += sizeof(Chunk);
+            if (chunk.Dense()) {
+                ++result.dense;
+                result.bytes += WIDTH * sizeof(Entry);
+            } else if (chunk.exceptions) {
+                ++result.tailChunks;
+                result.tailEntries += __builtin_popcountll(chunk.exceptions);
+                result.bytes += Chunk::TAIL_SLOTS * sizeof(Entry);
+            }
             result.split += chunk.second && chunk.second != chunk.present;
             result.direct += id < direct_.size() && direct_[id] == &chunk;
         }
@@ -776,6 +878,7 @@ inline std::shared_ptr<Indexed> Lookup(const std::shared_ptr<Domain> &domain, co
     const auto &selected = remote ? *remote : sel;
     const auto deduped = times.Now();
     times.dedup = deduped - snapped;
+    policy.directRanges = borrow && domain->directRanges;
     out->plan = Build(selected, lengths, slices, src, dst, bounds, policy);
     if (!out->plan) {
         return nullptr;

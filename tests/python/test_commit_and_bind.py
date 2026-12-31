@@ -77,6 +77,28 @@ class ConfirmedWritesTest(unittest.TestCase):
         self.ok.is_error.return_value = False
         self.batch = [("a", b"data"), ("b", b"more")]
 
+    @patch.dict("os.environ", DS_NATIVE_SEAL_WRITERS="2", DS_NATIVE_SEAL_CPUS="3,4,5,6",
+                DS_NATIVE_SEAL_MIN_KEYS="2", DS_NATIVE_SEAL_CHUNK="1")
+    def test_writer_cpu_budget_and_explicit_serial_phase(self):
+        self.client._client = Mock(spec=["SetImmutableBatchConfirmed", "SetImmutableBatchConfirmedParallel"])
+        backend = self.client._client
+        expected = [(self.ok, True, False)] * 2
+        backend.SetImmutableBatchConfirmed.return_value = expected
+        backend.SetImmutableBatchConfirmedParallel.return_value = expected
+        with patch("yr.datasystem.kv_client.ds._SealWriters", create=True) as new:
+            self.client.set_immutable_batch_confirmed(self.batch, frozen=True)
+            self.client.set_immutable_batch_confirmed(self.batch, frozen=True, parallel=False)
+            new.assert_called_once_with([3, 4], 1)
+            self.assertEqual(backend.SetImmutableBatchConfirmedParallel.call_count, 1)
+            self.assertEqual(backend.SetImmutableBatchConfirmed.call_count, 1)
+
+    @patch.dict("os.environ", DS_NATIVE_SEAL_WRITERS="2", DS_NATIVE_SEAL_MIN_KEYS="2")
+    def test_insufficient_or_overlapping_writer_cpu_budget_fails_before_submit(self):
+        for cpus in ("2", "3,3", "-1,2"):
+            with patch.dict("os.environ", DS_NATIVE_SEAL_CPUS=cpus), self.assertRaises(ValueError):
+                self.client.set_immutable_batch_confirmed(self.batch, frozen=True)
+        self.publish.assert_not_called()
+
     @patch.dict("os.environ", DS_NATIVE_SEAL_WRITERS="2", DS_NATIVE_SEAL_CPUS="3,4",
                 DS_NATIVE_SEAL_MIN_KEYS="2", DS_NATIVE_SEAL_CHUNK="1")
     def test_parallel_frozen_writes_reuse_pool_and_keep_group_order(self):
