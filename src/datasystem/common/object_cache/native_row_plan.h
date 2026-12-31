@@ -56,6 +56,15 @@ struct Selection {
     uint64_t pageRows = 0;
 };
 
+inline bool WideOrdinalsEnabled()
+{
+    static const bool enabled = [] {
+        const char *setting = std::getenv("DS_NATIVE_READ_WIDE_ORDINALS");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return enabled;
+}
+
 // Entries are one-based ordinals into existing vectors, never truncated object keys.
 class Ordinals {
 public:
@@ -65,7 +74,8 @@ public:
             throw std::invalid_argument("Invalid native ordinal count");
         }
         size_t slots = 1;
-        while (slots < count * 2) {
+        const auto target = count * (WideOrdinalsEnabled() ? 4 : 2);
+        while (slots < target) {
             slots *= 2;
         }
         slots_.resize(slots);
@@ -386,17 +396,41 @@ struct Plan {
 template <typename Bindings>
 class BindingIndex {
     using Node = typename Bindings::value_type;
+    struct Overflow {
+        const Node *node = nullptr;
+        std::shared_ptr<const uint8_t> identity;
+    };
+
+    static bool OverflowEnabled()
+    {
+        static const bool enabled = [] {
+            const char *setting = std::getenv("DS_NATIVE_READ_BIND_OVERFLOW");
+            return setting && std::string_view(setting) == "1";
+        }();
+        return enabled;
+    }
+
+    Overflow &Spill(size_t hash)
+    {
+        return overflow_[(hash >> 16) & (overflow_.size() - 1)];
+    }
+
 public:
     void Clear()
     {
         slots_.clear();
         identities_.clear();
+        overflow_.clear();
     }
 
     void Invalidate(const std::string &key)
     {
         if (!slots_.empty()) {
-            const auto i = std::hash<std::string_view>{}(key) & (slots_.size() - 1);
+            const auto hash = std::hash<std::string_view>{}(key);
+            if (!overflow_.empty()) {
+                Spill(hash) = {};
+            }
+            const auto i = hash & (slots_.size() - 1);
             slots_[i] = {};
             if (!identities_.empty()) {
                 identities_[i] = {};
@@ -414,6 +448,9 @@ public:
         if (slots_.size() < n) {
             if (ParentSlotsEnabled()) {
                 identities_.assign(n, {});
+            }
+            if (OverflowEnabled()) {
+                overflow_.assign(n / 4, {});
             }
             slots_.assign(n, {});
         }
@@ -437,12 +474,28 @@ public:
                 node = bucket[1];
                 ++hits;
             } else {
+                // Keep the first two occupants stable. A secondary collision costs a map lookup, never authority.
+                auto *extra = !overflow_.empty() && bucket[1] ? &Spill(parent->keyHash) : nullptr;
+                if (extra && extra->node) {
+                    const bool same = parent->identity && extra->identity == parent->identity;
+                    if (same || extra->node->first == parent->key) {
+                        matched += same;
+                        ++hits;
+                        result.emplace_back(&extra->node->second);
+                        continue;
+                    }
+                }
                 const auto it = bindings.find(parent->key);
                 if (it == bindings.end()) {
                     result.clear();
                     break;
                 }
                 node = &*it;
+                if (extra) {
+                    *extra = { node, parent->identity };
+                    result.emplace_back(&node->second);
+                    continue;
+                }
                 bucket[1] = bucket[0];
                 bucket[0] = node;
                 if (ids) {
@@ -459,6 +512,7 @@ public:
     }
 
 private:
+    std::vector<Overflow> overflow_;
     std::vector<std::array<const Node *, 2>> slots_;
     std::vector<std::array<std::shared_ptr<const uint8_t>, 2>> identities_;
 };

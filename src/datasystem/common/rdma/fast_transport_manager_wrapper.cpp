@@ -362,6 +362,7 @@ Status UrmaReadRanges(const std::vector<NativeReadSpan> &spans, uint64_t localBa
     CHECK_FAIL_RETURN_STATUS(fused <= 2, K_INVALID, "Invalid DS_NATIVE_READ_FUSED_PLAN");
     const bool useFused = fused == 1 || (fused == 2 && !c4Planes && urma_read::PreferFusedPlan(spans));
     urma_read::Plan plan;
+    urma_read::ReadVectorCache<urma_read::Piece, MAX_PACKED_RAILS> scratch(plan.rails.data());
     CHECK_FAIL_RETURN_STATUS(urma_read::Build(spans, destination, capacity, static_cast<uint32_t>(limit), count,
                                                nextRail.Next(count), plan, threshold, adaptive ? pressure.Active() : 0,
                                                c4Planes, alignRows != 0, useFused),

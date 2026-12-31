@@ -58,6 +58,37 @@ struct Result {
     bool IsError() const { return !ok; }
 };
 
+TEST(NativeReadPlan, ScratchReusesCapacityOnlyAndCapsAllRailsTogether)
+{
+    using Vectors = std::array<std::vector<std::shared_ptr<int>>, 2>;
+    using Cache = ReadVectorCache<std::shared_ptr<int>, 2>;
+    constexpr size_t limit = 32 * sizeof(std::shared_ptr<int>);
+    std::weak_ptr<int> weak;
+    {
+        Vectors v;
+        Cache cache(v.data(), limit);
+        v[0].reserve(8);
+        v[0].emplace_back(std::make_shared<int>(37));
+        weak = v[0][0];
+        Vectors nested;
+        Cache other(nested.data(), limit);
+        ASSERT_TRUE(nested[0].empty());
+        EXPECT_EQ(nested[0].capacity(), 0U);
+        EXPECT_EQ(*v[0][0], 37);
+    }
+    EXPECT_TRUE(weak.expired());
+    {
+        Vectors v;
+        Cache cache(v.data(), limit);
+        ASSERT_TRUE(v[0].empty());
+        EXPECT_GE(v[0].capacity(), 8U);
+        v[1].reserve(28);
+    }
+    Vectors v;
+    Cache cache(v.data(), limit);
+    EXPECT_EQ(v[0].capacity() + v[1].capacity(), 0U);
+}
+
 TEST(NativeReadPlan, AutoFusionRequiresConsecutiveIdentityAndSamplesTheWholeBatch)
 {
     struct Ref {

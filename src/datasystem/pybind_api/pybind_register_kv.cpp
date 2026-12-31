@@ -932,6 +932,7 @@ PybindDefineRegisterer g_pybind_define_f_ReadOnlyMemoryViewBuffer(
             .def("revoke", &Grant::Revoke);
         (void)py::class_<Table, std::shared_ptr<Table>>(*m, "_RowTable")
             .def("set", &Table::Set)
+            .def("install_slices", &Table::InstallSlices)
             .def("append_local", &Table::AppendLocal)
             .def("erase", &Table::Erase)
             .def("clear", &Table::Clear)
